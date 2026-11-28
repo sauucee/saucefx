@@ -87,4 +87,19 @@ done
 test "$(xdotool getwindowname "$wid")" = 'SauceFX'
 kill -0 "$APP_PID"
 pactl list short sinks | grep -q SauceFX
-echo "PASS: installed Flatpak Show Window action restores the login instance with title SauceFX and its audio sink intact"
+# Use the separately exported Quit command even while the window is inaccessible.
+python3 - "$exported" "$app" <<'PY'
+import configparser, pathlib, shlex, subprocess, sys
+entry = configparser.ConfigParser(interpolation=None)
+entry.read(sys.argv[1]); app = sys.argv[2]
+assert 'Quit' in entry['Desktop Entry']['Actions'].split(';')
+cmd = shlex.split(entry['Desktop Action Quit']['Exec'])
+assert pathlib.Path(cmd[0]).name == 'flatpak' and cmd[1] == 'run' and cmd[-2:] == [app, '--quit'], cmd
+subprocess.run(cmd[:2] + ['--no-documents-portal'] + cmd[2:], check=True, timeout=12)
+PY
+for ((i=0; i<100; ++i)); do if ! kill -0 "$APP_PID" 2>/dev/null; then break; fi; sleep .1; done
+! kill -0 "$APP_PID" 2>/dev/null || { echo 'Quit left the original instance running' >&2; exit 1; }
+wait "$APP_PID"
+flatpak run --no-documents-portal "$app" --quit
+! pactl list short sinks | grep -qw SauceFX || { echo 'Quit started another engine' >&2; exit 1; }
+echo "PASS: hidden login, normal Show Window and graceful desktop Quit"

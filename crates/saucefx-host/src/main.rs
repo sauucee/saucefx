@@ -273,7 +273,13 @@ fn main() {
     std::fs::create_dir_all(&state).ok();
     let auto_start_launch = std::env::args().any(|arg| arg == "--autostart");
     let restart_launch = std::env::args().any(|arg| arg == "--restart-wait");
-    let lock = std::fs::File::create(single_instance::lock_file(&state))
+    let quit_launch = std::env::args().any(|arg| arg == "--quit");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(single_instance::lock_file(&state))
         .expect("create the app.lock file");
     {
         let wait = if restart_launch {
@@ -282,6 +288,11 @@ fn main() {
             Duration::ZERO
         };
         if !single_instance::acquire(&lock, wait).expect("acquire the SauceFX process lock") {
+            if quit_launch {
+                single_instance::write_quit_request(&state)
+                    .expect("send Quit to the running SauceFX instance");
+                return;
+            }
             if !auto_start_launch {
                 if !single_instance::write_show_request(&state) {
                     eprintln!(
@@ -298,6 +309,10 @@ fn main() {
             std::process::exit(0);
         }
     }
+    if quit_launch {
+        return;
+    } // No primary: Quit must never start an engine.
+    single_instance::consume_quit_request(&state);
     // A stale show marker belongs to a previous session.
     let _ = std::fs::remove_file(single_instance::show_request_file(&state));
     // The lock file handle stays open for the process lifetime.
@@ -337,8 +352,9 @@ fn main() {
         std::process::exit(1);
     });
 
-    let window = AppWindow::new().expect("create the SauceFX window");
-    let binding = UiBinding::install(&window);
+    // Construct only the model here. On native Wayland even constructing a
+    // hidden window can register a top-level window with the desktop shell.
+    let binding = Rc::new(RefCell::new(UiBinding::new()));
 
     {
         let mut binding = binding.borrow_mut();
@@ -377,6 +393,54 @@ fn main() {
         &settings.output_port,
         settings.output_routed,
     );
+    // Re-apply the login item at startup (the saved state, or on by default
+    // for new users) — registering it must not depend on the user toggling
+    // the switch, matching the reference's startup behaviour.
+    {
+        let enabled = binding.borrow().autostart();
+        let launch = autostart::resolve_launch(
+            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saucefx")),
+            std::env::var("FLATPAK_ID").ok().as_deref(),
+            std::env::var("APPIMAGE").ok().as_deref(),
+            &data_dir(),
+        );
+        let entry = autostart::autostart_entry(&launch.0, &launch.1);
+        let file = autostart::autostart_file(&config_dir());
+        if !autostart::apply_autostart(enabled, &file, &entry) {
+            binding.borrow_mut().set_autostart(false);
+            binding
+                .borrow_mut()
+                .show_toast("Could not update the login item.");
+        }
+    }
+
+    if auto_start_launch {
+        save_state(
+            &binding,
+            &engine.borrow(),
+            &state,
+            &factory_dir,
+            &RefCell::new((String::new(), String::new())),
+        );
+        if std::env::var_os("SAUCEFX_TRACE_SPECTRUM").is_some() {
+            eprintln!("saucefx: login audio ready; no window created");
+        }
+        // The native audio worker already processes and follows devices. Do
+        // not even connect to the display until the user's first Open request.
+        loop {
+            if single_instance::consume_quit_request(&state) {
+                engine.borrow_mut().stop();
+                return;
+            }
+            if single_instance::consume_show_request(&state) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let window = AppWindow::new().expect("create the SauceFX window");
+    slint::set_xdg_app_id("io.github.sauucee.SauceFX").expect("set desktop application identity");
+    let binding = UiBinding::attach(&window, binding);
     let updates = Rc::new(RefCell::new(updater::Updater::new()));
     if std::env::var("FLATPAK_ID").as_deref() != Ok("io.github.sauucee.SauceFX") {
         binding
@@ -461,6 +525,16 @@ fn main() {
             let _ = slint::quit_event_loop();
         });
     }
+
+    // GNOME's window-manager Quit asks the native window to close. Only the
+    // in-app X is a hide-to-background action; desktop Quit must really exit.
+    let weak = window.as_weak();
+    window.window().on_close_requested(move || {
+        if let Some(window) = weak.upgrade() {
+            window.invoke_quit_clicked();
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
 
     // Save dialog -> confirm: the engine writes the live state as
     // <name>.fac into the user preset directory (sanitized, never
@@ -627,27 +701,6 @@ fn main() {
         });
     }
 
-    // Re-apply the login item at startup (the saved state, or on by default
-    // for new users) — registering it must not depend on the user toggling
-    // the switch, matching the reference's startup behaviour.
-    {
-        let enabled = binding.borrow().autostart();
-        let launch = autostart::resolve_launch(
-            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saucefx")),
-            std::env::var("FLATPAK_ID").ok().as_deref(),
-            std::env::var("APPIMAGE").ok().as_deref(),
-            &data_dir(),
-        );
-        let entry = autostart::autostart_entry(&launch.0, &launch.1);
-        let file = autostart::autostart_file(&config_dir());
-        if !autostart::apply_autostart(enabled, &file, &entry) {
-            binding.borrow_mut().set_autostart(false);
-            binding
-                .borrow_mut()
-                .show_toast("Could not update the login item.");
-        }
-    }
-
     {
         let binding = Rc::clone(&binding);
         let engine = Rc::clone(&engine);
@@ -668,11 +721,8 @@ fn main() {
             binding.sync(window);
         });
     }
-    autostart::show_on_launch(window.window(), auto_start_launch)
-        .expect("set initial SauceFX window visibility");
-    if !auto_start_launch {
-        prepare_visible_window(&window, false);
-    }
+    window.show().expect("show the SauceFX window");
+    prepare_visible_window(&window, auto_start_launch);
 
     // Keep the device menu current without applying routing again.
     let output_timer = Timer::default();
@@ -725,13 +775,19 @@ fn main() {
         let window_weak = window.as_weak();
         let state = state.clone();
         restore_timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+            if single_instance::consume_quit_request(&state) {
+                if let Some(window) = window_weak.upgrade() {
+                    window.invoke_quit_clicked();
+                }
+                return;
+            }
             if single_instance::consume_show_request(&state) {
                 if let Some(window) = window_weak.upgrade() {
                     window.show().expect("show the SauceFX window");
                     prepare_visible_window(&window, true);
                     binding.borrow().sync(&window);
                 }
-                eprintln!("saucefx: window restored from background");
+                eprintln!("saucefx: handled show request");
             }
         });
     }

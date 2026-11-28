@@ -84,7 +84,9 @@ def quiet(label):
         failures.append(label)
 
 
-assert 'saucefx: spectrum trace ready' in log.read_text(), 'host did not enable tracing'
+assert 'saucefx: login audio ready; no window created' in log.read_text(), 'login never became ready'
+if os.environ.get('SAUCEFX_TEST_WAYLAND') == '1':
+    assert 'get_toplevel(' not in log.read_text(), 'login registered an unwanted native window'
 assert not visible(), 'autostart unexpectedly mapped the window'
 quiet('hidden at login')
 def relaunch():
@@ -96,6 +98,8 @@ def relaunch():
 
 
 wid = resume('show after login', relaunch)
+if os.environ.get('SAUCEFX_TEST_WAYLAND') == '1':
+    assert 'get_toplevel(' in log.read_text(), 'test must see the first real top-level at Open'
 if os.environ.get('SAUCEFX_TEST_WAYLAND') == '1':
     assert sway('workspace visualizer-away')[0]['success']
     wait('workspace switch did not hide native window', lambda: not visible())

@@ -17,7 +17,7 @@ SauceFX is independent of [FxSound](https://github.com/fxsound2/fxsound-app). Th
 - Choose a factory preset like **Music**, **Movies**, or **Voice**, or save your own.
 - Adjust the 31-band EQ and five effects: Clarity, Ambience, Surround Sound, Dynamic Boost, and Bass Boost.
 - Switch outputs without losing your settings. Choose **Direct playback** to listen without effects.
-- Close the window to keep processing audio in the background. To stop the app, choose **Settings → Quit SauceFX**.
+- The **×** inside SauceFX hides the window and keeps your audio running. To stop the engine, use **Settings → Quit SauceFX** or right-click its launcher and choose **Quit SauceFX**, even if the window is hidden.
 
 ## Download and install
 

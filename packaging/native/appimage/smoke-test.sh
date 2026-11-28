@@ -113,6 +113,8 @@ else
     openbox >"$WORK/wm.log" 2>&1 &
     PIDS+=("$!")
 fi
+# Inspect Wayland protocol only inside the disposable test compositor.
+if [ "${SAUCEFX_TEST_WAYLAND:-0}" = 1 ]; then export WAYLAND_DEBUG=client; fi
 SAUCEFX_TRACE_SPECTRUM=1 APPIMAGE="$IMAGE" "$APPDIR_TEST/AppRun" --autostart >"$WORK/app.log" 2>&1 &
 APP_PID=$!
 PIDS+=("$APP_PID")

@@ -525,7 +525,6 @@ impl Default for UiBinding {
 impl UiBinding {
     /// A fresh preview: power on, flat EQ, `Default` preset, `Test speakers`.
     pub fn new() -> Self {
-        register_ui_fonts();
         Self {
             state: UiState::new(),
             catalog: SceneCatalog::default(),
@@ -1685,7 +1684,12 @@ impl UiBinding {
 
     /// Install every real callback of the window, then sync once.
     pub fn install(window: &AppWindow) -> Rc<RefCell<Self>> {
-        let binding = Rc::new(RefCell::new(Self::new()));
+        Self::attach(window, Rc::new(RefCell::new(Self::new())))
+    }
+
+    /// Attach the actual window to the same state the background engine restored.
+    pub fn attach(window: &AppWindow, binding: Rc<RefCell<Self>>) -> Rc<RefCell<Self>> {
+        register_ui_fonts();
         macro_rules! wire {
             ($setter:ident, $body:expr) => {{
                 let cell = Rc::clone(&binding);
