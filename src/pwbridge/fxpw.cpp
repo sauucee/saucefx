@@ -169,6 +169,9 @@ struct FXPW {
 	/* negotiated capture format */
 	int ch;
 	int rate;
+	/* negotiated render rate; the fallback frame request converts the
+	 * graph quantum with the render stream's rate, not the capture's */
+	int render_rate;
 
 	/* dsp */
 	DfxDsp *dsp;
@@ -450,6 +453,28 @@ static void render_io_changed(void *data, uint32_t id, void *area, uint32_t size
 			std::memory_order_release);
 }
 
+static void render_param_changed(void *data, uint32_t id, const struct spa_pod *param)
+{
+	auto *a = static_cast<FXPW *>(data);
+
+	if (param == NULL || id != SPA_PARAM_Format)
+		return;
+
+	struct spa_audio_info info;
+	spa_zero(info);
+	if (spa_format_parse(param, &info.media_type, &info.media_subtype) < 0)
+		return;
+	if (info.media_type != SPA_MEDIA_TYPE_audio ||
+	    info.media_subtype != SPA_MEDIA_SUBTYPE_raw)
+		return;
+	if (spa_format_audio_raw_parse(param, &info.info.raw) < 0)
+		return;
+
+	a->render_rate = info.info.raw.rate;
+	log_info(a, "render negotiated: %d ch @ %d Hz, float32",
+		 info.info.raw.channels, a->render_rate);
+}
+
 static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
 {
 #if PW_CHECK_VERSION(0, 3, 50)
@@ -462,8 +487,9 @@ static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
 	if (match != nullptr && match->size > 0)
 		return match->size;
 	const auto *position = a->render_position.load(std::memory_order_acquire);
-	if (position != nullptr && position->clock.rate.denom > 0 && a->rate > 0)
-		return (uint64_t)ceil((double)position->clock.duration * a->rate *
+	int rate = a->render_rate > 0 ? a->render_rate : a->rate;
+	if (position != nullptr && position->clock.rate.denom > 0 && rate > 0)
+		return (uint64_t)ceil((double)position->clock.duration * rate *
 			position->clock.rate.num / position->clock.rate.denom);
 	return 0;
 }
@@ -542,6 +568,7 @@ static void render_state_changed(void *data, enum pw_stream_state,
 static const struct pw_stream_events render_events = {
 	PW_VERSION_STREAM_EVENTS,
 	.state_changed = render_state_changed,
+	.param_changed = render_param_changed,
 	.io_changed = render_io_changed,
 	.process = render_process,
 };
