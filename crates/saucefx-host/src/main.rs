@@ -644,6 +644,11 @@ fn run_ui(
             .set_update_status(UpdateStatus::Unsupported);
     }
     binding.borrow().sync(&window);
+    // One-shot first-listen guide (audit F12): offer it only to a real
+    // profile that has never been asked and never routed the system default.
+    // Model sync() deliberately does not push this — tests and previews must
+    // not inherit an input-covering overlay.
+    window.set_first_listen_hint(!settings.first_listen_hinted && !settings.output_routed);
 
     // The update service runs off the UI thread; only this explicit action
     // starts a check/install or asks Flatpak to spawn the updated version.
