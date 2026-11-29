@@ -210,15 +210,29 @@ static void log_info(FXPW *a, const char *fmt, ...)
 	va_end(ap);
 }
 
-static void set_error(FXPW *a, const char *msg)
+/* pw_main_loop_quit is usable from any thread (the start timeout and
+ * fxpw_stop run outside the worker), but the loop pointer is destroyed on
+ * the worker after run() returns. Route every quit through the state mutex
+ * so a quit can never observe the freed loop in the destroy-to-NULL window. */
+static void quit_loop(FXPW *a)
 {
-	if (a->err_buf[0] == '\0')
-		snprintf(a->err_buf, sizeof(a->err_buf), "%s", msg);
-	a->failed = true;
-	a->state = FXPW_STATE_ERROR;
-	log_info(a, "FATAL: %s", msg);
+	std::lock_guard<std::mutex> lk(a->mtx);
 	if (a->loop != nullptr)
 		pw_main_loop_quit(a->loop);
+}
+
+static void set_error(FXPW *a, const char *msg)
+{
+	{
+		std::lock_guard<std::mutex> lk(a->mtx);
+		a->failed = true;
+		a->state = FXPW_STATE_ERROR;
+		if (a->err_buf[0] == '\0')
+			snprintf(a->err_buf, sizeof(a->err_buf), "%s", msg);
+		if (a->loop != nullptr)
+			pw_main_loop_quit(a->loop);
+	}
+	log_info(a, "FATAL: %s", msg);
 	a->cv.notify_all();
 }
 
@@ -850,8 +864,14 @@ static void update_output(FXPW *a)
 {
 	if (a->capture == nullptr)
 		return;
+	/* The GUI thread holds output_mutex across its blocking
+	 * default/port commands, and this timer shares the PipeWire loop
+	 * thread with the audio callbacks; skip the tick instead of ever
+	 * making the audio path wait behind a UI command. */
+	std::unique_lock<std::mutex> lock(a->output_mutex, std::try_to_lock);
+	if (!lock.owns_lock())
+		return;
 	auto snapshot = a->outputs->snapshot();
-	std::lock_guard<std::mutex> lock(a->output_mutex);
 	auto &state = a->output_state;
 	const auto *target = saucefx::chooseOutput(snapshot, state.preferred_name,
 						  state.preferred_port);
@@ -1068,6 +1088,7 @@ out:
 		a->ctx = NULL;
 	}
 	if (a->loop) {
+		std::lock_guard<std::mutex> lk(a->mtx);
 		pw_main_loop_destroy(a->loop);
 		a->loop = NULL;
 	}
@@ -1143,6 +1164,8 @@ extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 			return a->ready || a->failed;
 		});
 		if (!ok) {
+			/* set_error locks the state mutex itself. */
+			lk.unlock();
 			set_error(a, "timed out starting the pipeline");
 		}
 	}
@@ -1169,8 +1192,7 @@ extern "C" void fxpw_stop(FXPW *h)
 	if (h == NULL)
 		return;
 
-	if (h->loop != NULL)
-		pw_main_loop_quit(h->loop);
+	quit_loop(h);
 	if (h->worker.joinable())
 		h->worker.join();
 	/* Restore a still-connected device, not a stale Bluetooth sink name.
