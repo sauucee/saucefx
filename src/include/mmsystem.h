@@ -245,10 +245,7 @@ inline long _sfxMmioSeek(HMMIO hmmio, long offset, int origin)
 {
 	if (hmmio == NULL)
 		return -1;
-	/* mmioSeek returns the new position, not a fseek success flag; the
-	 * chunk walkers (mmioDescend/mmioAscend) compare positions. */
-	FILE *fp = _PORT_MMIO(hmmio)->fp;
-	return fseek(fp, offset, origin) == 0 ? ftell(fp) : -1;
+	return fseek(_PORT_MMIO(hmmio)->fp, offset, origin);
 }
 
 /*

@@ -196,15 +196,14 @@ inline int _sfxLegacySwprintf(wchar_t *dst, const wchar_t *fmt, ...)
 #define wsprintf(dst, ...) _sfxLegacySwprintf((dst), __VA_ARGS__)
 #endif
 
-/* http://msdn.microsoft.com msdn header: void Sleep(DWORD dwMilliseconds).
- * Milliseconds, exactly like Windows: the earlier /20 scaling turned a
- * 100 ms write-retry pause into a 5 second stall. */
+/* http://msdn.microsoft.com msdn header: void Sleep(DWORD dwMilliseconds). */
 static void Sleep(unsigned long dwMilliseconds)
 {
-	struct timespec req = { (time_t)(dwMilliseconds / 1000UL),
-		(long)((dwMilliseconds % 1000UL) * 1000000L) };
-	while (nanosleep(&req, &req) == -1 && errno == EINTR) {
+	if (dwMilliseconds >= 20) {
+		sleep(dwMilliseconds / 20);
+		dwMilliseconds %= 20;
 	}
+	(void)dwMilliseconds; /* sub-20ms sleeps collapse to yield */
 }
 
 /* ------------------------------------------------------------------ */
