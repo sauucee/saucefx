@@ -517,6 +517,20 @@ pub struct UiBinding {
     menu_cache_output: RefCell<(Vec<MenuRow>, usize)>,
 }
 
+/// The host's rescans return factory and user files in one list with a
+/// `factory` flag per fixture. Split it for the catalog — user presets also
+/// include the preview's in-memory saves — so the CUSTOM group survives the
+/// Save and Import rebuilds instead of relisting everything under FACTORY.
+fn split_by_factory(
+    fixtures: Vec<PresetFixture>,
+    saved_presets: &[PresetFixture],
+) -> (Vec<PresetFixture>, Vec<PresetFixture>) {
+    let (factory, mut saved): (Vec<_>, Vec<_>) =
+        fixtures.into_iter().partition(|fixture| fixture.factory);
+    saved.extend(saved_presets.iter().cloned());
+    (factory, saved)
+}
+
 impl Default for UiBinding {
     fn default() -> Self {
         Self::new()
@@ -1268,7 +1282,8 @@ impl UiBinding {
     /// path still exists.
     pub fn install_presets(&mut self, fixtures: Vec<PresetFixture>) {
         let selected = self.selected_preset_path().to_string();
-        self.catalog = SceneCatalog::build(&fixtures, &self.saved_presets);
+        let (factory, saved) = split_by_factory(fixtures, &self.saved_presets);
+        self.catalog = SceneCatalog::build(&factory, &saved);
         if let Some(index) = self.find_preset_by_path(&selected) {
             self.selected_preset = index;
         }
@@ -1310,9 +1325,10 @@ impl UiBinding {
     /// confirm_save — values become the applied baseline, the saved preset
     /// is selected, both layers close and the reference toast shows —
     /// without re-loading the file (the engine state IS the saved state).
-    pub fn apply_saved_preset(&mut self, name: &str, path: &str, factory: Vec<PresetFixture>) {
+    pub fn apply_saved_preset(&mut self, name: &str, path: &str, fixtures: Vec<PresetFixture>) {
+        let (factory, saved) = split_by_factory(fixtures, &self.saved_presets);
         self.state.mark_applied();
-        self.catalog = SceneCatalog::build(&factory, &self.saved_presets);
+        self.catalog = SceneCatalog::build(&factory, &saved);
         if let Some(index) = self.find_preset_by_path(path) {
             self.selected_preset = index;
         }

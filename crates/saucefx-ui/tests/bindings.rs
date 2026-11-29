@@ -692,6 +692,60 @@ fn preset_selection_by_path_selects_without_touching_the_engine() {
 }
 
 #[test]
+fn save_and_import_rebuilds_keep_user_presets_in_the_custom_group() {
+    let mut binding = UiBinding::default();
+    binding.apply_saved_preset(
+        "Imported",
+        "/x/Imported.fac",
+        vec![PresetFixture {
+            label: "Imported".into(),
+            factory: false,
+            effects: [0.0; EFFECT_COUNT],
+            eq: [0.0; BAND_COUNT],
+            path: "/x/Imported.fac".into(),
+        }],
+    );
+
+    // The Save/Import rescans rebuild the catalog from the full scanned list
+    // (factory + user files in one vector); the rebuild must not relist the
+    // user's presets under the FACTORY heading.
+    binding.install_presets(vec![
+        PresetFixture {
+            label: "Factory".into(),
+            factory: true,
+            effects: [0.0; EFFECT_COUNT],
+            eq: [0.0; BAND_COUNT],
+            path: "/fac/Factory.fac".into(),
+        },
+        PresetFixture {
+            label: "Imported".into(),
+            factory: false,
+            effects: [0.0; EFFECT_COUNT],
+            eq: [0.0; BAND_COUNT],
+            path: "/x/Imported.fac".into(),
+        },
+    ]);
+    let rows = binding.preset_rows();
+    let factory = rows.iter().position(|row| row.label == "Factory").unwrap();
+    let imported = rows.iter().position(|row| row.label == "Imported").unwrap();
+    assert!(rows[..factory].iter().any(|row| row.label == "FACTORY"));
+    assert!(
+        !rows[..factory].iter().any(|row| row.label == "CUSTOM"),
+        "the factory group closes before the user preset"
+    );
+    assert!(
+        rows[factory..imported]
+            .iter()
+            .any(|row| row.label == "CUSTOM"),
+        "the user preset sits under the CUSTOM group after a rebuild"
+    );
+    assert_eq!(
+        rows[imported].detail, "Custom",
+        "the rebuilt user row keeps its Custom detail"
+    );
+}
+
+#[test]
 fn settings_actions_explain_themselves_without_touching_files() {
     let mut binding = UiBinding::default();
     binding.open_settings();
