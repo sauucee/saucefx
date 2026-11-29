@@ -1388,12 +1388,22 @@ extern "C" int fxpw_preset_name(FXPW *h, const wchar_t *path, char *out, size_t 
 		return -1;
 
 	if (h != NULL) {
-		DfxPreset info = h->dsp->getPresetInfo(path);
-		if (!info.name.empty()) {
-			size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
-			if (n != (size_t)-1) {
-				out[n] = '\0';
-				return 0;
+		/* getPresetInfo frees a stack-garbage handle when a file does not
+		 * parse (upstream leaves its out-parameter uninitialized on the
+		 * failure paths). Keep unreadable files on the file-stem fallback
+		 * instead of reaching the parser; the Rust scan already rejects
+		 * structurally invalid files, so this is the second gate. */
+		int proper_type = IS_FALSE;
+		if (valsCheckFileType(const_cast<wchar_t *>(path), &proper_type,
+				      NULL) == OKAY &&
+		    proper_type == IS_TRUE) {
+			DfxPreset info = h->dsp->getPresetInfo(path);
+			if (!info.name.empty()) {
+				size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
+				if (n != (size_t)-1) {
+					out[n] = '\0';
+					return 0;
+				}
 			}
 		}
 	}
