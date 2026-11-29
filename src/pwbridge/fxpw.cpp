@@ -1376,12 +1376,31 @@ extern "C" int fxpw_preset_name(FXPW *h, const wchar_t *path, char *out, size_t 
 		return -1;
 
 	if (h != NULL) {
-		DfxPreset info = h->dsp->getPresetInfo(path);
-		if (!info.name.empty()) {
-			size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
-			if (n != (size_t)-1) {
-				out[n] = '\0';
-				return 0;
+		/* getPresetInfo frees a stack-garbage handle when a file does not
+		 * parse (upstream leaves its out-parameter uninitialized on the
+		 * failure paths). Gate on the CLASS1 header here — implemented
+		 * inline because upstream's own valsCheckFileType() closes its
+		 * stream twice for exactly the valid CLASS1 files we would feed
+		 * it (Valsfile.cpp). The Rust scan already rejects structurally
+		 * invalid files, so this is the second gate. */
+		char header_path[1024];
+		if (wcstombs(header_path, path, sizeof(header_path) - 1) != (size_t)-1) {
+			header_path[sizeof(header_path) - 1] = '\0';
+			FILE *header = fopen(header_path, "r");
+			if (header != NULL) {
+				char first_line[16] = "";
+				const char *read = fgets(first_line, sizeof(first_line), header);
+				fclose(header);
+				if (read != NULL && strncmp(first_line, "CLASS1", 6) == 0) {
+					DfxPreset info = h->dsp->getPresetInfo(path);
+					if (!info.name.empty()) {
+						size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
+						if (n != (size_t)-1) {
+							out[n] = '\0';
+							return 0;
+						}
+					}
+				}
 			}
 		}
 	}
