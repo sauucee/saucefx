@@ -10,8 +10,8 @@ BuildRequires:  gcc-c++ make rust cargo clang llvm-devel ninja-build
 BuildRequires:  pipewire-devel pulseaudio-libs-devel fontconfig-devel
 BuildRequires:  freetype-devel libxkbcommon-devel mesa-libGL-devel
 BuildRequires:  mesa-libEGL-devel desktop-file-utils libappstream-glib
-Requires:       pipewire pipewire-pulseaudio pulseaudio-libs zenity
-Requires:       fontconfig freetype libxkbcommon mesa-libGL mesa-libEGL
+Requires:       pipewire pipewire-pulseaudio pulseaudio-libs pulseaudio-utils zenity
+Requires:       fontconfig freetype libxkbcommon libxkbcommon-x11 mesa-libGL mesa-libEGL
 Requires:       hicolor-icon-theme
 
 %description
