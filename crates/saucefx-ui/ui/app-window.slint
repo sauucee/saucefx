@@ -113,6 +113,7 @@ export component AppWindow inherits Window {
     in property <bool> save-valid: false;
     in property <bool> toast-visible: false;
     in property <string> toast-message: "";
+    in property <bool> first-listen-hint: false;
     // Boot phase (audit-036 #1): the host shows the window in the waiting
     // state while the audio engine retries, and in the failure state when
     // the retry budget is spent. Both render the opaque boot overlay; the
@@ -141,6 +142,8 @@ export component AppWindow inherits Window {
     callback output-toggle();
     callback preset-chosen(int);
     callback output-chosen(int);
+    callback first-listen-accept();
+    callback first-listen-decline();
     callback settings-clicked();
     callback settings-closed();
     callback theme-changed(bool);
@@ -426,6 +429,144 @@ export component AppWindow inherits Window {
             name-changed(n) => { root.save-name-changed(n); }
             confirmed => { root.save-confirmed(); }
             cancelled => { root.dismiss-save(); }
+        }
+
+        // First-listen guide (audit F12): a fresh profile sits with the power
+        // on while an ordinary player still bypasses the processor, because
+        // routing the system default is opt-in. Offer the step once,
+        // explicitly — the app never seizes the output on its own.
+        if root.first-listen-hint : Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: Palette.overlay;
+
+            // Backdrop click declines; the card blocks clicks inside.
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.first-listen-decline(); }
+            }
+
+            Rectangle {
+                width: 336px;
+                x: root.dialog-x(self.width);
+                y: root.dialog-y(self.height);
+                border-radius: Layout.shell-radius;
+                background: Palette.bg;
+                border-width: 1px;
+                border-color: Palette.border;
+
+                TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                }
+
+                VerticalLayout {
+                    padding: 21px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Play through SauceFX?";
+                        color: Palette.text;
+                        font-family: Typography.family;
+                        font-size: Typography.title;
+                        font-weight: 600;
+                    }
+                    Text {
+                        width: parent.width;
+                        wrap: word-wrap;
+                        color: Palette.text-soft;
+                        font-family: Typography.family;
+                        font-size: 12px;
+                        text: "Effects are on, but an ordinary player still sends audio straight to your speakers. Enable effects to route system audio through SauceFX — Direct playback stays available from Output.";
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        Rectangle {
+                            width: hint-decline.preferred-width + 24px;
+                            height: 31px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: hint-decline-focus.has-focus ? Palette.accent
+                                : (hint-decline-ta.has-hover ? Palette.border-strong : Palette.border);
+                            background: hint-decline-ta.has-hover ? Palette.surface-hover : Palette.surface-2;
+                            hint-decline := Text {
+                                text: "Not now";
+                                color: Palette.text-soft;
+                                font-family: Typography.family;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            hint-decline-focus := FocusScope {
+                                accessible-role: button;
+                                accessible-label: "Not now; keep playing directly to your speakers";
+                                accessible-action-default => { root.first-listen-decline(); }
+                                width: parent.width;
+                                height: parent.height;
+                                key-pressed(event) => {
+                                    if (event.text == "\u{000a}" || event.text == "\u{0020}") {
+                                        root.first-listen-decline();
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+                            hint-decline-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    hint-decline-focus.focus();
+                                    root.first-listen-decline();
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: hint-accept.preferred-width + 24px;
+                            height: 31px;
+                            border-radius: 6px;
+                            background: hint-accept-ta.has-hover
+                                ? Palette.accent.mix(#ffffff, 0.12)
+                                : Palette.accent;
+                            border-width: 1px;
+                            border-color: hint-accept-focus.has-focus ? Palette.accent-ink : transparent;
+                            hint-accept := Text {
+                                text: "Enable effects";
+                                color: Palette.accent-ink;
+                                font-family: Typography.family;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            hint-accept-focus := FocusScope {
+                                accessible-role: button;
+                                accessible-label: "Enable effects; route system audio through SauceFX";
+                                accessible-action-default => { root.first-listen-accept(); }
+                                width: parent.width;
+                                height: parent.height;
+                                init => { self.focus(); }
+                                key-pressed(event) => {
+                                    if (event.text == "\u{000a}" || event.text == "\u{0020}") {
+                                        root.first-listen-accept();
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+                            hint-accept-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    hint-accept-focus.focus();
+                                    root.first-listen-accept();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if root.toast-visible : Toast {
