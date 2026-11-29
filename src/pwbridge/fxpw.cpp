@@ -162,6 +162,7 @@ struct FXPW {
 	double route_retry_ms;
 	double port_retry_ms;
 	double render_retry_ms;
+	double preset_retry_ms;
 	long module_index;
 
 	char instance_tag[32]; /* "fxpw-<pid>-<starttime>", disambiguates our sink */
@@ -274,14 +275,15 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 	a->dsp->setSignalFormat(bps, nch, srate, bps);
 	a->dsp_inited = true;
 
-	if (a->pending_preset) {
+	if (a->pending_preset && a->clock_ms >= a->preset_retry_ms) {
 		a->pending_preset = false;
 		if (push_preset(a, a->pending_preset_path) != 0) {
-			/* Keep the request and the caller's power state: the next
-			 * buffer retries (a bad path costs one failed file open),
-			 * instead of leaving the DSP silent while the UI reports
-			 * it powered on. */
+			/* Keep the request and the caller's power state; retry on a
+			 * 500 ms cadence instead of every buffer, so a path that
+			 * never loads (deleted file, dead network mount) cannot put
+			 * failed opens on the audio thread indefinitely. */
 			a->pending_preset = true;
+			a->preset_retry_ms = a->clock_ms + 500.0;
 		}
 		a->dsp->powerOn(a->power_on);
 		log_info(a, "dsp powered on (with preset)");
