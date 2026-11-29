@@ -66,6 +66,10 @@ handoff-*.md
 *.deb
 *.rpm
 *.flatpak
+# The Arch builder stages its source tarball and makepkg leaves its package
+# beside it (only the copies under release/ are published).
+/packaging/native/arch/saucefx-*.tar.gz
+/packaging/native/arch/*.pkg.tar.zst
 .flatpak-builder/
 /packaging/flatpak/build/
 /packaging/flatpak/repo/

@@ -64,7 +64,7 @@ pub const EFFECT_NAMES: [&str; EFFECT_COUNT] = [
     "Bass Boost",
 ];
 
-/// `EQ_LABEL_INDICES` from `frontend/src/data.ts:51`.
+/// `EQ_LABEL_INDICES` from `frontend/src/data.ts:49`.
 pub const EQ_LABEL_INDICES: [usize; 11] = [0, 4, 7, 10, 13, 16, 18, 21, 24, 27, 30];
 
 /// The compact captions those indices produce (20 Hz .. 20 kHz).
