@@ -70,13 +70,28 @@ bool readStore(const std::wstring &path, std::vector<RegEntry> *entries)
 	return true;
 }
 
+/* mkdir only creates one level, and $HOME/.local/state may not exist yet on
+ * a fresh profile; a failed directory build would silently discard every
+ * registry write. */
+void mkdirs(const std::string &path)
+{
+	size_t i = 0;
+	while (i < path.size()) {
+		size_t slash = path.find('/', i);
+		if (slash == std::string::npos)
+			slash = path.size();
+		if (slash > i)
+			mkdir(path.substr(0, slash).c_str(), 0755);
+		i = slash + 1;
+	}
+}
+
 bool writeStore(const std::wstring &path, const std::vector<RegEntry> &entries)
 {
 	std::string sp(path.begin(), path.end());
 	size_t slash = sp.find_last_of('/');
 	if (slash != std::string::npos) {
-		std::string dir = sp.substr(0, slash);
-		mkdir(dir.c_str(), 0755);
+		mkdirs(sp.substr(0, slash));
 	}
 
 	/* Write a sibling file and rename it over the real one. The rename is
