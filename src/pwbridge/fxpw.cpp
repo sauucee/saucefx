@@ -367,8 +367,28 @@ static void capture_process(void *data)
 
 static void capture_param_changed(void *data, uint32_t id, const struct spa_pod *param);
 
+static void capture_state_changed(void *data, enum pw_stream_state state,
+				  const char *error)
+{
+	FXPW *a = (FXPW *)data;
+
+	/* A daemon restart kills the socket before any registry removal can
+	 * arrive, so the sink-lost guard never fires and the streams are the
+	 * only witness. Fail loudly like the sink-lost path: silently riding
+	 * the dead core would leave a running engine that captures nothing.
+	 * UNCONNECTED after startup covers the disconnect variants some
+	 * PipeWire versions report instead of ERROR. */
+	if (state == PW_STREAM_STATE_ERROR) {
+		set_error(a, error != nullptr ? error : "capture stream failed");
+	} else if (a->ready.load(std::memory_order_acquire) &&
+		   state == PW_STREAM_STATE_UNCONNECTED) {
+		set_error(a, "capture stream disconnected");
+	}
+}
+
 static const struct pw_stream_events capture_events = {
 	PW_VERSION_STREAM_EVENTS,
+	.state_changed = capture_state_changed,
 	.param_changed = capture_param_changed,
 	.process = capture_process,
 };
