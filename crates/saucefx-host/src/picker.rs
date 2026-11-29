@@ -17,6 +17,24 @@ fn zenity() -> Command {
     cmd
 }
 
+// Zenity exits 1 both when the user cancels and on some argument errors, and
+// GTK/AT-SPI stacks routinely print warnings during a plain cancel. A cancel
+// is therefore recognized by stderr holding only ordinary toolkit noise; any
+// other text stays a failure so a broken dialog never looks like a cancel.
+fn stderr_is_noise(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().all(|line| {
+        let line = line.trim_start();
+        line.is_empty()
+            || line.starts_with('(')
+            || line.starts_with("**")
+            || line.starts_with("Gtk-")
+            || line.starts_with("gtk-")
+            || line.starts_with("dbind-")
+            || line.starts_with("Fontconfig")
+            || line.starts_with("libGL")
+    })
+}
+
 fn run(cmd: &mut Command) -> Result<Option<Vec<u8>>, String> {
     let output = cmd
         .output()
@@ -27,7 +45,7 @@ fn run(cmd: &mut Command) -> Result<Option<Vec<u8>>, String> {
             bytes.pop();
         }
         Ok(Some(bytes))
-    } else if output.status.code() == Some(1) && output.stderr.iter().all(u8::is_ascii_whitespace) {
+    } else if output.status.code() == Some(1) && stderr_is_noise(&output.stderr) {
         Ok(None)
     } else {
         eprintln!(
@@ -183,6 +201,23 @@ mod tests {
         assert!(
             run(Command::new("sh").args(["-c", "echo 'dialog could not start' >&2; exit 1"]))
                 .is_err()
+        );
+        assert_eq!(
+            run(Command::new("sh").args([
+                "-c",
+                "echo '(zenity:7): Gtk-WARNING **: theme module' >&2; echo 'dbind-WARNING: no bus' >&2; exit 1"
+            ]))
+            .unwrap(),
+            None,
+            "toolkit noise accompanies plain cancels"
+        );
+        assert!(
+            run(Command::new("sh").args([
+                "-c",
+                "echo '(zenity:7): Gtk-WARNING' >&2; echo 'Unknown option --separator' >&2; exit 1"
+            ]))
+            .is_err(),
+            "an option error is not a cancel"
         );
     }
 
