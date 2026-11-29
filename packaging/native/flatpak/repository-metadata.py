@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Write install descriptors with the public key used to sign this repository."""
 import base64
+import os
 from pathlib import Path
 import sys
 import subprocess
@@ -29,8 +30,12 @@ def metadata(repository, keyfile, ref_output):
     )
     Path(ref_output).write_text(ref)
     (repo / "SauceFX.flatpakref").write_text(ref)
+    # build-flatpak.sh builds the repository for the host machine
+    # (--arch="$(uname -m)"), so the ostree ref carries this arch.
+    arch = os.uname().machine
     commit = subprocess.check_output([
-        "ostree", f"--repo={repo}", "rev-parse", f"app/{values['APP_ID']}/x86_64/{values['BRANCH']}"
+        "ostree", f"--repo={repo}", "rev-parse",
+        f"app/{values['APP_ID']}/{arch}/{values['BRANCH']}"
     ], text=True).strip()
     (repo / "app-commit.txt").write_text(commit + "\n")
     # GitHub Pages must serve OSTree's dotfiles and object tree verbatim.
