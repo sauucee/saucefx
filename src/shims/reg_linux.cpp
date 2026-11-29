@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <time.h>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -113,16 +114,67 @@ std::mutex &storeMutex()
 	return mutex;
 }
 
+struct StoreCache {
+	std::vector<RegEntry> entries;
+	bool valid = false;
+	std::string path;
+	struct timespec mtime{};
+	off_t size = 0;
+};
+
+StoreCache &storeCache()
+{
+	static StoreCache cache;
+	return cache;
+}
+
+/* Per-key registry reads happen on the audio thread inside the DSP's
+ * processTimer (the EQ refresh re-reads about 33 keys at once), so a lookup
+ * that re-parses the whole file also serializes the audio thread against
+ * GUI-thread writes for far longer than the mutex itself needs. Cache the
+ * parsed store and validate it against the file's mtime and size, so a
+ * write from another process still invalidates it. */
+bool loadStore(const std::wstring &path, std::vector<RegEntry> **entries)
+{
+	StoreCache &cache = storeCache();
+	std::string sp(path.begin(), path.end());
+	struct stat st;
+	if (stat(sp.c_str(), &st) != 0) {
+		/* A missing file is an empty store; the next successful write
+		 * refreshes the identity. */
+		cache.valid = false;
+		cache.entries.clear();
+		*entries = &cache.entries;
+		return true;
+	}
+	if (cache.valid && cache.path == sp &&
+	    st.st_mtim.tv_sec == cache.mtime.tv_sec &&
+	    st.st_mtim.tv_nsec == cache.mtime.tv_nsec &&
+	    st.st_size == cache.size) {
+		*entries = &cache.entries;
+		return true;
+	}
+	if (!readStore(path, &cache.entries))
+		return false;
+	cache.path = sp;
+	cache.mtime = st.st_mtim;
+	cache.size = st.st_size;
+	cache.valid = true;
+	*entries = &cache.entries;
+	return true;
+}
+
 int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 {
 	std::lock_guard<std::mutex> lock(storeMutex());
-	std::vector<RegEntry> entries;
 	std::wstring path = regFile();
-	readStore(path, &entries);
+	std::vector<RegEntry> *entries;
+	if (!loadStore(path, &entries))
+		return NOT_OKAY;
 
 	std::wstring full = std::to_wstring(root) + L"|" + key;
 	bool found = false;
-	for (RegEntry &e : entries) {
+	for (RegEntry &e : *entries) {
 		if (e.key == full) {
 			e.value = value;
 			found = true;
@@ -130,18 +182,37 @@ int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 		}
 	}
 	if (!found)
-		entries.push_back({full, value});
-	return writeStore(path, entries) ? OKAY : NOT_OKAY;
+		entries->push_back({full, value});
+	if (!writeStore(path, *entries)) {
+		/* The cache now differs from the file; force a reload. */
+		storeCache().valid = false;
+		return NOT_OKAY;
+	}
+	/* The file now holds exactly the cache content; refresh the stat
+	 * identity so subsequent lookups keep hitting the cache. */
+	std::string sp(path.begin(), path.end());
+	struct stat st;
+	if (stat(sp.c_str(), &st) == 0) {
+		StoreCache &cache = storeCache();
+		cache.path = sp;
+		cache.mtime = st.st_mtim;
+		cache.size = st.st_size;
+		cache.valid = true;
+	} else {
+		storeCache().valid = false;
+	}
+	return OKAY;
 }
 
 bool lookup(int root, const std::wstring &key, std::wstring *value)
 {
 	std::lock_guard<std::mutex> lock(storeMutex());
-	std::vector<RegEntry> entries;
-	readStore(regFile(), &entries);
+	std::vector<RegEntry> *entries;
+	if (!loadStore(regFile(), &entries))
+		return false;
 
 	std::wstring full = std::to_wstring(root) + L"|" + key;
-	for (const RegEntry &e : entries) {
+	for (const RegEntry &e : *entries) {
 		if (e.key == full) {
 			*value = e.value;
 			return true;
