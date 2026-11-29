@@ -23,11 +23,11 @@ jobs:
     env:
       SAUCEFX_BUILD_JOBS: '2'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Skia's C++ build needs a recent clang; jammy's default is too old.
       - name: Install LLVM 18
@@ -104,14 +104,14 @@ jobs:
 
       - name: Check out the actual last pre-Rust release for EQ comparison
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: 44bff906b2865055dbd86d48c1f1c314ba7820fd
           path: eq-baseline
           persist-credentials: false
       - name: Set up Node for the original frontend
         if: github.event_name == 'pull_request'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
       - name: Render the original UI and compare the real EQ strokes
@@ -125,14 +125,14 @@ jobs:
           /usr/bin/python3 packaging/native/appimage/compare-eq-renders.py "$RUNNER_TEMP/eq-parity"
       - name: Upload EQ comparison evidence
         if: always() && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pre-rust-eq-comparison
           path: ${{ runner.temp }}/eq-parity
           if-no-files-found: warn
 
       - name: Upload AppImage artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: saucefx-native-appimage
           path: release/*.AppImage
@@ -143,9 +143,9 @@ jobs:
     name: Flatpak bundle (native UI)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       # The build sandbox has no network: vendor every crate from Cargo.lock
       # and pre-fetch the Skia binaries archive skia-bindings would download.
@@ -210,7 +210,7 @@ jobs:
       # bundle so one successful fetch covers all later runs, and retry the
       # download when the cache is cold.
       - name: Cache the 0.2.4 upgrade base
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/saucefx-old-release
           key: upgrade-base-v0.2.4
@@ -254,7 +254,7 @@ jobs:
           packaging/native/flatpak/smoke-test.sh
 
       - name: Upload Flatpak artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: saucefx-native-flatpak
           path: |
@@ -278,13 +278,13 @@ jobs:
             pipewire pipewire-pulse libpulse libxkbcommon fontconfig freetype2 libglvnd \
             zenity desktop-file-utils hicolor-icon-theme
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build package
         run: packaging/native/arch/build-pkg.sh
 
       - name: Upload Arch artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: saucefx-native-arch
           path: release/*.pkg.tar.zst
@@ -303,13 +303,13 @@ jobs:
             fontconfig-devel freetype-devel libxkbcommon-devel mesa-libGL-devel \
             mesa-libEGL-devel desktop-file-utils libappstream-glib appstream rpm-build
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build package
         run: packaging/native/rpm/build-rpm.sh
 
       - name: Upload RPM artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: saucefx-native-rpm
           path: release/*.rpm
@@ -320,11 +320,11 @@ jobs:
     name: DEB package (native UI)
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install LLVM 18
         run: |
@@ -356,7 +356,7 @@ jobs:
         run: packaging/native/deb/build-deb.sh
 
       - name: Upload DEB artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: saucefx-native-deb
           path: release/*.deb
