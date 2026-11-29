@@ -295,11 +295,6 @@ fn prepare_visible_window(window: &AppWindow, raise: bool) {
 }
 
 fn main() {
-    // wcstombs in the C shim layer is locale-dependent; the legacy JUCE host
-    // called setlocale(LC_CTYPE, "") for the same reason (Main.cpp:4929).
-    // Without it, every wide-to-narrow conversion fails for non-ASCII paths
-    // (homedir, preset names) under the default C locale.
-    unsafe { libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr().cast()) };
     let state = state_dir();
     let factory_dir = preset_library_dir();
 
