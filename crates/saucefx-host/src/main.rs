@@ -168,6 +168,27 @@ fn restore_session(binding: &Rc<RefCell<UiBinding>>, state_dir: &Path) -> bool {
     true
 }
 
+/// State files are rewritten in place every few seconds; an in-place write
+/// would leave a truncated file behind a crash or power loss, and the next
+/// start would silently fall back to the Default preset. Write to a sibling
+/// temp file and rename it over the target, so a reader sees either the old
+/// complete file or the new complete one.
+fn write_state_file(path: &Path, text: &str) -> bool {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let written = tempfile::NamedTempFile::new_in(dir).and_then(|tmp| {
+        use std::io::Write as _;
+        tmp.as_file().write_all(text.as_bytes())?;
+        tmp.persist(path).map(|_| ()).map_err(|e| e.error)
+    });
+    match written {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("saucefx: could not write {}: {e}", path.display());
+            false
+        }
+    }
+}
+
 /// Write settings.txt and preset-session.txt when their content changed.
 fn save_state(
     binding: &Rc<RefCell<UiBinding>>,
@@ -219,13 +240,12 @@ fn save_state(
     };
 
     let mut last = last_written.borrow_mut();
-    if last.0 != settings_text
-        && std::fs::write(state_dir.join("settings.txt"), &settings_text).is_ok()
+    if last.0 != settings_text && write_state_file(&state_dir.join("settings.txt"), &settings_text)
     {
         last.0 = settings_text;
     }
     if last.1 != session_text
-        && std::fs::write(state_dir.join("preset-session.txt"), &session_text).is_ok()
+        && write_state_file(&state_dir.join("preset-session.txt"), &session_text)
     {
         last.1 = session_text;
     }
