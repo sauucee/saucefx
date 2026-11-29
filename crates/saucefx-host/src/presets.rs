@@ -89,6 +89,12 @@ pub fn validate_fac_structure(text: &str) -> Result<(), &'static str> {
     labeled_int(&lines, &mut index, "Double Params Flag")?;
 
     let elements = labeled_int(&lines, &mut index, "Total number of elements")?;
+    if elements > 8 {
+        // VALS_MAX_NUM_ELEMENTS (dsp/ptutil/include/vals.h): the engine fills
+        // a fixed [8][7] array from the file and does not clamp the claimed
+        // count, so a larger one would write past the allocation.
+        return Err("the element count exceeds the eight the format defines");
+    }
     // The six Main parameter lines sit between the element count and the
     // first element block (writer layout verified across the corpus).
     for main in 0..6 {
@@ -567,6 +573,15 @@ mod tests {
         let malformed =
             valid_fac().replacen("Band 5\n", "   416.5: CF\n   0: Boost/Cut\nBand 5\n", 1);
         assert_eq!(malformed.lines().count(), valid_fac().lines().count() + 2);
+        assert!(validate_fac_structure(&malformed).is_err());
+    }
+
+    #[test]
+    fn an_element_count_beyond_the_format_is_rejected() {
+        let malformed = valid_fac().replace(
+            "1: Total number of elements",
+            "1000: Total number of elements",
+        );
         assert!(validate_fac_structure(&malformed).is_err());
     }
 
