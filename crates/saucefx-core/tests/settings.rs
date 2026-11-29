@@ -12,6 +12,8 @@ fn blank_input_yields_the_startup_defaults() {
         output_routed: false,
         output_device: String::new(),
         output_port: String::new(),
+        // The first-listen guide has not been offered to a fresh profile.
+        first_listen_hinted: false,
     };
 
     assert_eq!(saucefx_core::settings::parse_settings(""), expected);
@@ -122,7 +124,7 @@ fn invalid_values_fall_back_and_names_keep_their_identity() {
 }
 
 #[test]
-fn encode_writes_the_exact_six_key_text() {
+fn encode_writes_the_exact_key_text() {
     use saucefx_core::settings::{GuiSettings, ThemeMode, encode_settings};
 
     let routed = GuiSettings {
@@ -133,6 +135,7 @@ fn encode_writes_the_exact_six_key_text() {
         output_routed: true,
         output_device: "alsa_output.pci-0000_00_1f.3.analog-stereo".to_string(),
         output_port: "analog-output-lineout".to_string(),
+        first_listen_hinted: true,
     };
     assert_eq!(
         encode_settings(&routed).expect("representable names"),
@@ -141,7 +144,8 @@ fn encode_writes_the_exact_six_key_text() {
          autostart=on\n\
          output=saucefx\n\
          output-device=alsa_output.pci-0000_00_1f.3.analog-stereo\n\
-         output-port=analog-output-lineout\n"
+         output-port=analog-output-lineout\n\
+         hinted=on\n"
     );
 
     assert_eq!(
@@ -151,7 +155,8 @@ fn encode_writes_the_exact_six_key_text() {
          autostart=on\n\
          output=system\n\
          output-device=\n\
-         output-port=\n"
+         output-port=\n\
+         hinted=off\n"
     );
 
     let low_accent = GuiSettings {
@@ -187,8 +192,11 @@ fn legacy_fixture_round_trips_and_stays_independent_of_power_and_effects() {
     assert_eq!(parsed.output_port, "analog-output-speaker");
 
     let encoded = encode_settings(&parsed).expect("the fixture names are representable");
+    // The legacy file has no app-only key; encoding appends the hint marker
+    // behind the six legacy keys, which the legacy reader would ignore.
     assert_eq!(
-        encoded, LEGACY,
+        encoded.strip_suffix("hinted=off\n"),
+        Some(LEGACY),
         "encoding the parsed fixture reproduces it byte for byte"
     );
     assert_eq!(parse_settings(&encoded), parsed);
@@ -197,7 +205,8 @@ fn legacy_fixture_round_trips_and_stays_independent_of_power_and_effects() {
     assert!(state.set_effect(0, 7.5).is_ok());
     state.set_power(false);
     assert_eq!(
-        encoded, LEGACY,
+        encoded.strip_suffix("hinted=off\n"),
+        Some(LEGACY),
         "output routing is stored independently of power and effect values"
     );
 
@@ -214,9 +223,30 @@ fn legacy_fixture_round_trips_and_stays_independent_of_power_and_effects() {
             "autostart",
             "output",
             "output-device",
-            "output-port"
+            "output-port",
+            "hinted"
         ]
     );
+}
+
+#[test]
+fn the_first_listen_hint_marker_round_trips() {
+    use saucefx_core::settings::{GuiSettings, encode_settings, parse_settings};
+
+    assert!(parse_settings("theme=dark\nhinted=on\n").first_listen_hinted);
+    assert!(!parse_settings("hinted=off\n").first_listen_hinted);
+    assert!(
+        !parse_settings("").first_listen_hinted,
+        "a file without the key has not offered the guide yet"
+    );
+
+    let settings = GuiSettings {
+        first_listen_hinted: true,
+        ..GuiSettings::default()
+    };
+    let text = encode_settings(&settings).expect("representable");
+    assert!(text.contains("hinted=on\n"));
+    assert_eq!(parse_settings(&text), settings);
 }
 
 #[test]
