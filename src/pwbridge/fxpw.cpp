@@ -687,6 +687,24 @@ static unsigned long long tag_start_of(const char *args)
 	return start_end == end ? 0 : start;
 }
 
+/* A foreign module-null-sink may legitimately mention our sink name anywhere
+ * in its row (a user-created "SauceFX-Speaker" or a description containing
+ * it), so a reaping candidate is identified only by an exact
+ * sink_name=<name> argument, never by a substring elsewhere in the row. */
+static bool row_names_sink(const char *line, const char *sink_name)
+{
+	size_t len = strlen(sink_name);
+	for (const char *p = strstr(line, "sink_name="); p != NULL;
+	     p = strstr(p + 1, "sink_name=")) {
+		const char *value = p + strlen("sink_name=");
+		if (strncmp(value, sink_name, len) == 0 &&
+		    (value[len] == '\0' || value[len] == ' ' || value[len] == '\t' ||
+		     value[len] == '\n' || value[len] == '\''))
+			return true;
+	}
+	return false;
+}
+
 static long unload_stale_sinks(const char *sink_name, const char *our_tag_unused)
 {
 	(void)our_tag_unused;
@@ -696,10 +714,9 @@ static long unload_stale_sinks(const char *sink_name, const char *our_tag_unused
 	long reaped = 0;
 	char line[768];
 	while (fgets(line, sizeof(line), p)) {
-		if (strstr(line, "sink_name=") == NULL ||
-		    strstr(line, "module-null-sink") == NULL)
+		if (strstr(line, "module-null-sink") == NULL)
 			continue;
-		if (strstr(line, sink_name) == NULL)
+		if (!row_names_sink(line, sink_name))
 			continue;
 		long idx = strtol(line, NULL, 10);
 		if (idx <= 0)
