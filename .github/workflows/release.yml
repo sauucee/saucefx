@@ -16,8 +16,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A reusable-workflow call job accepts only a few keys — no
+  # timeout-minutes. The timeouts live inside native-packages.yml's own
+  # jobs instead.
   packages:
-    timeout-minutes: 180
     name: Build native packages
     uses: ./.github/workflows/native-packages.yml
     secrets: inherit
