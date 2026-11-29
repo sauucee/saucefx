@@ -19,19 +19,19 @@ fn zenity() -> Command {
 
 // Zenity exits 1 both when the user cancels and on some argument errors, and
 // GTK/AT-SPI stacks routinely print warnings during a plain cancel. A cancel
-// is therefore recognized by stderr holding only ordinary toolkit noise; any
-// other text stays a failure so a broken dialog never looks like a cancel.
+// is therefore recognized by stderr holding only ordinary toolkit warnings;
+// fatal messages (Gtk-ERROR "cannot open display" shares the warning format)
+// and any other text stay failures so a broken dialog never looks like a
+// cancel.
 fn stderr_is_noise(stderr: &[u8]) -> bool {
     String::from_utf8_lossy(stderr).lines().all(|line| {
         let line = line.trim_start();
         line.is_empty()
-            || line.starts_with('(')
-            || line.starts_with("**")
-            || line.starts_with("Gtk-")
-            || line.starts_with("gtk-")
-            || line.starts_with("dbind-")
-            || line.starts_with("Fontconfig")
-            || line.starts_with("libGL")
+            || line.contains("WARNING")
+            || line.contains("CRITICAL")
+            || line.contains("Gtk-Message")
+            || line.contains("Fontconfig")
+            || line.contains("libGL error")
     })
 }
 
@@ -218,6 +218,14 @@ mod tests {
             ]))
             .is_err(),
             "an option error is not a cancel"
+        );
+        assert!(
+            run(Command::new("sh").args([
+                "-c",
+                "echo '(zenity:7): Gtk-ERROR **: cannot open display' >&2; exit 1"
+            ]))
+            .is_err(),
+            "a fatal GTK error is not a cancel"
         );
     }
 
