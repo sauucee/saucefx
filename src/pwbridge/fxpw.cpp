@@ -1156,9 +1156,15 @@ extern "C" void fxpw_stop(FXPW *h)
 		pw_main_loop_quit(h->loop);
 	if (h->worker.joinable())
 		h->worker.join();
-	/* Restore a still-connected device, not a stale Bluetooth sink name. */
+	/* Restore a still-connected device, not a stale Bluetooth sink name.
+	 * A default the user picked mid-session stays untouched; the fallback
+	 * check covers the case where PulseAudio already moved the default to
+	 * auto_null after a sink loss, which would otherwise leave the system
+	 * on Dummy Output after SauceFX exits. */
 	auto snapshot = h->outputs->snapshot();
-	if (h->output_state.routed && snapshot.defaultSink == h->sink_name)
+	if (h->output_state.routed &&
+	    (snapshot.defaultSink == h->sink_name ||
+	     strncmp(snapshot.defaultSink.c_str(), "auto_null", 9) == 0))
 		if (const auto *target = saucefx::chooseOutput(snapshot,
 			h->output_state.preferred_name, h->output_state.preferred_port))
 			h->outputs->setDefault(target->name);
