@@ -972,7 +972,12 @@ fn run_ui(
             }
             if single_instance::consume_show_request(&state) {
                 if let Some(window) = window_weak.upgrade() {
-                    window.show().expect("show the SauceFX window");
+                    // A failed re-show must not abort the process (and the
+                    // running audio engine with it); log and keep going.
+                    if let Err(e) = window.show() {
+                        eprintln!("saucefx: could not re-show the window: {e}");
+                        return;
+                    }
                     prepare_visible_window(&window, true);
                     binding.borrow().sync(&window);
                 }
@@ -1105,8 +1110,14 @@ fn run_boot_phase(
             if single_instance::consume_show_request(&state)
                 && let Some(window) = window.upgrade()
             {
-                window.show().expect("show the SauceFX waiting window");
-                prepare_visible_window(&window, true);
+                // The boot wait must survive a failed re-show; the engine
+                // has not started yet, but the retry budget should not be
+                // abandoned over a mapping hiccup either.
+                if let Err(e) = window.show() {
+                    eprintln!("saucefx: could not re-show the waiting window: {e}");
+                } else {
+                    prepare_visible_window(&window, true);
+                }
             }
         });
     }
