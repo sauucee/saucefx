@@ -589,7 +589,11 @@ fn run_ui(
         let entry = autostart::autostart_entry(&launch.0, &launch.1);
         let file = autostart::autostart_file(&config_dir());
         if !autostart::apply_autostart(enabled, &file, &entry) {
-            binding.borrow_mut().set_autostart(false);
+            // A transient write failure must not rewrite the saved
+            // preference into settings.txt: the switch keeps the user's
+            // choice and the next start retries the registration. The
+            // toggle handler, by contrast, reflects the real outcome of
+            // an explicit user action.
             binding
                 .borrow_mut()
                 .show_toast("Could not update the login item.");
