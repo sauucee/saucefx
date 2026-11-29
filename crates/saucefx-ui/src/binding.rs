@@ -497,6 +497,7 @@ pub struct UiBinding {
     custom_accent: bool,
     selected_accent: usize,
     autostart: bool,
+    first_listen_hinted: bool,
     update_status: UpdateStatus,
     history: SpectrumHistory,
     preset_open: bool,
@@ -536,6 +537,7 @@ impl UiBinding {
             custom_accent: false,
             selected_accent: 0,
             autostart: true,
+            first_listen_hinted: false,
             update_status: UpdateStatus::Ready,
             history: SpectrumHistory::default(),
             preset_open: false,
@@ -1136,6 +1138,17 @@ impl UiBinding {
     /// Flip the preview autostart switch; nothing is registered.
     pub fn set_autostart(&mut self, autostart: bool) {
         self.autostart = autostart;
+    }
+
+    /// Whether the first-listen routing guide has been offered already.
+    pub fn first_listen_hinted(&self) -> bool {
+        self.first_listen_hinted
+    }
+
+    /// Mark the first-listen routing guide as offered (accepted or declined);
+    /// it never returns within this profile.
+    pub fn set_first_listen_hinted(&mut self, first_listen_hinted: bool) {
+        self.first_listen_hinted = first_listen_hinted;
     }
 
     /// Set the updater status supplied by the host.
