@@ -124,6 +124,16 @@ install -Dm0644 "$(readlink -f "$PW_LIBDIR/libpipewire-0.3.so.0")" \
     "$APPDIR/usr/lib/libpipewire-0.3.so.0"
 python3 "$SCRIPT_DIR/../../appimage/collect-licenses.py" "$APPDIR"
 
+# linuxdeploy rewrites only the main [Desktop Entry] Exec, and AppImageLauncher
+# regenerates integrated entries without the Desktop Actions, so the
+# right-click actions would resolve to a SauceFX command that is not on PATH.
+# Point the actions and TryExec at AppRun; distro packages keep Exec=SauceFX.
+sed -i \
+    -e 's/^Exec=SauceFX$/Exec=AppRun/' \
+    -e 's/^Exec=SauceFX /Exec=AppRun /' \
+    -e 's/^TryExec=SauceFX$/TryExec=AppRun/' \
+    "$APPDIR/usr/share/applications/io.github.sauucee.SauceFX.desktop"
+
 IMAGE="$RELEASE_DIR/SauceFX-$VERSION-$ARCH.AppImage"
 TEMP_IMAGE="$IMAGE.part"
 echo "==> Packing $IMAGE"
