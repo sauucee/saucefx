@@ -207,6 +207,7 @@ fn save_state(
         output_routed: output.routed,
         output_device: output.preferred_name.clone(),
         output_port: output.preferred_port.clone(),
+        first_listen_hinted: binding.first_listen_hinted(),
     };
     let Ok(settings_text) = encode_settings(&gui) else {
         return;
@@ -547,6 +548,7 @@ fn run_ui(
         }
         binding.set_custom_accent(settings.custom_accent);
         binding.set_autostart(settings.autostart);
+        binding.set_first_listen_hinted(settings.first_listen_hinted);
         let scanned = presets::scan(&factory_dir, &user_preset_dir());
         let fixtures = presets::fixtures(&engine.borrow(), &scanned);
         // The scan keeps the factory flag per file; splitting here gives the

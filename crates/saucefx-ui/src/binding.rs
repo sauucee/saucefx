@@ -1681,6 +1681,10 @@ impl UiBinding {
         window.set_app_version(Self::APP_VERSION.into());
         window.set_light(self.theme == ThemeMode::Light);
         window.set_autostart(self.autostart);
+        // The first-listen guide stays visible only while the system default
+        // is not routed through SauceFX and it has not been answered yet;
+        // accepting or routing hides it from the next sync on.
+        window.set_first_listen_hint(!self.first_listen_hinted && !self.state.output().routed);
         window.set_update_status(self.update_status.message().into());
         window.set_update_action_label(self.update_status.action_label().into());
         window.set_update_action_enabled(
@@ -1902,6 +1906,31 @@ impl UiBinding {
                 if let Some(window) = weak.upgrade() {
                     let mut state = cell.borrow_mut();
                     state.choose_output(index.max(0) as usize);
+                    state.sync(&window);
+                }
+            });
+        }
+        {
+            let cell = Rc::clone(&binding);
+            let weak = window.as_weak();
+            window.on_first_listen_accept(move || {
+                if let Some(window) = weak.upgrade() {
+                    let mut state = cell.borrow_mut();
+                    state.set_first_listen_hinted(true);
+                    // Opt-in routing takes the exact Output -> Automatic path,
+                    // so the card can never route anything the menu would not.
+                    state.choose_output(1);
+                    state.sync(&window);
+                }
+            });
+        }
+        {
+            let cell = Rc::clone(&binding);
+            let weak = window.as_weak();
+            window.on_first_listen_decline(move || {
+                if let Some(window) = weak.upgrade() {
+                    let mut state = cell.borrow_mut();
+                    state.set_first_listen_hinted(true);
                     state.sync(&window);
                 }
             });

@@ -434,8 +434,9 @@ export component AppWindow inherits Window {
         // First-listen guide (audit F12): a fresh profile sits with the power
         // on while an ordinary player still bypasses the processor, because
         // routing the system default is opt-in. Offer the step once,
-        // explicitly — the app never seizes the output on its own.
-        if root.first-listen-hint : Rectangle {
+        // explicitly — the app never seizes the output on its own. Not during
+        // the boot phase: the opaque boot card owns the window then.
+        if root.first-listen-hint && !root.boot-waiting && !root.boot-failed : Rectangle {
             width: parent.width;
             height: parent.height;
             background: Palette.overlay;
