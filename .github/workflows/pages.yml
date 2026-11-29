@@ -37,6 +37,7 @@ concurrency:
 
 jobs:
   build:
+    timeout-minutes: 30
     name: Build site
     runs-on: ubuntu-24.04
     defaults:
@@ -83,6 +84,7 @@ jobs:
           path: site/dist
 
   deploy:
+    timeout-minutes: 15
     name: Deploy to GitHub Pages
     needs: build
     runs-on: ubuntu-24.04

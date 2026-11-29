@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   appimage:
+    timeout-minutes: 120
     name: Portable AppImage (native UI)
     runs-on: ubuntu-22.04
     env:
@@ -138,6 +139,7 @@ jobs:
           if-no-files-found: error
 
   flatpak:
+    timeout-minutes: 180
     name: Flatpak bundle (native UI)
     runs-on: ubuntu-24.04
     steps:
@@ -262,6 +264,7 @@ jobs:
           if-no-files-found: error
 
   arch:
+    timeout-minutes: 60
     name: Arch pacman package (native UI)
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
@@ -288,6 +291,7 @@ jobs:
           if-no-files-found: error
 
   rpm:
+    timeout-minutes: 45
     name: RPM package (native UI)
     runs-on: ubuntu-24.04
     container: fedora:42
@@ -312,6 +316,7 @@ jobs:
           if-no-files-found: error
 
   deb:
+    timeout-minutes: 45
     name: DEB package (native UI)
     runs-on: ubuntu-22.04
     steps:

@@ -18,6 +18,7 @@ on:
 
 jobs:
   build:
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -132,6 +133,7 @@ jobs:
   # Xvfb and uploads the captures, so text-quality verdicts happen against
   # real pixels without anyone building locally.
   text-gallery:
+    timeout-minutes: 30
     needs: build
     runs-on: ubuntu-latest
     steps:
