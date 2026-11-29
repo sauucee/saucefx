@@ -1,10 +1,11 @@
 //! `settings.txt` codec.
 //!
 //! Mirrors `loadGuiSettings` / `saveGuiSettings` in `src/gui/Main.cpp:537-605`:
-//! six keys, LF-terminated, split at the first `=`. Keys are matched
-//! case-sensitively as prefixes (`"theme="`), values are trimmed for
-//! theme/accent/autostart/output but kept verbatim for the device and port
-//! names so a sink identity is never replaced by its description.
+//! their six keys, plus the app's own `hinted=` marker, LF-terminated, split
+//! at the first `=`. Keys are matched case-sensitively as prefixes
+//! (`"theme="`), values are trimmed for theme/accent/autostart/output but
+//! kept verbatim for the device and port names so a sink identity is never
+//! replaced by its description.
 
 /// Dark/light theme, stored as `dark` / `light`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
