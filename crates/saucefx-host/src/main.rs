@@ -548,9 +548,14 @@ fn run_ui(
         binding.set_custom_accent(settings.custom_accent);
         binding.set_autostart(settings.autostart);
         let scanned = presets::scan(&factory_dir, &user_preset_dir());
-        let factory = presets::fixtures(&engine.borrow(), &scanned);
+        let fixtures = presets::fixtures(&engine.borrow(), &scanned);
+        // The scan keeps the factory flag per file; splitting here gives the
+        // user's presets their own CUSTOM menu group instead of listing them
+        // under FACTORY.
+        let (factory, saved): (Vec<_>, Vec<_>) =
+            fixtures.into_iter().partition(|fixture| fixture.factory);
         let outputs = output_rows(engine.borrow().outputs());
-        binding.install_catalog(factory, Vec::new(), outputs, 1);
+        binding.install_catalog(factory, saved, outputs, 1);
     }
     // First launch (no usable session): new users start on the Default
     // preset like the reference, located by name — the scanned library's
