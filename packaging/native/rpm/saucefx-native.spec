@@ -1,5 +1,5 @@
 Name:           saucefx
-Version:        0.3.6
+Version:        0.3.7
 Release:        1%{?dist}
 Summary:        Sound EQ and audio enhancement for Linux (native Rust/Slint UI)
 License:        AGPL-3.0-or-later
@@ -53,6 +53,11 @@ appstreamcli validate --no-net \
 %license LICENSE assets/Fonts/OFL.txt
 
 %changelog
+* Sun Nov 30 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.7-1
+- Complete the 0.3.6 audit fixes: safe preset save/export/import, first-listen
+  routing guide, accessibility bridge, compact-screen layout, startup audio
+  wait, and the whole-repo bug sweep.
+
 * Sat Nov 28 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.6-1
 - Match the website EQ curve and restore the band-centered hover guide.
 

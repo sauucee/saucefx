@@ -3736,11 +3736,11 @@ dependencies = [
 
 [[package]]
 name = "saucefx-core"
-version = "0.3.6"
+version = "0.3.7"
 
 [[package]]
 name = "saucefx-host"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "async-io",
  "futures-lite",
@@ -3754,7 +3754,7 @@ dependencies = [
 
 [[package]]
 name = "saucefx-ui"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "image",
  "saucefx-core",
