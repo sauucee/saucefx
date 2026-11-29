@@ -439,16 +439,6 @@ static void capture_param_changed(void *data, uint32_t id, const struct spa_pod 
 
 	a->ch = info.info.raw.channels;
 	a->rate = info.info.raw.rate;
-	/* The engine processes 16-192 kHz at up to 8 channels (u_dfxp.h) and
-	 * only flags unsupported formats silently (dfxpBeginProcess's
-	 * unsupported_format_flag); the virtual sink and its monitor are
-	 * stereo, and the render path derives its stride from the capture
-	 * channel count. Fail loudly on anything the engine would process to
-	 * nothing instead of playing unprocessed audio. */
-	if (a->rate < 16000 || a->rate > 192000 || a->ch != 2) {
-		set_error(a, "unsupported capture format from the audio server");
-		return;
-	}
 	log_info(a, "capture negotiated: %d ch @ %d Hz, float32", a->ch, a->rate);
 }
 
