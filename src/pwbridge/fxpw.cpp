@@ -389,8 +389,8 @@ static void capture_process(void *data)
 
 static void capture_param_changed(void *data, uint32_t id, const struct spa_pod *param);
 
-static void capture_state_changed(void *data, enum pw_stream_state state,
-				  const char *error)
+static void capture_state_changed(void *data, enum pw_stream_state,
+				  enum pw_stream_state state, const char *error)
 {
 	FXPW *a = (FXPW *)data;
 
@@ -568,8 +568,8 @@ static void render_state_changed(void *data, enum pw_stream_state,
 static const struct pw_stream_events render_events = {
 	PW_VERSION_STREAM_EVENTS,
 	.state_changed = render_state_changed,
-	.param_changed = render_param_changed,
 	.io_changed = render_io_changed,
+	.param_changed = render_param_changed,
 	.process = render_process,
 };
 
