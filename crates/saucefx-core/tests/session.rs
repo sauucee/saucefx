@@ -158,7 +158,7 @@ fn incomplete_sessions_are_rejected_with_the_source_reason() {
 }
 
 #[test]
-fn band_lines_are_counted_not_covered_and_power_spellings_match() {
+fn duplicate_band_lines_do_not_cover_missing_bands_and_power_spellings_match() {
     let mut duplicated = String::from("version=1\n");
     for effect in 0..5 {
         duplicated.push_str(&format!("effect{effect}=0.000000\n"));
@@ -169,14 +169,19 @@ fn band_lines_are_counted_not_covered_and_power_spellings_match() {
         duplicated.push_str("eq0gain=-2.000000\n");
     }
 
-    let session = parse_session(&duplicated)
-        .expect("the source counts accepted eq lines, it does not require one line per band");
-    assert_eq!(session.eq_bands, 31);
-    assert_eq!(session.eq_freqs[0], 1000.0);
     assert_eq!(
-        session.eq_freqs[30], 0.0,
-        "the uncovered bands stay at zero, exactly like the source arrays"
+        parse_session(&duplicated),
+        Err(SessionError::MissingFrequencies),
+        "repeating one slot must not stand in for the bands it does not cover"
     );
+
+    // A repeated line is tolerated when every claimed band is still covered.
+    let extra = format!(
+        "eq0freq=999.000000\neq0gain=8.000000\n{}",
+        synthetic_session("1", 1)
+    );
+    let session = parse_session(&extra).expect("a duplicated slot among covered bands is valid");
+    assert_eq!(session.eq_freqs[0], 20.0, "the last value for a slot wins");
 
     for (spelling, expected) in [("off", false), ("0", false), ("false", true), ("", true)] {
         let text = synthetic_session(spelling, 1);

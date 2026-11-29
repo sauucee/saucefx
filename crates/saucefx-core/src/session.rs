@@ -93,8 +93,8 @@ pub fn parse_session(text: &str) -> Result<PresetSession, SessionError> {
     let mut bands_raw = 0i32;
     let mut eq_freqs = [0.0f32; SESSION_MAX_BANDS];
     let mut eq_gains = [0.0f32; SESSION_MAX_BANDS];
-    let mut freq_seen = 0usize;
-    let mut gain_seen = 0usize;
+    let mut freq_seen = [false; SESSION_MAX_BANDS];
+    let mut gain_seen = [false; SESSION_MAX_BANDS];
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -131,10 +131,10 @@ pub fn parse_session(text: &str) -> Result<PresetSession, SessionError> {
                 let slot = index as usize;
                 if key_tail.contains("freq") {
                     eq_freqs[slot] = v;
-                    freq_seen += 1;
+                    freq_seen[slot] = true;
                 } else if key_tail.contains("gain") {
                     eq_gains[slot] = v;
-                    gain_seen += 1;
+                    gain_seen[slot] = true;
                 }
             }
         }
@@ -152,10 +152,12 @@ pub fn parse_session(text: &str) -> Result<PresetSession, SessionError> {
     if !(1..=SESSION_MAX_BANDS).contains(&eq_bands) {
         return Err(SessionError::BandCountOutOfRange(eq_bands));
     }
-    if freq_seen < eq_bands {
+    // A corrupt file can repeat one slot many times; require every band the
+    // file claims to contain instead of merely the right number of lines.
+    if freq_seen[..eq_bands].iter().any(|seen| !seen) {
         return Err(SessionError::MissingFrequencies);
     }
-    if gain_seen < eq_bands {
+    if gain_seen[..eq_bands].iter().any(|seen| !seen) {
         return Err(SessionError::MissingGains);
     }
 
