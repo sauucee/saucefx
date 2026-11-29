@@ -113,6 +113,13 @@ export component AppWindow inherits Window {
     in property <bool> save-valid: false;
     in property <bool> toast-visible: false;
     in property <string> toast-message: "";
+    // Boot phase (audit-036 #1): the host shows the window in the waiting
+    // state while the audio engine retries, and in the failure state when
+    // the retry budget is spent. Both render the opaque boot overlay; the
+    // failure card adds the engine error and the Try again / Quit actions.
+    in property <bool> boot-waiting: false;
+    in property <bool> boot-failed: false;
+    in property <string> boot-error: "";
     out property <bool> preset-selector-focused: preset-selector.keyboard-focused;
     out property <bool> output-selector-focused: output-selector.keyboard-focused;
     out property <bool> power-focused: app-header.power-focused;
@@ -153,6 +160,8 @@ export component AppWindow inherits Window {
     callback minimize-clicked();
     callback drag-requested();
     callback menu-dismissed();
+    callback boot-retry-clicked();
+    callback boot-quit-clicked();
 
     shell := Rectangle {
         x: root.width < Layout.window-width ? -root.horizontal-offset * 1px : 0px;
@@ -423,6 +432,136 @@ export component AppWindow inherits Window {
             message: root.toast-message;
             y: parent.height - 54px;
             x: (parent.width - self.width) / 2;
+        }
+
+        // Boot-phase overlay (audit-036 #1): while the audio engine is still
+        // starting, the shell must not present itself as a working mixer.
+        // The opaque card covers every control until the engine is up; when
+        // the retry budget is spent it stays up with the engine error and
+        // the Try again / Quit actions instead of a silent exit.
+        if root.boot-waiting || root.boot-failed : Rectangle {
+            width: parent.width;
+            height: parent.height;
+            border-radius: Layout.shell-radius;
+            background: Palette.bg;
+
+            // Swallow all pointer input: nothing underneath is wired yet.
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                alignment: center;
+                spacing: 10px;
+                padding-left: 60px;
+                padding-right: 60px;
+
+                Text {
+                    text: root.boot-failed ? "Audio did not start" : "Waiting for audio…";
+                    color: Palette.text;
+                    font-family: Typography.family;
+                    font-size: Typography.title;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                if !root.boot-failed : Text {
+                    text: "SauceFX will finish starting when the desktop sound system is available. This can take a few seconds after login.";
+                    color: Palette.muted;
+                    font-family: Typography.family;
+                    font-size: Typography.body;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                if root.boot-failed : Text {
+                    text: root.boot-error;
+                    color: Palette.muted;
+                    font-family: Typography.family;
+                    font-size: Typography.body;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                if root.boot-failed : Text {
+                    text: "Make sure your desktop's sound service (PipeWire or PulseAudio) is running, then try again.";
+                    color: Palette.muted;
+                    font-family: Typography.family;
+                    font-size: Typography.body;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+
+            // Fixed action row pinned above the bottom edge: a deterministic
+            // target for pointer users and the startup regression tests.
+            if root.boot-failed : Rectangle {
+                y: parent.height - 84px;
+                height: 28px;
+                width: parent.width;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 108px;
+                        height: 28px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: retry-ta.has-hover ? Palette.accent-border : Palette.border;
+                        background: retry-ta.has-hover ? Palette.accent-wash : Palette.surface-2;
+
+                        Text {
+                            text: "Try again";
+                            color: Palette.text-soft;
+                            font-family: Typography.family;
+                            font-size: Typography.small;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        retry-ta := TouchArea {
+                            accessible-role: button;
+                            accessible-label: "Try again";
+                            accessible-action-default => { if (self.enabled) { self.clicked(); } }
+                            mouse-cursor: pointer;
+                            clicked => { root.boot-retry-clicked(); }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 84px;
+                        height: 28px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: boot-quit-ta.has-hover ? Palette.border-strong : Palette.border;
+                        background: boot-quit-ta.has-hover ? Palette.danger-wash : Palette.surface-2;
+
+                        Text {
+                            text: "Quit";
+                            color: boot-quit-ta.has-hover ? Palette.danger : Palette.text-soft;
+                            font-family: Typography.family;
+                            font-size: Typography.small;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        boot-quit-ta := TouchArea {
+                            accessible-role: button;
+                            accessible-label: "Quit SauceFX";
+                            accessible-action-default => { if (self.enabled) { self.clicked(); } }
+                            mouse-cursor: pointer;
+                            clicked => { root.boot-quit-clicked(); }
+                        }
+                    }
+                }
+            }
         }
     }
 

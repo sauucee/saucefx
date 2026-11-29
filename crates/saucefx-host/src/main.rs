@@ -11,10 +11,10 @@ mod single_instance;
 mod updater;
 mod visualizer;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use saucefx_core::session::{PresetSession, SESSION_MAX_BANDS, encode_session, parse_session};
 use saucefx_core::settings::{GuiSettings, ThemeMode, encode_settings, parse_settings};
@@ -26,6 +26,17 @@ use slint::{ComponentHandle, Timer, TimerMode};
 
 const OUTPUT_INTERVAL_MS: u64 = 1000;
 const SAVE_INTERVAL_MS: u64 = 2000;
+
+/// Boot-phase window captions (audit-036 #1): the user sees what the window
+/// is doing while the audio stack lags, the desktop shell carries the state,
+/// and the startup regression tests read the phase from the title.
+const BOOT_WAITING_CAPTION: &str = "SauceFX — waiting for audio";
+const BOOT_FAILED_CAPTION: &str = "SauceFX — audio unavailable";
+
+/// Yield between showing the boot window and the first engine attempt so
+/// the waiting card is painted before `fxpw_start` can block the UI thread
+/// (audit-036 #3).
+const BOOT_FIRST_PAINT_DELAY: Duration = Duration::from_millis(250);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -336,22 +347,134 @@ fn main() {
     // The pipeline must exist before the catalog can read preset names.
     // At login the session audio stack can lag the app by seconds, so the
     // start is retried within a budget instead of leaving a windowless
-    // process behind (the boot failure reported while testing 0.3.3).
-    let engine = fxpw::start_with_retry(
-        || {
-            fxpw::FxpwEngine::start().map_err(|error| {
-                eprintln!("saucefx: {error}; retrying the audio engine");
-                error.to_string()
-            })
-        },
-        fxpw::ENGINE_START_MAX_ATTEMPTS,
-        &mut |delay| std::thread::sleep(delay),
-    )
-    .unwrap_or_else(|| {
-        eprintln!("saucefx: audio engine did not come up after retries");
-        std::process::exit(1);
-    });
+    // process behind (the boot failure reported while testing 0.3.3). A
+    // deliberate Open must never spend that budget invisibly (audit-036
+    // #1), and its window must be on screen before the first attempt can
+    // block (audit-036 #3): a foreground launch goes straight to the boot
+    // phase, which shows the window and spends the whole budget on the UI
+    // thread. Only the headless login keeps the windowless first attempt.
+    if !auto_start_launch {
+        run_boot_phase(settings, state, factory_dir, 0, String::new());
+    }
+    let engine = match fxpw::FxpwEngine::start().map_err(|error| {
+        eprintln!("saucefx: {error}; retrying the audio engine");
+        error.to_string()
+    }) {
+        Ok(engine) => engine,
+        Err(first_error) => {
+            // Headless login: keep the windowless retry (the display is not
+            // even connected at this point), but a second Open during the
+            // wait is a user request to see a window, not for another
+            // engine — abort the budget and hand over to the visible boot
+            // phase with whatever is left of it.
+            let attempts = Cell::new(1u32);
+            let show_requested = Cell::new(false);
+            // The failure card shows what actually broke last, not attempt
+            // #1's stale message.
+            let last_error = RefCell::new(first_error.clone());
+            match fxpw::start_with_retry(
+                || {
+                    attempts.set(attempts.get() + 1);
+                    fxpw::FxpwEngine::start().map_err(|error| {
+                        eprintln!("saucefx: {error}; retrying the audio engine");
+                        *last_error.borrow_mut() = error.clone();
+                        error
+                    })
+                },
+                // The first attempt above already spent one slot of the
+                // budget; retry with exactly the remainder so the launch
+                // cannot exceed ENGINE_START_MAX_ATTEMPTS attempts.
+                fxpw::ENGINE_START_MAX_ATTEMPTS.saturating_sub(attempts.get()),
+                &mut |delay| {
+                    let deadline = Instant::now() + delay;
+                    while Instant::now() < deadline {
+                        if single_instance::consume_show_request(&state) {
+                            show_requested.set(true);
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    false
+                },
+            ) {
+                Some(engine) => engine,
+                None if show_requested.get() => {
+                    run_boot_phase(
+                        settings.clone(),
+                        state,
+                        factory_dir,
+                        attempts.get(),
+                        last_error.into_inner(),
+                    );
+                }
+                None => {
+                    // The budget ran out with an Open still pending (the
+                    // marker can land between the last attempt and this
+                    // wake-up): a deliberate Open gets the visible boot
+                    // phase instead of a silent exit.
+                    if single_instance::consume_show_request(&state) {
+                        run_boot_phase(
+                            settings.clone(),
+                            state,
+                            factory_dir,
+                            attempts.get(),
+                            last_error.into_inner(),
+                        );
+                    }
+                    eprintln!("saucefx: audio engine did not come up after retries");
+                    std::process::exit(1);
+                }
+            }
+        }
+    };
 
+    // Nothing above touches the window: the session UI (model, wiring,
+    // timers, event loop) lives in run_ui so the visible boot phase can
+    // enter it from its retry loop as well.
+    let ui = run_ui(
+        engine,
+        &settings,
+        state,
+        factory_dir,
+        auto_start_launch,
+        None,
+    );
+    if ui.is_none() {
+        // The headless login wait was ended by a Quit request; the engine
+        // is already stopped and no window was created.
+        return;
+    }
+    // `ui` owns the window and the timers. Slint stops a timer when its
+    // handle drops, so the value must outlive the event loop — it sits in
+    // this frame until main returns.
+    slint::run_event_loop_until_quit().expect("run the SauceFX event loop");
+}
+
+/// Everything the session UI keeps alive: the window and its timers. Slint
+/// timers stop when dropped, so the owner must hold this until the event
+/// loop ends.
+struct RunningUi {
+    #[allow(dead_code)] // held for the window's lifetime, never read
+    window: AppWindow,
+    #[allow(dead_code)] // held so the timers outlive the loop, never read
+    timers: Vec<Timer>,
+}
+
+/// The whole session UI: model construction from the live engine, the real
+/// window, its wiring and its timers. `window` passes an already-created
+/// window (the visible boot phase reuses the one it showed while waiting);
+/// None creates it here, which keeps the healthy startup flow identical to
+/// the pre-boot-phase code. Returns None when the headless login wait was
+/// ended by a Quit request (no window, engine already stopped); otherwise
+/// the caller must keep the returned UI alive while the event loop runs.
+fn run_ui(
+    engine: Rc<RefCell<fxpw::FxpwEngine>>,
+    settings: &GuiSettings,
+    state: PathBuf,
+    factory_dir: PathBuf,
+    auto_start_launch: bool,
+    window: Option<AppWindow>,
+) -> Option<RunningUi> {
     // Construct only the model here. On native Wayland even constructing a
     // hidden window can register a top-level window with the desktop shell.
     let binding = Rc::new(RefCell::new(UiBinding::new()));
@@ -430,7 +553,7 @@ fn main() {
         loop {
             if single_instance::consume_quit_request(&state) {
                 engine.borrow_mut().stop();
-                return;
+                return None;
             }
             if single_instance::consume_show_request(&state) {
                 break;
@@ -438,7 +561,10 @@ fn main() {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    let window = AppWindow::new().expect("create the SauceFX window");
+    let window = match window {
+        Some(window) => window,
+        None => AppWindow::new().expect("create the SauceFX window"),
+    };
     slint::set_xdg_app_id("io.github.sauucee.SauceFX").expect("set desktop application identity");
     let binding = UiBinding::attach(&window, binding);
     let updates = Rc::new(RefCell::new(updater::Updater::new()));
@@ -792,5 +918,258 @@ fn main() {
         });
     }
 
+    // The timers keep the session current for the rest of the process; hand
+    // them to the caller together with the window, because a dropped Timer
+    // stops.
+    Some(RunningUi {
+        window,
+        timers: vec![update_timer, output_timer, save_timer, restore_timer],
+    })
+}
+
+/// The boot-phase state owner (audit-036 #1 review): one `Cell` decides
+/// which card is up. Every transition goes through [`set_boot_phase`], and
+/// the Try-again handler only acts from `Failed`, switching synchronously
+/// to `Waiting` — which hides the card's buttons, so duplicate activation
+/// is impossible.
+#[derive(Clone, Copy, PartialEq)]
+enum BootPhase {
+    /// Visible waiting card; a boot future holds the remaining budget.
+    Waiting,
+    /// Budget spent: the failure card with the Try again / Quit actions.
+    Failed,
+    /// Engine up: the window is the working session.
+    Running,
+}
+
+/// Write one boot phase to the window: the overlay variant and the caption
+/// the desktop shell (and the startup regression tests) read.
+fn set_boot_phase(window: &AppWindow, phase: BootPhase) {
+    match phase {
+        BootPhase::Waiting => {
+            window.set_boot_waiting(true);
+            window.set_boot_failed(false);
+            window.set_window_caption(BOOT_WAITING_CAPTION.into());
+        }
+        BootPhase::Failed => {
+            window.set_boot_waiting(false);
+            window.set_boot_failed(true);
+            window.set_window_caption(BOOT_FAILED_CAPTION.into());
+        }
+        BootPhase::Running => {
+            window.set_boot_waiting(false);
+            window.set_boot_failed(false);
+            window.set_window_caption("SauceFX".into());
+        }
+    }
+}
+
+/// The visible boot phase (audit-036 #1): a deliberate Open whose engine is
+/// not up yet must see a window immediately and must not spend the retry
+/// budget invisibly or exit with stderr only. The real window is shown in
+/// the waiting state before the first attempt, and the budget is retried on
+/// the UI thread — the fxpw calls live on the event-loop thread, where every
+/// other engine call already lives. On success the very same window becomes
+/// the working session via run_ui (no second Open is waited for: the boot
+/// window already is the answered foreground request); on a spent budget
+/// the failure card offers a working Try again instead of the old silent
+/// exit. Both a foreground launch and a headless login whose budget was
+/// aborted by a second Open enter here; a healthy autostart launch never
+/// does (no window exists until the user's first Open).
+///
+/// Responsiveness bounds (audit-036 #3): the waiting card is painted before
+/// the first attempt, and the retry delay awaits an event-loop timer, so
+/// the loop runs between attempts. The audited paths stay responsive —
+/// missing audio sockets fail fast, and a healthy server starts in seconds.
+/// Residual exposure: `fxpw_start` itself can block for up to ~15s per
+/// attempt (the bridge waits for outputs and the pipeline; fxpw.cpp) and
+/// must stay on this thread — the engine handle is !Send and fxpw forbids
+/// concurrent fxpw_* calls — so a half-alive audio server (sockets up,
+/// pipeline never ready) freezes the boot window for the duration of each
+/// such attempt. The surface resumes between attempts; not universally
+/// responsive.
+///
+/// Runs the event loop until the session ends and never returns.
+fn run_boot_phase(
+    settings: GuiSettings,
+    state: PathBuf,
+    factory_dir: PathBuf,
+    attempts_spent: u32,
+    first_error: String,
+) -> ! {
+    let window = AppWindow::new().expect("create the SauceFX window");
+    // The app identity must be set before the first map, so the waiting
+    // window already belongs to the SauceFX desktop application.
+    slint::set_xdg_app_id("io.github.sauucee.SauceFX").expect("set desktop application identity");
+    set_boot_phase(&window, BootPhase::Waiting);
+    window.set_boot_error(first_error.into());
+    window.show().expect("show the SauceFX waiting window");
+    prepare_visible_window(&window, true);
+    // Closing the boot window ends the process: no engine is running yet,
+    // so there is nothing to hide-to-background for.
+    window.window().on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
+    });
+    let phase = Rc::new(Cell::new(BootPhase::Waiting));
+    // The session UI (window + timers) is stored here by the boot future
+    // once the engine is up. This slot on the run_boot_phase frame owns it
+    // across the event loop: i-slint-core keeps a spawned future alive only
+    // while a pending timer's waker holds the runner (future.rs drops it
+    // once the last wake-up is processed), so a parked future must never be
+    // the owner of the session timers. The retry handler upgrades a Weak to
+    // this slot, which keeps the slot the only strong owner (no window ->
+    // closure -> slot cycle) so the drop below really tears the session
+    // down.
+    let ui_slot: Rc<RefCell<Option<RunningUi>>> = Rc::new(RefCell::new(None));
+    // Second-launch markers while booting: a Quit request ends the process
+    // (nothing to save or stop before the engine exists) and an Open raises
+    // the already-visible boot window. Once the session owns the window the
+    // markers belong to run_ui's restore timer.
+    let boot_timer = Timer::default();
+    {
+        let phase = Rc::clone(&phase);
+        let window = window.as_weak();
+        let state = state.clone();
+        boot_timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+            if phase.get() == BootPhase::Running {
+                return;
+            }
+            if single_instance::consume_quit_request(&state) {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            if single_instance::consume_show_request(&state)
+                && let Some(window) = window.upgrade()
+            {
+                window.show().expect("show the SauceFX waiting window");
+                prepare_visible_window(&window, true);
+            }
+        });
+    }
+    // Quit has nothing to save or stop before the engine exists.
+    window.on_boot_quit_clicked(|| {
+        let _ = slint::quit_event_loop();
+    });
+    // Try again restarts a fresh budget. The button exists only while the
+    // failure card is up, and the synchronous Failed -> Waiting switch
+    // below hides it before the new future starts, so a second click cannot
+    // start a second future.
+    {
+        let weak = window.as_weak();
+        let phase = Rc::clone(&phase);
+        let ui_slot = Rc::downgrade(&ui_slot);
+        let settings = settings.clone();
+        let state = state.clone();
+        let factory_dir = factory_dir.clone();
+        window.on_boot_retry_clicked(move || {
+            if phase.get() != BootPhase::Failed {
+                return;
+            }
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let Some(ui_slot) = ui_slot.upgrade() else {
+                return;
+            };
+            phase.set(BootPhase::Waiting);
+            set_boot_phase(&window, BootPhase::Waiting);
+            spawn_boot_future(
+                &window,
+                &settings,
+                &state,
+                &factory_dir,
+                &phase,
+                0,
+                &ui_slot,
+            );
+        });
+    }
+    spawn_boot_future(
+        &window,
+        &settings,
+        &state,
+        &factory_dir,
+        &phase,
+        attempts_spent,
+        &ui_slot,
+    );
     slint::run_event_loop_until_quit().expect("run the SauceFX event loop");
+    // The session ended: Quit already saved and stopped the engine, and
+    // dropping the slot stops the session timers (the window drops with
+    // them). The boot timer cannot fire anymore — the loop is gone.
+    drop(ui_slot);
+    std::process::exit(0);
+}
+
+/// One audio-wait run on the UI thread: paint the waiting card first, then
+/// try the engine with the same attempt/delay cadence as
+/// `start_with_retry`, and on success turn the boot window into the working
+/// session. `attempts_spent` continues the budget of the launch that
+/// entered the boot phase; a user-pressed Try again passes 0 for a fresh
+/// budget. The future owns nothing long-lived: on success it hands the
+/// `RunningUi` to `ui_slot` (owned by run_boot_phase across the event
+/// loop) and ends — i-slint-core keeps a spawned future alive only while a
+/// pending timer's waker holds its runner (i-slint-core/future.rs), so a
+/// parked future must not be the owner of the session timers.
+fn spawn_boot_future(
+    window: &AppWindow,
+    settings: &GuiSettings,
+    state: &Path,
+    factory_dir: &Path,
+    phase: &Rc<Cell<BootPhase>>,
+    attempts_spent: u32,
+    ui_slot: &Rc<RefCell<Option<RunningUi>>>,
+) {
+    let weak = window.as_weak();
+    let settings = settings.clone();
+    let state = state.to_path_buf();
+    let factory_dir = factory_dir.to_path_buf();
+    let phase = Rc::clone(phase);
+    let ui_slot = Rc::clone(ui_slot);
+    slint::spawn_local(async move {
+        let Some(window) = weak.upgrade() else {
+            return;
+        };
+        // First paint before the first attempt (audit-036 #3): yield to the
+        // event loop so the waiting card is on screen before fxpw_start can
+        // block this thread.
+        async_io::Timer::after(BOOT_FIRST_PAINT_DELAY).await;
+        let mut spent = attempts_spent;
+        let engine = loop {
+            if spent >= fxpw::ENGINE_START_MAX_ATTEMPTS {
+                // The budget is gone without a live engine: stay visible and
+                // actionable instead of the old exit with stderr only.
+                phase.set(BootPhase::Failed);
+                set_boot_phase(&window, BootPhase::Failed);
+                return;
+            }
+            if spent > attempts_spent {
+                // The delay between attempts runs on the event loop, so the
+                // waiting card stays responsive; the attempt itself is the
+                // only blocking stretch (see run_boot_phase's exposure
+                // note). No delay after the final failure — the failure
+                // card comes up at once, like start_with_retry.
+                async_io::Timer::after(fxpw::ENGINE_START_RETRY_DELAY).await;
+            }
+            spent += 1;
+            match fxpw::FxpwEngine::start() {
+                Ok(engine) => break engine,
+                Err(error) => {
+                    eprintln!("saucefx: {error}; retrying the audio engine");
+                    window.set_boot_error(error.into());
+                }
+            }
+        };
+        // The engine is up: hide the boot card and turn the very same
+        // window into the working session. run_ui must not take the
+        // headless wait here — the foreground intent was already expressed
+        // when this window was shown (audit-036 #1: no second Open).
+        phase.set(BootPhase::Running);
+        set_boot_phase(&window, BootPhase::Running);
+        let ui = run_ui(engine, &settings, state, factory_dir, false, Some(window))
+            .expect("attach the session UI to the boot window");
+        *ui_slot.borrow_mut() = Some(ui);
+    })
+    .expect("run the audio wait on the UI thread");
 }

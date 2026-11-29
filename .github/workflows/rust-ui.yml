@@ -64,6 +64,21 @@ jobs:
           path: updater-scenes/*.png
           if-no-files-found: error
 
+      # audit-036 fix #1: keep pixel evidence of the boot overlay states.
+      - name: Capture boot phase states
+        run: |
+          mkdir -p boot-scenes
+          for scene in boot-waiting boot-failed; do
+            target/release/capture "$scene" "boot-scenes/$scene.png"
+          done
+
+      - name: Upload boot-state captures
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-states-${{ github.sha }}
+          path: boot-scenes/*.png
+          if-no-files-found: error
+
       - name: Capture EQ Skia scenes
         run: |
           chmod +x target/release/preview-skia

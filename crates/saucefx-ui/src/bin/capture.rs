@@ -4,7 +4,7 @@
 //!
 //! Usage: capture <scene> <output.png>
 //! Scenes mirror the preview's: default, menu, settings, save, off, light,
-//! eq, eq-hover, empty.
+//! eq, eq-hover, empty, boot-waiting, boot-failed.
 
 use std::rc::Rc;
 
@@ -159,6 +159,23 @@ fn main() {
     let binding = UiBinding::install(&app);
     apply_scene(&mut binding.borrow_mut(), &scene);
     binding.borrow().sync(&app);
+    // Boot-phase scenes (audit-036 #1): the overlay the host shows while the
+    // engine retries, and the failure card it ends on when the budget is
+    // spent. The captions mirror the host's BOOT_*_CAPTION constants; the
+    // overlay covers the mixer, so no synthetic state is needed underneath.
+    if scene == "boot-waiting" || scene == "boot-failed" {
+        app.set_boot_waiting(scene == "boot-waiting");
+        app.set_boot_failed(scene == "boot-failed");
+        app.set_boot_error("cannot connect to PipeWire Pulse server".into());
+        app.set_window_caption(
+            if scene == "boot-failed" {
+                "SauceFX — audio unavailable"
+            } else {
+                "SauceFX — waiting for audio"
+            }
+            .into(),
+        );
+    }
     eprintln!("capture: focus={}", app.get_focus_report());
 
     window.request_redraw();
