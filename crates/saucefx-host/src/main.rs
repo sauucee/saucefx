@@ -281,7 +281,13 @@ fn main() {
     // process lifetime. A second launch drops a show.request marker and
     // leaves without starting a second engine/sink — silently when the
     // launch came from login autostart (Main.cpp's instance lock).
-    std::fs::create_dir_all(&state).ok();
+    if let Err(e) = std::fs::create_dir_all(&state) {
+        eprintln!(
+            "saucefx: cannot create the state directory {}: {e}",
+            state.display()
+        );
+        std::process::exit(1);
+    }
     let auto_start_launch = std::env::args().any(|arg| arg == "--autostart");
     let restart_launch = std::env::args().any(|arg| arg == "--restart-wait");
     let quit_launch = std::env::args().any(|arg| arg == "--quit");
@@ -291,7 +297,13 @@ fn main() {
         .create(true)
         .truncate(false)
         .open(single_instance::lock_file(&state))
-        .expect("create the app.lock file");
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "saucefx: cannot open {}: {e}",
+                single_instance::lock_file(&state).display()
+            );
+            std::process::exit(1);
+        });
     {
         let wait = if restart_launch {
             Duration::from_secs(15)
@@ -300,8 +312,13 @@ fn main() {
         };
         if !single_instance::acquire(&lock, wait).expect("acquire the SauceFX process lock") {
             if quit_launch {
-                single_instance::write_quit_request(&state)
-                    .expect("send Quit to the running SauceFX instance");
+                if let Err(e) = single_instance::write_quit_request(&state) {
+                    eprintln!(
+                        "saucefx: cannot write {}: {e}",
+                        single_instance::quit_request_file(&state).display()
+                    );
+                    std::process::exit(1);
+                }
                 return;
             }
             if !auto_start_launch {
