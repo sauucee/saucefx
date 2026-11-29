@@ -30,7 +30,10 @@ DEFINES := -DDSPSOFT_TARGET -DPT_DSP_BUILD=PT_DSP_DFX -DPT_NON_MFC -DNDEBUG
 # has been validated against. -fno-strict-aliasing: legacy C DSP code
 # predates strict-aliasing rules.
 COMMON   := -O2 -funsigned-char -fno-strict-aliasing -w
-CFLAGS   := $(COMMON) -std=c99 -MMD
+# Strict c99 hides the POSIX declarations (nanosleep, struct timespec) the
+# shims and dsp helpers use; _DEFAULT_SOURCE restores glibc's default
+# visibility (C++ builds get it from g++'s implicit _GNU_SOURCE).
+CFLAGS   := $(COMMON) -std=c99 -MMD -D_DEFAULT_SOURCE
 CXXFLAGS := $(COMMON) -std=c++17 -MMD
 
 # Include order mirrors the MSVC project + the SauceFX shim dir first so the
