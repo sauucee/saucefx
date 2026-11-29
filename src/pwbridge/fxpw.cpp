@@ -17,6 +17,9 @@
 
 #include <DfxDsp.h>
 #include <dfxpDefs.h>
+/* valsCheckFileType gates preset-name reads; OKAY/IS_TRUE live in codedefs. */
+#include <codedefs.h>
+#include <vals.h>
 
 #include "fxpw.h"
 #include "outputs.h"
