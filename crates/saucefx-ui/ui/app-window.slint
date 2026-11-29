@@ -1,6 +1,7 @@
 // The preview shell. Geometry and colors come from Layout/Palette, which mirror
 // frontend/src/styles.css; nothing here invents a new design.
 import { Layout, Palette, Typography } from "palette.slint";
+import { Slider } from "std-widgets.slint";
 import { AppHeader } from "header.slint";
 import { MenuEntry, MenuPopup, SelectorField } from "selectors.slint";
 import { Spectrum } from "spectrum.slint";
@@ -13,10 +14,26 @@ import { Toast } from "toast.slint";
 export { Layout, Palette, Typography }
 
 export component AppWindow inherits Window {
-    title: "SauceFX Rust UI Preview \u{2014} no audio connection";
+    in property <string> window-caption: "SauceFX";
+    title: root.window-caption;
     no-frame: true;
-    width: Layout.window-width;
-    height: Layout.window-height;
+    in property <length> screen-width: Layout.window-width;
+    in property <length> screen-height: Layout.window-height;
+    width: min(Layout.window-width, root.screen-width);
+    height: min(Layout.window-height, root.screen-height);
+    property <float> horizontal-offset: 0;
+    property <float> vertical-offset: 0;
+    // Dialogs live in the pannable shell. Center them in the *visible* area,
+    // not in the off-screen workspace. If the card itself cannot fit, keep it
+    // in the scrollable canvas so both ends are still reachable.
+    private property <length> visible-width: root.width - (root.height < Layout.window-height ? 20px : 0px);
+    private property <length> visible-height: root.height - (root.width < Layout.window-width ? 20px : 0px);
+    pure function dialog-x(w: length) -> length {
+        return root.visible-width >= w ? (root.visible-width - w) / 2 - shell.x : (shell.width - w) / 2;
+    }
+    pure function dialog-y(h: length) -> length {
+        return root.visible-height >= h ? (root.visible-height - h) / 2 - shell.y : max(0px, (shell.height - h) / 2);
+    }
     background: transparent;
     default-font-family: Typography.family;
 
@@ -96,6 +113,14 @@ export component AppWindow inherits Window {
     in property <bool> save-valid: false;
     in property <bool> toast-visible: false;
     in property <string> toast-message: "";
+    in property <bool> first-listen-hint: false;
+    // Boot phase (audit-036 #1): the host shows the window in the waiting
+    // state while the audio engine retries, and in the failure state when
+    // the retry budget is spent. Both render the opaque boot overlay; the
+    // failure card adds the engine error and the Try again / Quit actions.
+    in property <bool> boot-waiting: false;
+    in property <bool> boot-failed: false;
+    in property <string> boot-error: "";
     out property <bool> preset-selector-focused: preset-selector.keyboard-focused;
     out property <bool> output-selector-focused: output-selector.keyboard-focused;
     out property <bool> power-focused: app-header.power-focused;
@@ -117,6 +142,8 @@ export component AppWindow inherits Window {
     callback output-toggle();
     callback preset-chosen(int);
     callback output-chosen(int);
+    callback first-listen-accept();
+    callback first-listen-decline();
     callback settings-clicked();
     callback settings-closed();
     callback theme-changed(bool);
@@ -136,12 +163,14 @@ export component AppWindow inherits Window {
     callback minimize-clicked();
     callback drag-requested();
     callback menu-dismissed();
+    callback boot-retry-clicked();
+    callback boot-quit-clicked();
 
     shell := Rectangle {
-        x: 0;
-        y: 0;
-        width: min(Layout.window-width, parent.width);
-        height: min(Layout.window-height, parent.height);
+        x: root.width < Layout.window-width ? -root.horizontal-offset * 1px : 0px;
+        y: root.height < Layout.window-height ? -root.vertical-offset * 1px : 0px;
+        width: Layout.window-width;
+        height: Layout.window-height;
         border-radius: Layout.shell-radius;
         background: Palette.bg;
         border-width: 1px;
@@ -333,8 +362,8 @@ export component AppWindow inherits Window {
 
         settings-dialog := SettingsDialog {
             visible: root.settings-open;
-            x: (parent.width - self.width) / 2;
-            y: max(16px, (parent.height - self.height) / 2);
+            x: root.dialog-x(self.width);
+            y: root.dialog-y(self.height);
             light: root.light;
             autostart: root.autostart;
             custom-accent: root.custom-accent;
@@ -391,8 +420,8 @@ export component AppWindow inherits Window {
 
         save-dialog := SavePresetDialog {
             visible: root.save-open;
-            x: (parent.width - self.width) / 2;
-            y: max(16px, (parent.height - self.height) / 2);
+            x: root.dialog-x(self.width);
+            y: root.dialog-y(self.height);
             name: root.save-name;
             valid: root.save-valid;
             error: root.save-error;
@@ -402,11 +431,295 @@ export component AppWindow inherits Window {
             cancelled => { root.dismiss-save(); }
         }
 
+        // First-listen guide (audit F12): a fresh profile sits with the power
+        // on while an ordinary player still bypasses the processor, because
+        // routing the system default is opt-in. Offer the step once,
+        // explicitly — the app never seizes the output on its own. Not during
+        // the boot phase: the opaque boot card owns the window then.
+        if root.first-listen-hint && !root.boot-waiting && !root.boot-failed : Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: Palette.overlay;
+
+            // Backdrop click declines; the card blocks clicks inside.
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.first-listen-decline(); }
+            }
+
+            Rectangle {
+                width: 336px;
+                x: root.dialog-x(self.width);
+                y: root.dialog-y(self.height);
+                border-radius: Layout.shell-radius;
+                background: Palette.bg;
+                border-width: 1px;
+                border-color: Palette.border;
+
+                TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                }
+
+                VerticalLayout {
+                    padding: 21px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Play through SauceFX?";
+                        color: Palette.text;
+                        font-family: Typography.family;
+                        font-size: Typography.title;
+                        font-weight: 600;
+                    }
+                    Text {
+                        width: parent.width;
+                        wrap: word-wrap;
+                        color: Palette.text-soft;
+                        font-family: Typography.family;
+                        font-size: 12px;
+                        text: "Effects are on, but an ordinary player still sends audio straight to your speakers. Enable effects to route system audio through SauceFX — Direct playback stays available from Output.";
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        Rectangle {
+                            width: hint-decline.preferred-width + 24px;
+                            height: 31px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: hint-decline-focus.has-focus ? Palette.accent
+                                : (hint-decline-ta.has-hover ? Palette.border-strong : Palette.border);
+                            background: hint-decline-ta.has-hover ? Palette.surface-hover : Palette.surface-2;
+                            hint-decline := Text {
+                                text: "Not now";
+                                color: Palette.text-soft;
+                                font-family: Typography.family;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            hint-decline-focus := FocusScope {
+                                accessible-role: button;
+                                accessible-label: "Not now; keep playing directly to your speakers";
+                                accessible-action-default => { root.first-listen-decline(); }
+                                width: parent.width;
+                                height: parent.height;
+                                key-pressed(event) => {
+                                    if (event.text == "\u{000a}" || event.text == "\u{0020}") {
+                                        root.first-listen-decline();
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+                            hint-decline-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    hint-decline-focus.focus();
+                                    root.first-listen-decline();
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: hint-accept.preferred-width + 24px;
+                            height: 31px;
+                            border-radius: 6px;
+                            background: hint-accept-ta.has-hover
+                                ? Palette.accent.mix(#ffffff, 0.12)
+                                : Palette.accent;
+                            border-width: 1px;
+                            border-color: hint-accept-focus.has-focus ? Palette.accent-ink : transparent;
+                            hint-accept := Text {
+                                text: "Enable effects";
+                                color: Palette.accent-ink;
+                                font-family: Typography.family;
+                                font-size: 10.5px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            hint-accept-focus := FocusScope {
+                                accessible-role: button;
+                                accessible-label: "Enable effects; route system audio through SauceFX";
+                                accessible-action-default => { root.first-listen-accept(); }
+                                width: parent.width;
+                                height: parent.height;
+                                init => { self.focus(); }
+                                key-pressed(event) => {
+                                    if (event.text == "\u{000a}" || event.text == "\u{0020}") {
+                                        root.first-listen-accept();
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+                            hint-accept-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    hint-accept-focus.focus();
+                                    root.first-listen-accept();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if root.toast-visible : Toast {
             message: root.toast-message;
             y: parent.height - 54px;
             x: (parent.width - self.width) / 2;
         }
 
+        // Boot-phase overlay (audit-036 #1): while the audio engine is still
+        // starting, the shell must not present itself as a working mixer.
+        // The opaque card covers every control until the engine is up; when
+        // the retry budget is spent it stays up with the engine error and
+        // the Try again / Quit actions instead of a silent exit.
+        if root.boot-waiting || root.boot-failed : Rectangle {
+            width: parent.width;
+            height: parent.height;
+            border-radius: Layout.shell-radius;
+            background: Palette.bg;
+
+            // Swallow all pointer input: nothing underneath is wired yet.
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+            }
+
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                alignment: center;
+                spacing: 10px;
+                padding-left: 60px;
+                padding-right: 60px;
+
+                Text {
+                    text: root.boot-failed ? "Audio did not start" : "Waiting for audio…";
+                    color: Palette.text;
+                    font-family: Typography.family;
+                    font-size: Typography.title;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                if !root.boot-failed : Text {
+                    text: "SauceFX will finish starting when the desktop sound system is available. This can take a few seconds after login.";
+                    color: Palette.muted;
+                    font-family: Typography.family;
+                    font-size: Typography.body;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                if root.boot-failed : Text {
+                    text: root.boot-error;
+                    color: Palette.muted;
+                    font-family: Typography.family;
+                    font-size: Typography.body;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                if root.boot-failed : Text {
+                    text: "Make sure your desktop's sound service (PipeWire or PulseAudio) is running, then try again.";
+                    color: Palette.muted;
+                    font-family: Typography.family;
+                    font-size: Typography.body;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+
+            // Fixed action row pinned above the bottom edge: a deterministic
+            // target for pointer users and the startup regression tests.
+            if root.boot-failed : Rectangle {
+                y: parent.height - 84px;
+                height: 28px;
+                width: parent.width;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 108px;
+                        height: 28px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: retry-ta.has-hover ? Palette.accent-border : Palette.border;
+                        background: retry-ta.has-hover ? Palette.accent-wash : Palette.surface-2;
+
+                        Text {
+                            text: "Try again";
+                            color: Palette.text-soft;
+                            font-family: Typography.family;
+                            font-size: Typography.small;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        retry-ta := TouchArea {
+                            accessible-role: button;
+                            accessible-label: "Try again";
+                            accessible-action-default => { if (self.enabled) { self.clicked(); } }
+                            mouse-cursor: pointer;
+                            clicked => { root.boot-retry-clicked(); }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 84px;
+                        height: 28px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: boot-quit-ta.has-hover ? Palette.border-strong : Palette.border;
+                        background: boot-quit-ta.has-hover ? Palette.danger-wash : Palette.surface-2;
+
+                        Text {
+                            text: "Quit";
+                            color: boot-quit-ta.has-hover ? Palette.danger : Palette.text-soft;
+                            font-family: Typography.family;
+                            font-size: Typography.small;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        boot-quit-ta := TouchArea {
+                            accessible-role: button;
+                            accessible-label: "Quit SauceFX";
+                            accessible-action-default => { if (self.enabled) { self.clicked(); } }
+                            mouse-cursor: pointer;
+                            clicked => { root.boot-quit-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Only compact screens need navigation. Keep any pointer-intercepting
+    // container out of the EQ and effect sliders' normal input path.
+    if root.width < Layout.window-width : Slider {
+        x: 0px; y: root.height - 20px; width: root.width - 20px; height: 20px;
+        accessible-label: "Scroll controls horizontally";
+        maximum: (Layout.window-width - root.width) / 1px + 20;
+        value <=> root.horizontal-offset;
+    }
+    if root.height < Layout.window-height : Slider {
+        x: root.width - 20px; y: 0px; width: 20px; height: root.height - 20px;
+        orientation: vertical;
+        accessible-label: "Scroll controls vertically";
+        maximum: (Layout.window-height - root.height) / 1px + 20;
+        value <=> root.vertical-offset;
     }
 }

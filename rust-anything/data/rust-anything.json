@@ -1,6 +1,6 @@
 {
   "schema": "rust-anything/bridge@1",
-  "root": "/mnt/b03727c2-dbe5-4ef3-903f-4f20f161b450/projects/saucefx-native-ui/frontend",
+  "root": "frontend",
   "unit": "src/data.ts",
   "language": "ts",
   "kind": "napi",

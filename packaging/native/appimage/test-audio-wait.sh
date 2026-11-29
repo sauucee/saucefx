@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+# Regression for audit-036 fix #1, run against the extracted AppImage on a
+# private X display (no audio service at first — that is the premise):
+#
+#   1. A deliberate Open with the audio service absent must map a visible
+#      "waiting for audio" window promptly (inside 12s, far before the ~58s
+#      retry budget is spent) instead of spending the budget invisibly.
+#   2. When the audio stack starts mid-wait, the SAME window must become the
+#      working session: exactly one window and one SauceFX sink, and the
+#      seeded preset session must survive the transition.
+#   3. A launch whose budget DOES exhaust must end in a visible failure
+#      state (no silent exit with stderr only), and its Try again action
+#      must really start the engine once audio is back.
+#   4. A desktop Quit while the windowless --autostart login is still
+#      retrying audio must stop the original instance cleanly (exit 0
+#      within 3s of the request), leave no quit.request behind and map no
+#      window or engine (audit-036 fix #2); Quit with no primary must stay
+#      a no-op helper exit 0.
+#
+# The window caption carries the boot phase ("SauceFX — waiting for audio",
+# "SauceFX — audio unavailable"), which is what these checks observe. The
+# failure card's Try again button sits at a fixed offset in the 1040x568
+# window: the action row is pinned at y = 568-84 (height 28) and holds a
+# 108px Try again and an 84px Quit button centred (108+10+84=202), so the
+# Try again centre is at (473, 498) in window coordinates.
+set -euo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+IMAGE=$(realpath "${1:?pass the AppImage path}")
+if [ "${2:-}" != --isolated ]; then
+    exec dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" \
+        bash "$0" "$IMAGE" --isolated
+fi
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-audio-wait.XXXXXX")
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sfx-wait-run.XXXXXX")
+PIDS=()
+cleanup() {
+    local result=$?
+    if [ "$result" -ne 0 ]; then cat "$WORK"/*.log >&2 || true; fi
+    for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+    rm -rf -- "$WORK" "$RUN_DIR"
+}
+trap cleanup EXIT
+
+export XDG_RUNTIME_DIR="$RUN_DIR" XDG_CONFIG_HOME="$WORK/config"
+export XDG_STATE_HOME="$WORK/state" XDG_DATA_HOME="$WORK/data" XDG_CACHE_HOME="$WORK/cache"
+export HOME="$WORK/home" GIO_USE_VFS=local
+export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+unset APPDIR APPIMAGE APPIMAGE_EXTRACT_AND_RUN FXSOUND_REG_FILE PIPEWIRE_REMOTE PULSE_RUNTIME_PATH
+mkdir -p "$XDG_RUNTIME_DIR" "$HOME" "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d" \
+    "$WORK/shots"
+chmod 700 "$XDG_RUNTIME_DIR"
+cat > "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d/90-isolated.conf" <<'EOF'
+wireplumber.profiles = { main = {
+  monitor.alsa = disabled
+  monitor.bluez = disabled
+  monitor.v4l2 = disabled
+  monitor.libcamera = disabled
+} }
+EOF
+
+# The premise: a healthy display, deliberately NO audio service yet.
+test ! -S "$XDG_RUNTIME_DIR/pulse/native"
+test ! -S "$XDG_RUNTIME_DIR/pipewire-0"
+
+mkdir -p "$WORK/Portable App"
+(cd "$WORK/Portable App" && "$IMAGE" --appimage-extract >/dev/null)
+APPDIR_TEST="$WORK/Portable App/squashfs-root"
+APP_STATE_DIR="$XDG_STATE_HOME/saucefx"
+mkdir -p "$APP_STATE_DIR"
+printf 'theme=dark\noutput=saucefx\n' > "$APP_STATE_DIR/settings.txt"
+python3 - "$APP_STATE_DIR/preset-session.txt" <<'PY'
+import sys
+from pathlib import Path
+frequencies = [20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400,
+    500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000,
+    10000, 12500, 16000, 20000]
+lines = ['version=1', 'preset=/tmp/old-AppImage-mount/usr/share/saucefx/presets/Factsoft/Default.fac',
+    'factory-preset=Default.fac', 'power=1', 'bands=31']
+lines += [f'effect{i}=0' for i in range(5)]
+for i, frequency in enumerate(frequencies):
+    lines += [f'eq{i}freq={frequency}', f'eq{i}gain={3 if i == 17 else 0}']
+Path(sys.argv[1]).write_text('\n'.join(lines) + '\n')
+PY
+
+openbox >"$WORK/wm.log" 2>&1 &
+PIDS+=("$!")
+
+start_audio() {
+    pipewire >"$WORK/pipewire-$1.log" 2>&1 &
+    local pw=$!
+    PIDS+=("$pw")
+    for ((i = 0; i < 100; ++i)); do [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] || break; sleep 0.05; done
+    test -S "$XDG_RUNTIME_DIR/pipewire-0"
+    pipewire-pulse >"$WORK/pulse-$1.log" 2>&1 &
+    local pu=$!
+    PIDS+=("$pu")
+    wireplumber >"$WORK/wireplumber-$1.log" 2>&1 &
+    local wp=$!
+    PIDS+=("$wp")
+    for ((i = 0; i < 100; ++i)); do if pactl info >/dev/null 2>&1; then break; fi; sleep 0.05; done
+    env PULSE_PROP=media.category=Manager pactl load-module module-null-sink sink_name=AppImageTestOutput >/dev/null
+    for ((i = 0; i < 50; ++i)); do
+        if pactl list short sinks 2>/dev/null | grep -q AppImageTestOutput; then break; fi
+        sleep 0.1
+    done
+    pactl list short sinks | grep -q AppImageTestOutput
+}
+
+stop_audio() {
+    for pid in "${PIDS[@]:1}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${PIDS[@]:1}"; do wait "$pid" 2>/dev/null || true; done
+    PIDS=("${PIDS[@]:0:1}")  # keep only openbox
+    for ((i = 0; i < 100; ++i)); do
+        if [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ ! -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
+            break
+        fi
+        sleep 0.05
+    done
+    test ! -S "$XDG_RUNTIME_DIR/pipewire-0"
+    test ! -S "$XDG_RUNTIME_DIR/pulse/native"
+}
+
+# Visible app windows of the running instance, one "id<TAB>name" per line.
+app_windows() {
+    local id
+    for id in $(xdotool search --onlyvisible --class 'io.github.sauucee.SauceFX' 2>/dev/null || true); do
+        printf '%s\t%s\n' "$id" "$(xdotool getwindowname "$id" 2>/dev/null || true)"
+    done
+}
+
+launch() {
+    local log=$1
+    shift
+    "$APPDIR_TEST/AppRun" "$@" >"$log" 2>&1 &
+    APP_PID=$!
+    PIDS+=("$APP_PID")
+}
+
+# Return the one visible window ID in this phase; duplicates fail the match.
+phase_window() {
+    app_windows | awk -F '\t' -v title="$1" '
+        NR == 1 && $1 ~ /^[0-9]+$/ && $2 == title { id=$1 }
+        END { if (NR != 1 || !id) exit 1; print id }'
+}
+wait_for_waiting() {
+    local i
+    for ((i=0; i<120; ++i)); do
+        if WAIT_ID=$(phase_window 'SauceFX — waiting for audio'); then return 0; fi
+        kill -0 "$APP_PID"
+        sleep 0.1
+    done
+    echo 'FAIL: Open did not show a single waiting window' >&2
+    return 1
+}
+# On the standard-size window the two real edits below were independently
+# exercised on the pre-fix packaged mixer. An unchanged seed cannot pass.
+edit_and_check_save() {
+    local id=$1 key=$2 before=$3 after=$4 px=$5 py=$6 geom i
+    local file="$APP_STATE_DIR/preset-session.txt"
+    test "$(phase_window 'SauceFX')" = "$id"
+    geom=$(xdotool getwindowgeometry --shell "$id")
+    grep -Fxq 'WIDTH=1040' <<<"$geom" && grep -Fxq 'HEIGHT=568' <<<"$geom" || return 1
+    grep -Eq "^${key}=${before}([.]0+)?$" "$file" || return 1
+    xdotool mousemove --window "$id" "$px" "$py" click 1
+    for ((i=0; i<100; ++i)); do
+        if grep -Eq "^${key}=${after}([.]0+)?$" "$file"; then return 0; fi
+        kill -0 "$APP_PID"
+        sleep 0.1
+    done
+    echo "FAIL: ${key} did not change from ${before} to ${after} on disk" >&2
+    return 1
+}
+
+# --- 1: a headless login receives exactly ONE deliberate Open ---
+launch "$WORK/app1.log" --autostart
+for ((i=0; i<100; ++i)); do
+    test -z "$(app_windows)"
+    if grep -q 'retrying the audio engine' "$WORK/app1.log"; then break; fi
+    kill -0 "$APP_PID"
+    sleep 0.1
+done
+grep -q 'retrying the audio engine' "$WORK/app1.log"
+test -z "$(app_windows)"
+timeout 5 "$APPDIR_TEST/AppRun" >"$WORK/open-once.log" 2>&1
+grep -Fq 'asked it to show its window' "$WORK/open-once.log"
+wait_for_waiting
+LOGIN_WAIT_ID=$WAIT_ID
+import -window root "$WORK/shots/1-waiting.png" 2>/dev/null || true
+echo "audio-wait: visible waiting window mapped with the retry budget still running"
+
+# --- 2: audio arrives mid-wait: the SAME window becomes the session ---
+# A default-device change alone does not prove that the mixer responds.
+# Identify the original window, check the restored session, then edit it.
+start_audio 1
+TRANSITION=
+for ((i = 0; i < 300; ++i)); do
+    if kill -0 "$APP_PID" 2>/dev/null &&
+        pactl list short sinks 2>/dev/null | grep -q SauceFX &&
+        app_windows | grep -vq 'waiting for audio' &&
+        app_windows | grep -q $'\tSauceFX$'; then
+        TRANSITION=1
+        break
+    fi
+    sleep 0.1
+done
+test -n "$TRANSITION" || {
+    echo "FAIL: no working transition within 30s of audio ready" >&2
+    app_windows >&2 || true
+    pactl list short sinks >&2 || true
+    exit 1
+}
+import -window root "$WORK/shots/2-transitioned.png" 2>/dev/null || true
+test "$(app_windows | wc -l)" -eq 1
+test "$(pactl list short sinks | grep -c SauceFX)" -eq 1
+# The seeded session survived the boot: the save timer rewrites it with the
+# real preset path and the non-default band value.
+for ((i = 0; i < 100; ++i)); do
+    if grep -Fqx "preset=$APPDIR_TEST/usr/share/saucefx/presets/Factsoft/Default.fac" \
+        "$APP_STATE_DIR/preset-session.txt" &&
+        grep -qx 'eq17gain=3.000000' "$APP_STATE_DIR/preset-session.txt"; then
+        break
+    fi
+    sleep 0.1
+done
+grep -Fqx "preset=$APPDIR_TEST/usr/share/saucefx/presets/Factsoft/Default.fac" \
+    "$APP_STATE_DIR/preset-session.txt"
+grep -qx 'eq17gain=3.000000' "$APP_STATE_DIR/preset-session.txt"
+kill -0 "$APP_PID"
+edit_and_check_save "$LOGIN_WAIT_ID" effect0 0 7 212 354
+echo "audio-wait: one Open became the working mixer on the same window; Clarity 0 -> 7 saved"
+
+# --- 3: quit session one, exhaust the budget, fail visibly, retry works ---
+"$APPDIR_TEST/AppRun" --quit >"$WORK/quit1.log" 2>&1
+for ((i = 0; i < 100; ++i)); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.1; done
+test "$(kill -0 "$APP_PID" 2>/dev/null && echo alive || echo dead)" = dead
+wait "$APP_PID"  # The working session must quit cleanly, not just disappear.
+stop_audio
+
+# --- 3b (audit-036 fix #2): desktop Quit stops the windowless login wait ---
+# The windowless autostart retry polls the request markers between attempts:
+# a packaged --quit must end the ORIGINAL instance promptly, leave no
+# quit.request behind and map no window — the helper already reported
+# success to the desktop shell, so a leftover retrying process is the bug.
+launch "$WORK/app3.log" --autostart
+for ((i=0; i<100; ++i)); do
+    test -z "$(app_windows)"
+    if grep -q 'retrying the audio engine' "$WORK/app3.log"; then break; fi
+    kill -0 "$APP_PID"
+    sleep 0.1
+done
+grep -q 'retrying the audio engine' "$WORK/app3.log"
+test -z "$(app_windows)"
+HEADLESS_PID=$APP_PID
+kill -0 "$HEADLESS_PID"
+test ! -e "$APP_STATE_DIR/quit.request"
+# One deadline from invocation, not three seconds starting after an
+# unbounded helper. The parent still owns and reaps the original instance.
+if ! timeout -k 1 3 bash -c '
+    "$1" --quit || exit 1
+    while kill -0 "$2" 2>/dev/null; do sleep 0.05; done
+' _ "$APPDIR_TEST/AppRun" "$HEADLESS_PID" >"$WORK/quit-headless.log" 2>&1; then
+    echo "FAIL: desktop Quit did not stop the windowless retrying instance within 3s" >&2
+    exit 1
+fi
+wait "$HEADLESS_PID"  # disappearing with an error is not a clean Quit
+test ! -e "$APP_STATE_DIR/quit.request"
+test -z "$(app_windows)"  # Quit must not map a window
+test ! -S "$XDG_RUNTIME_DIR/pulse/native"  # Quit must not start an engine
+assert_no_instance() {
+    local proc_dir
+    for proc_dir in /proc/[0-9]*; do
+        if [ "$(readlink "$proc_dir/exe" 2>/dev/null)" = "$APPDIR_TEST/usr/bin/SauceFX" ]; then
+            echo "FAIL: a SauceFX process survived Quit: $proc_dir" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+assert_no_instance
+echo "audio-wait: desktop Quit stopped the windowless retrying instance cleanly"
+# Quit with no primary: the helper must exit 0 and start nothing.
+timeout 10 "$APPDIR_TEST/AppRun" --quit >"$WORK/quit-no-primary.log" 2>&1
+test ! -e "$APP_STATE_DIR/quit.request"
+test -z "$(app_windows)"
+test ! -S "$XDG_RUNTIME_DIR/pulse/native"
+assert_no_instance
+
+launch "$WORK/app2.log"
+APP2_PID=$APP_PID
+wait_for_waiting
+FOREGROUND_WAIT_ID=$WAIT_ID
+FAILED=
+for ((i = 0; i < 700; ++i)); do
+    if app_windows | grep -q 'audio unavailable'; then
+        FAILED=1
+        break
+    fi
+    if ! kill -0 "$APP2_PID" 2>/dev/null; then
+        echo "FAIL: the launch exited instead of showing the failure state (code will be logged)" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+test -n "$FAILED" || { echo "FAIL: no visible failure state within 70s" >&2; exit 1; }
+kill -0 "$APP2_PID"
+test "$(grep -c 'retrying the audio engine' "$WORK/app2.log")" -eq 30
+import -window root "$WORK/shots/3-failed.png" 2>/dev/null || true
+echo "audio-wait: spent budget ends in the visible failure state, process alive"
+
+FAILED_ID=$(phase_window 'SauceFX — audio unavailable')
+test "$FAILED_ID" = "$FOREGROUND_WAIT_ID"
+GEOM=$(xdotool getwindowgeometry --shell "$FAILED_ID")
+grep -Fxq 'WIDTH=1040' <<<"$GEOM"
+grep -Fxq 'HEIGHT=568' <<<"$GEOM"
+# Keep audio unavailable through a repeated click. The failure overlay must
+# clear and the same window must actually enter a fresh waiting phase.
+xdotool mousemove --window "$FAILED_ID" 473 498 click --repeat 2 --delay 80 1
+wait_for_waiting
+test "$WAIT_ID" = "$FAILED_ID"
+start_audio 2
+RECOVERED=
+for ((i = 0; i < 200; ++i)); do
+    if kill -0 "$APP2_PID" 2>/dev/null &&
+        pactl list short sinks 2>/dev/null | grep -q SauceFX &&
+        app_windows | grep -q $'\tSauceFX$' &&
+        ! app_windows | grep -q 'audio unavailable'; then
+        RECOVERED=1
+        break
+    fi
+    sleep 0.1
+done
+test -n "$RECOVERED" || {
+    echo "FAIL: Try again did not start the engine within 20s" >&2
+    app_windows >&2 || true
+    exit 1
+}
+import -window root "$WORK/shots/4-recovered.png" 2>/dev/null || true
+for ((i = 0; i < 100; ++i)); do
+    if grep -Fqx "preset=$APPDIR_TEST/usr/share/saucefx/presets/Factsoft/Default.fac" \
+        "$APP_STATE_DIR/preset-session.txt"; then
+        break
+    fi
+    sleep 0.1
+done
+grep -Fqx "preset=$APPDIR_TEST/usr/share/saucefx/presets/Factsoft/Default.fac" \
+    "$APP_STATE_DIR/preset-session.txt"
+kill -0 "$APP2_PID"
+test "$(pactl list short sinks | awk '$2 == "SauceFX" {n++} END {print n+0}')" -eq 1
+edit_and_check_save "$FAILED_ID" eq17gain 3 6 694 388
+echo "PASS: after Retry the same window accepted and saved a new 1 kHz edit (+3 to +6 dB)"

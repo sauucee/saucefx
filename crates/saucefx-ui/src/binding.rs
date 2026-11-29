@@ -64,7 +64,7 @@ pub const EFFECT_NAMES: [&str; EFFECT_COUNT] = [
     "Bass Boost",
 ];
 
-/// `EQ_LABEL_INDICES` from `frontend/src/data.ts:51`.
+/// `EQ_LABEL_INDICES` from `frontend/src/data.ts:49`.
 pub const EQ_LABEL_INDICES: [usize; 11] = [0, 4, 7, 10, 13, 16, 18, 21, 24, 27, 30];
 
 /// The compact captions those indices produce (20 Hz .. 20 kHz).
@@ -497,6 +497,7 @@ pub struct UiBinding {
     custom_accent: bool,
     selected_accent: usize,
     autostart: bool,
+    first_listen_hinted: bool,
     update_status: UpdateStatus,
     history: SpectrumHistory,
     preset_open: bool,
@@ -516,6 +517,20 @@ pub struct UiBinding {
     menu_cache_output: RefCell<(Vec<MenuRow>, usize)>,
 }
 
+/// The host's rescans return factory and user files in one list with a
+/// `factory` flag per fixture. Split it for the catalog — user presets also
+/// include the preview's in-memory saves — so the CUSTOM group survives the
+/// Save and Import rebuilds instead of relisting everything under FACTORY.
+fn split_by_factory(
+    fixtures: Vec<PresetFixture>,
+    saved_presets: &[PresetFixture],
+) -> (Vec<PresetFixture>, Vec<PresetFixture>) {
+    let (factory, mut saved): (Vec<_>, Vec<_>) =
+        fixtures.into_iter().partition(|fixture| fixture.factory);
+    saved.extend(saved_presets.iter().cloned());
+    (factory, saved)
+}
+
 impl Default for UiBinding {
     fn default() -> Self {
         Self::new()
@@ -525,7 +540,6 @@ impl Default for UiBinding {
 impl UiBinding {
     /// A fresh preview: power on, flat EQ, `Default` preset, `Test speakers`.
     pub fn new() -> Self {
-        register_ui_fonts();
         Self {
             state: UiState::new(),
             catalog: SceneCatalog::default(),
@@ -537,6 +551,7 @@ impl UiBinding {
             custom_accent: false,
             selected_accent: 0,
             autostart: true,
+            first_listen_hinted: false,
             update_status: UpdateStatus::Ready,
             history: SpectrumHistory::default(),
             preset_open: false,
@@ -750,6 +765,15 @@ impl UiBinding {
     /// view, the applied baseline, the DSP forward and every reset keep the
     /// original value. Only manual slider edits quantise to whole dB.
     pub fn apply_captured_values(&mut self, effects: &[f32], eq: &[f32]) -> bool {
+        if !self.restore_live_values(effects, eq) {
+            return false;
+        }
+        self.state.mark_applied();
+        true
+    }
+
+    /// Replay unsaved session edits without changing what Reset restores.
+    pub fn restore_live_values(&mut self, effects: &[f32], eq: &[f32]) -> bool {
         for (band, gain) in eq.iter().take(BAND_COUNT).enumerate() {
             if !gain.is_finite()
                 || !(-12.0..=12.0).contains(gain)
@@ -763,7 +787,6 @@ impl UiBinding {
                 return false;
             }
         }
-        self.state.mark_applied();
         if let Some(engine) = &self.engine {
             let mut sink = engine.borrow_mut();
             for index in 0..EFFECT_COUNT {
@@ -986,7 +1009,9 @@ impl UiBinding {
         if row.is_group || row.disabled {
             return false;
         }
-        if row.label.starts_with("Save current") {
+        // Group and disabled rows are already rejected. The sole action row
+        // has no fixture; neither its caption nor a user's label is an ID.
+        if matches!(self.catalog.preset_values.get(index), Some(None)) {
             self.save_open = true;
             self.preset_open = false;
             return true;
@@ -1129,6 +1154,17 @@ impl UiBinding {
         self.autostart = autostart;
     }
 
+    /// Whether the first-listen routing guide has been offered already.
+    pub fn first_listen_hinted(&self) -> bool {
+        self.first_listen_hinted
+    }
+
+    /// Mark the first-listen routing guide as offered (accepted or declined);
+    /// it never returns within this profile.
+    pub fn set_first_listen_hinted(&mut self, first_listen_hinted: bool) {
+        self.first_listen_hinted = first_listen_hinted;
+    }
+
     /// Set the updater status supplied by the host.
     pub fn set_update_status(&mut self, status: UpdateStatus) {
         self.update_status = status;
@@ -1165,13 +1201,7 @@ impl UiBinding {
 
     /// Every preset name the save dialog treats as taken.
     pub fn existing_preset_names(&self) -> Vec<String> {
-        self.catalog
-            .presets
-            .iter()
-            .filter(|row| !row.is_group && !row.disabled)
-            .map(|row| row.label.clone())
-            .filter(|label| !label.starts_with("Save current"))
-            .collect()
+        self.preset_labels()
     }
 
     /// The exact validation text the reference shows under the name field.
@@ -1252,7 +1282,8 @@ impl UiBinding {
     /// path still exists.
     pub fn install_presets(&mut self, fixtures: Vec<PresetFixture>) {
         let selected = self.selected_preset_path().to_string();
-        self.catalog = SceneCatalog::build(&fixtures, &self.saved_presets);
+        let (factory, saved) = split_by_factory(fixtures, &self.saved_presets);
+        self.catalog = SceneCatalog::build(&factory, &saved);
         if let Some(index) = self.find_preset_by_path(&selected) {
             self.selected_preset = index;
         }
@@ -1281,10 +1312,10 @@ impl UiBinding {
     /// unique-name check (the reference compares against the preset box).
     pub fn preset_labels(&self) -> Vec<String> {
         self.catalog
-            .presets
+            .preset_values
             .iter()
-            .filter(|row| !row.is_group)
-            .map(|row| row.label.clone())
+            .flatten()
+            .map(|preset| preset.label.clone())
             .collect()
     }
 
@@ -1294,9 +1325,10 @@ impl UiBinding {
     /// confirm_save — values become the applied baseline, the saved preset
     /// is selected, both layers close and the reference toast shows —
     /// without re-loading the file (the engine state IS the saved state).
-    pub fn apply_saved_preset(&mut self, name: &str, path: &str, factory: Vec<PresetFixture>) {
+    pub fn apply_saved_preset(&mut self, name: &str, path: &str, fixtures: Vec<PresetFixture>) {
+        let (factory, saved) = split_by_factory(fixtures, &self.saved_presets);
         self.state.mark_applied();
-        self.catalog = SceneCatalog::build(&factory, &self.saved_presets);
+        self.catalog = SceneCatalog::build(&factory, &saved);
         if let Some(index) = self.find_preset_by_path(path) {
             self.selected_preset = index;
         }
@@ -1601,6 +1633,14 @@ impl UiBinding {
             },
         );
         window.set_output_name(self.output_name().into());
+        window.set_output_detail(
+            if self.output_name() == "Direct playback" {
+                "For effects, choose Automatic"
+            } else {
+                "Audio output"
+            }
+            .into(),
+        );
         // Menu models are pushed only when their content or selection
         // changed: the sync runs on every spectrum tick, and replacing the
         // model instance resets every open dropdown's repeater rows.
@@ -1657,6 +1697,11 @@ impl UiBinding {
         window.set_app_version(Self::APP_VERSION.into());
         window.set_light(self.theme == ThemeMode::Light);
         window.set_autostart(self.autostart);
+        // first-listen-hint is deliberately NOT driven here: the guide is a
+        // one-shot host decision for a real, unrouted profile, and pushing it
+        // from every model sync would also cover test and preview windows.
+        // The host sets it once at startup; the accept/decline handlers below
+        // dismiss it.
         window.set_update_status(self.update_status.message().into());
         window.set_update_action_label(self.update_status.action_label().into());
         window.set_update_action_enabled(
@@ -1673,7 +1718,12 @@ impl UiBinding {
 
     /// Install every real callback of the window, then sync once.
     pub fn install(window: &AppWindow) -> Rc<RefCell<Self>> {
-        let binding = Rc::new(RefCell::new(Self::new()));
+        Self::attach(window, Rc::new(RefCell::new(Self::new())))
+    }
+
+    /// Attach the actual window to the same state the background engine restored.
+    pub fn attach(window: &AppWindow, binding: Rc<RefCell<Self>>) -> Rc<RefCell<Self>> {
+        register_ui_fonts();
         macro_rules! wire {
             ($setter:ident, $body:expr) => {{
                 let cell = Rc::clone(&binding);
@@ -1874,6 +1924,33 @@ impl UiBinding {
                     let mut state = cell.borrow_mut();
                     state.choose_output(index.max(0) as usize);
                     state.sync(&window);
+                }
+            });
+        }
+        {
+            let cell = Rc::clone(&binding);
+            let weak = window.as_weak();
+            window.on_first_listen_accept(move || {
+                if let Some(window) = weak.upgrade() {
+                    let mut state = cell.borrow_mut();
+                    state.set_first_listen_hinted(true);
+                    // Opt-in routing takes the exact Output -> Automatic path,
+                    // so the card can never route anything the menu would not.
+                    state.choose_output(1);
+                    state.sync(&window);
+                    window.set_first_listen_hint(false);
+                }
+            });
+        }
+        {
+            let cell = Rc::clone(&binding);
+            let weak = window.as_weak();
+            window.on_first_listen_decline(move || {
+                if let Some(window) = weak.upgrade() {
+                    let mut state = cell.borrow_mut();
+                    state.set_first_listen_hinted(true);
+                    state.sync(&window);
+                    window.set_first_listen_hint(false);
                 }
             });
         }

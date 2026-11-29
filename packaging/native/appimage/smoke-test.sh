@@ -113,6 +113,8 @@ else
     openbox >"$WORK/wm.log" 2>&1 &
     PIDS+=("$!")
 fi
+# Inspect Wayland protocol only inside the disposable test compositor.
+if [ "${SAUCEFX_TEST_WAYLAND:-0}" = 1 ]; then export WAYLAND_DEBUG=client; fi
 SAUCEFX_TRACE_SPECTRUM=1 APPIMAGE="$IMAGE" "$APPDIR_TEST/AppRun" --autostart >"$WORK/app.log" 2>&1 &
 APP_PID=$!
 PIDS+=("$APP_PID")
@@ -189,7 +191,7 @@ for attempt in 1 2 3; do
 done
 
 # The tone above traversed the real DSP while the login window was hidden.
-python3 "$SCRIPT_DIR/test-visualizer.py" "$WORK/app.log" "$APP_STATE_DIR"
+python3 "$SCRIPT_DIR/test-visualizer.py" "$WORK/app.log" "$APP_STATE_DIR" "$APPDIR_TEST/AppRun"
 
 # Require the save timer to replace the old mount path and retain the
 # non-default band value, proving the seeded session was actually restored.

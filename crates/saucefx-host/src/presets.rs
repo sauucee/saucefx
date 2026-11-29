@@ -89,6 +89,12 @@ pub fn validate_fac_structure(text: &str) -> Result<(), &'static str> {
     labeled_int(&lines, &mut index, "Double Params Flag")?;
 
     let elements = labeled_int(&lines, &mut index, "Total number of elements")?;
+    if elements > 8 {
+        // VALS_MAX_NUM_ELEMENTS (dsp/ptutil/include/vals.h): the engine fills
+        // a fixed [8][7] array from the file and does not clamp the claimed
+        // count, so a larger one would write past the allocation.
+        return Err("the element count exceeds the eight the format defines");
+    }
     // The six Main parameter lines sit between the element count and the
     // first element block (writer layout verified across the corpus).
     for main in 0..6 {
@@ -124,8 +130,11 @@ pub fn validate_fac_structure(text: &str) -> Result<(), &'static str> {
     }
     // No nonzero Reals/Strings section exists in the corpus, so their value
     // lines are consumed as opaque: only the count is enforced.
-    index += reals;
-    index += strings;
+    index = index
+        .checked_add(reals)
+        .and_then(|n| n.checked_add(strings))
+        .filter(|n| *n < lines.len())
+        .ok_or("preset sections exceed the file length")?;
 
     let bands = labeled_int(&lines, &mut index, "Number of EQ Bands")?;
     if lines
@@ -143,14 +152,24 @@ pub fn validate_fac_structure(text: &str) -> Result<(), &'static str> {
         let Some((cf_value, cf_label)) = cf.rsplit_once(':') else {
             return Err("band block is missing a CF line");
         };
-        if cf_label.trim() != "CF" || cf_value.trim().parse::<f64>().is_err() {
+        if cf_label.trim() != "CF"
+            || !cf_value
+                .trim()
+                .parse::<f32>()
+                .is_ok_and(|f| f.is_finite() && f > 0.0)
+        {
             return Err("band block is missing a numeric CF line");
         }
         let gain = lines.get(index + 2).ok_or("band block ends early")?;
         let Some((gain_value, gain_label)) = gain.rsplit_once(':') else {
             return Err("band block is missing a Boost/Cut line");
         };
-        if gain_label.trim() != "Boost/Cut" || gain_value.trim().parse::<i64>().is_err() {
+        if gain_label.trim() != "Boost/Cut"
+            || !gain_value
+                .trim()
+                .parse::<f32>()
+                .is_ok_and(|g| (-12.0..=12.0).contains(&g))
+        {
             return Err("band block is missing a Boost/Cut value");
         }
         index += 3;
@@ -160,6 +179,29 @@ pub fn validate_fac_structure(text: &str) -> Result<(), &'static str> {
         return Err("unexpected lines at the end of the preset");
     }
     Ok(())
+}
+
+pub fn validated_display_name(path: &Path) -> Option<String> {
+    let text = read_preset(path)?;
+    validate_fac_structure(&text).ok()?;
+    Some(text.lines().nth(2)?.trim().to_owned())
+}
+
+fn read_preset(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const MAX: u64 = 1024 * 1024;
+    let mut text = String::new();
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.take(MAX + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= MAX).then_some(text)
 }
 
 pub struct ScannedPreset {
@@ -182,8 +224,8 @@ fn scan_dir(dir: &Path, factory: bool) -> Vec<ScannedPreset> {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("fac"))
             // A structurally invalid file is never offered: the legacy engine
             // parser would misread it (wild gains demonstrated in diagnosis).
-            && std::fs::read_to_string(&path)
-                .is_ok_and(|text| validate_fac_structure(&text).is_ok())
+            && read_preset(&path)
+                .is_some_and(|text| validate_fac_structure(&text).is_ok())
         {
             out.push(ScannedPreset { path, factory });
         }
@@ -310,6 +352,10 @@ pub fn import_preset_files(
         failed: 0,
         last: None,
     };
+    if !entries.is_empty() && std::fs::create_dir_all(user_dir).is_err() {
+        outcome.failed = entries.len();
+        return outcome;
+    }
     for (source, display) in entries {
         let Some(raw) = display else {
             outcome.failed += 1;
@@ -329,23 +375,36 @@ pub fn import_preset_files(
         // A structurally malformed file must not enter the library: the
         // legacy engine parser would misread it, so it counts as not readable
         // like an engine-unresolvable file.
-        let structurally_valid =
-            std::fs::read_to_string(source).is_ok_and(|text| validate_fac_structure(&text).is_ok());
-        if !structurally_valid {
+        let Some(text) = read_preset(source).filter(|text| validate_fac_structure(text).is_ok())
+        else {
             outcome.failed += 1;
             continue;
-        }
+        };
         let mut safe_name = sanitize_filename(&name);
         if safe_name.is_empty() {
             safe_name = "Preset".to_string();
         }
         let mut target = user_dir.join(format!("{safe_name}.fac"));
         let mut n = 2;
-        while target.exists() {
-            target = user_dir.join(format!("{safe_name} {n}.fac"));
-            n += 1;
-        }
-        if std::fs::copy(source, &target).is_err() {
+        // Publish exactly the bytes we validated, and never overwrite an
+        // existing preset, even if another process creates it during import.
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut staged = tempfile::NamedTempFile::new_in(user_dir)?;
+            staged.write_all(text.as_bytes())?;
+            loop {
+                match staged.persist_noclobber(&target) {
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        staged = error.file;
+                        target = user_dir.join(format!("{safe_name} {n}.fac"));
+                        n += 1;
+                    }
+                    Err(error) => return Err(error.error),
+                }
+            }
+        })();
+        if written.is_err() {
             outcome.failed += 1;
             continue;
         }
@@ -492,6 +551,21 @@ mod tests {
     }
 
     #[test]
+    fn saved_fractional_gains_remain_selectable() {
+        let text = valid_fac().replacen("0: Boost/Cut", "0.6: Boost/Cut", 1);
+        assert_ne!(text, valid_fac());
+        assert_eq!(validate_fac_structure(&text), Ok(()));
+        for invalid in ["NaN", "inf", "13"] {
+            assert!(
+                validate_fac_structure(
+                    &text.replace("0.6: Boost/Cut", &format!("{invalid}: Boost/Cut"))
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn a_shifted_band_block_is_rejected_as_malformed() {
         // The corruption demonstrated on 2026-11-21: duplicated CF/Boost-Cut
         // lines inside one band block shift every later line; the legacy
@@ -499,6 +573,15 @@ mod tests {
         let malformed =
             valid_fac().replacen("Band 5\n", "   416.5: CF\n   0: Boost/Cut\nBand 5\n", 1);
         assert_eq!(malformed.lines().count(), valid_fac().lines().count() + 2);
+        assert!(validate_fac_structure(&malformed).is_err());
+    }
+
+    #[test]
+    fn an_element_count_beyond_the_format_is_rejected() {
+        let malformed = valid_fac().replace(
+            "1: Total number of elements",
+            "1000: Total number of elements",
+        );
         assert!(validate_fac_structure(&malformed).is_err());
     }
 
@@ -648,7 +731,7 @@ mod tests {
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         std::fs::write(&source, valid_fac()).unwrap();
         let user = dir.join("user");
-        std::fs::create_dir_all(&user).unwrap();
+        assert!(!user.exists(), "fresh profiles have no preset directory");
 
         let entries = vec![(source.clone(), Some("Evening listen".to_string()))];
         let outcome = import_preset_files(&entries, &user, &[]);

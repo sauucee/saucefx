@@ -32,6 +32,19 @@ pub fn lock_file(state_dir: &Path) -> PathBuf {
     state_dir.join("app.lock")
 }
 
+/// Quit is a separate command: closing the in-app X still hides the window.
+pub fn quit_request_file(state_dir: &Path) -> PathBuf {
+    state_dir.join("quit.request")
+}
+
+pub fn write_quit_request(state_dir: &Path) -> std::io::Result<()> {
+    std::fs::write(quit_request_file(state_dir), b"quit\n")
+}
+
+pub fn consume_quit_request(state_dir: &Path) -> bool {
+    std::fs::remove_file(quit_request_file(state_dir)).is_ok()
+}
+
 /// The second-launch marker (`show.request`).
 pub fn show_request_file(state_dir: &Path) -> PathBuf {
     state_dir.join("show.request")

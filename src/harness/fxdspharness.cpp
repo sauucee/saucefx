@@ -290,9 +290,12 @@ int main(int argc, char **argv)
 	double secs = std::chrono::duration<double>(stop - start).count();
 	double audio_secs = frames > 0 ? (double)frames / (double)wav.srate : 0.0;
 
-	float bands[128];
+	/* spectrumGetBandValues requires the array size to equal the engine's
+	 * band count exactly; a 128-float request always returned NOT_OKAY and
+	 * printed zeros. */
+	float bands[DFXP_SPECTRUM_NUM_BANDS];
 	memset(bands, 0, sizeof(bands));
-	dsp.getSpectrumBandValues(bands, 128);
+	dsp.getSpectrumBandValues(bands, DFXP_SPECTRUM_NUM_BANDS);
 	std::cout << "spectrum[0..7]:";
 	for (int i = 0; i < 8; i++)
 		std::cout << " " << bands[i];

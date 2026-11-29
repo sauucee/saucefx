@@ -162,6 +162,7 @@ struct FXPW {
 	double route_retry_ms;
 	double port_retry_ms;
 	double render_retry_ms;
+	double preset_retry_ms;
 	long module_index;
 
 	char instance_tag[32]; /* "fxpw-<pid>-<starttime>", disambiguates our sink */
@@ -169,6 +170,9 @@ struct FXPW {
 	/* negotiated capture format */
 	int ch;
 	int rate;
+	/* negotiated render rate; the fallback frame request converts the
+	 * graph quantum with the render stream's rate, not the capture's */
+	std::atomic<int> render_rate{0};
 
 	/* dsp */
 	DfxDsp *dsp;
@@ -210,15 +214,29 @@ static void log_info(FXPW *a, const char *fmt, ...)
 	va_end(ap);
 }
 
-static void set_error(FXPW *a, const char *msg)
+/* pw_main_loop_quit is usable from any thread (the start timeout and
+ * fxpw_stop run outside the worker), but the loop pointer is destroyed on
+ * the worker after run() returns. Route every quit through the state mutex
+ * so a quit can never observe the freed loop in the destroy-to-NULL window. */
+static void quit_loop(FXPW *a)
 {
-	if (a->err_buf[0] == '\0')
-		snprintf(a->err_buf, sizeof(a->err_buf), "%s", msg);
-	a->failed = true;
-	a->state = FXPW_STATE_ERROR;
-	log_info(a, "FATAL: %s", msg);
+	std::lock_guard<std::mutex> lk(a->mtx);
 	if (a->loop != nullptr)
 		pw_main_loop_quit(a->loop);
+}
+
+static void set_error(FXPW *a, const char *msg)
+{
+	{
+		std::lock_guard<std::mutex> lk(a->mtx);
+		a->failed = true;
+		a->state = FXPW_STATE_ERROR;
+		if (a->err_buf[0] == '\0')
+			snprintf(a->err_buf, sizeof(a->err_buf), "%s", msg);
+		if (a->loop != nullptr)
+			pw_main_loop_quit(a->loop);
+	}
+	log_info(a, "FATAL: %s", msg);
 	a->cv.notify_all();
 }
 
@@ -257,10 +275,16 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 	a->dsp->setSignalFormat(bps, nch, srate, bps);
 	a->dsp_inited = true;
 
-	if (a->pending_preset) {
+	if (a->pending_preset && a->clock_ms >= a->preset_retry_ms) {
 		a->pending_preset = false;
-		if (push_preset(a, a->pending_preset_path) != 0)
-			return;
+		if (push_preset(a, a->pending_preset_path) != 0) {
+			/* Keep the request and the caller's power state; retry on a
+			 * 500 ms cadence instead of every buffer, so a path that
+			 * never loads (deleted file, dead network mount) cannot put
+			 * failed opens on the audio thread indefinitely. */
+			a->pending_preset = true;
+			a->preset_retry_ms = a->clock_ms + 500.0;
+		}
 		a->dsp->powerOn(a->power_on);
 		log_info(a, "dsp powered on (with preset)");
 	} else if (first) {
@@ -367,8 +391,28 @@ static void capture_process(void *data)
 
 static void capture_param_changed(void *data, uint32_t id, const struct spa_pod *param);
 
+static void capture_state_changed(void *data, enum pw_stream_state,
+				  enum pw_stream_state state, const char *error)
+{
+	FXPW *a = (FXPW *)data;
+
+	/* A daemon restart kills the socket before any registry removal can
+	 * arrive, so the sink-lost guard never fires and the streams are the
+	 * only witness. Fail loudly like the sink-lost path: silently riding
+	 * the dead core would leave a running engine that captures nothing.
+	 * UNCONNECTED after startup covers the disconnect variants some
+	 * PipeWire versions report instead of ERROR. */
+	if (state == PW_STREAM_STATE_ERROR) {
+		set_error(a, error != nullptr ? error : "capture stream failed");
+	} else if (a->ready.load(std::memory_order_acquire) &&
+		   state == PW_STREAM_STATE_UNCONNECTED) {
+		set_error(a, "capture stream disconnected");
+	}
+}
+
 static const struct pw_stream_events capture_events = {
 	PW_VERSION_STREAM_EVENTS,
+	.state_changed = capture_state_changed,
 	.param_changed = capture_param_changed,
 	.process = capture_process,
 };
@@ -392,6 +436,16 @@ static void capture_param_changed(void *data, uint32_t id, const struct spa_pod 
 
 	a->ch = info.info.raw.channels;
 	a->rate = info.info.raw.rate;
+	/* The engine processes 16-192 kHz at up to 8 channels (u_dfxp.h) and
+	 * only flags unsupported formats silently (dfxpBeginProcess's
+	 * unsupported_format_flag); the virtual sink and its monitor are
+	 * stereo, and the render path derives its stride from the capture
+	 * channel count. Fail loudly on anything the engine would process to
+	 * nothing instead of playing unprocessed audio. */
+	if (a->rate < 16000 || a->rate > 192000 || a->ch != 2) {
+		set_error(a, "unsupported capture format from the audio server");
+		return;
+	}
 	log_info(a, "capture negotiated: %d ch @ %d Hz, float32", a->ch, a->rate);
 }
 
@@ -411,6 +465,28 @@ static void render_io_changed(void *data, uint32_t id, void *area, uint32_t size
 			std::memory_order_release);
 }
 
+static void render_param_changed(void *data, uint32_t id, const struct spa_pod *param)
+{
+	auto *a = static_cast<FXPW *>(data);
+
+	if (param == NULL || id != SPA_PARAM_Format)
+		return;
+
+	struct spa_audio_info info;
+	spa_zero(info);
+	if (spa_format_parse(param, &info.media_type, &info.media_subtype) < 0)
+		return;
+	if (info.media_type != SPA_MEDIA_TYPE_audio ||
+	    info.media_subtype != SPA_MEDIA_SUBTYPE_raw)
+		return;
+	if (spa_format_audio_raw_parse(param, &info.info.raw) < 0)
+		return;
+
+	a->render_rate.store(info.info.raw.rate, std::memory_order_relaxed);
+	log_info(a, "render negotiated: %d ch @ %d Hz, float32",
+		 info.info.raw.channels, info.info.raw.rate);
+}
+
 static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
 {
 #if PW_CHECK_VERSION(0, 3, 50)
@@ -423,8 +499,11 @@ static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
 	if (match != nullptr && match->size > 0)
 		return match->size;
 	const auto *position = a->render_position.load(std::memory_order_acquire);
-	if (position != nullptr && position->clock.rate.denom > 0 && a->rate > 0)
-		return (uint64_t)ceil((double)position->clock.duration * a->rate *
+	int rate = a->render_rate.load(std::memory_order_relaxed) > 0
+		? a->render_rate.load(std::memory_order_relaxed)
+		: a->rate;
+	if (position != nullptr && position->clock.rate.denom > 0 && rate > 0)
+		return (uint64_t)ceil((double)position->clock.duration * rate *
 			position->clock.rate.num / position->clock.rate.denom);
 	return 0;
 }
@@ -504,6 +583,7 @@ static const struct pw_stream_events render_events = {
 	PW_VERSION_STREAM_EVENTS,
 	.state_changed = render_state_changed,
 	.io_changed = render_io_changed,
+	.param_changed = render_param_changed,
 	.process = render_process,
 };
 
@@ -667,6 +747,24 @@ static unsigned long long tag_start_of(const char *args)
 	return start_end == end ? 0 : start;
 }
 
+/* A foreign module-null-sink may legitimately mention our sink name anywhere
+ * in its row (a user-created "SauceFX-Speaker" or a description containing
+ * it), so a reaping candidate is identified only by an exact
+ * sink_name=<name> argument, never by a substring elsewhere in the row. */
+static bool row_names_sink(const char *line, const char *sink_name)
+{
+	size_t len = strlen(sink_name);
+	for (const char *p = strstr(line, "sink_name="); p != NULL;
+	     p = strstr(p + 1, "sink_name=")) {
+		const char *value = p + strlen("sink_name=");
+		if (strncmp(value, sink_name, len) == 0 &&
+		    (value[len] == '\0' || value[len] == ' ' || value[len] == '\t' ||
+		     value[len] == '\n' || value[len] == '\''))
+			return true;
+	}
+	return false;
+}
+
 static long unload_stale_sinks(const char *sink_name, const char *our_tag_unused)
 {
 	(void)our_tag_unused;
@@ -676,10 +774,9 @@ static long unload_stale_sinks(const char *sink_name, const char *our_tag_unused
 	long reaped = 0;
 	char line[768];
 	while (fgets(line, sizeof(line), p)) {
-		if (strstr(line, "sink_name=") == NULL ||
-		    strstr(line, "module-null-sink") == NULL)
+		if (strstr(line, "module-null-sink") == NULL)
 			continue;
-		if (strstr(line, sink_name) == NULL)
+		if (!row_names_sink(line, sink_name))
 			continue;
 		long idx = strtol(line, NULL, 10);
 		if (idx <= 0)
@@ -813,8 +910,14 @@ static void update_output(FXPW *a)
 {
 	if (a->capture == nullptr)
 		return;
+	/* The GUI thread holds output_mutex across its blocking
+	 * default/port commands, and this timer shares the PipeWire loop
+	 * thread with the audio callbacks; skip the tick instead of ever
+	 * making the audio path wait behind a UI command. */
+	std::unique_lock<std::mutex> lock(a->output_mutex, std::try_to_lock);
+	if (!lock.owns_lock())
+		return;
 	auto snapshot = a->outputs->snapshot();
-	std::lock_guard<std::mutex> lock(a->output_mutex);
 	auto &state = a->output_state;
 	const auto *target = saucefx::chooseOutput(snapshot, state.preferred_name,
 						  state.preferred_port);
@@ -1031,6 +1134,7 @@ out:
 		a->ctx = NULL;
 	}
 	if (a->loop) {
+		std::lock_guard<std::mutex> lk(a->mtx);
 		pw_main_loop_destroy(a->loop);
 		a->loop = NULL;
 	}
@@ -1102,11 +1206,17 @@ extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 	/* Wait for the pipeline to reach the running state (or fail). */
 	{
 		std::unique_lock<std::mutex> lk(a->mtx);
-		bool ok = a->cv.wait_for(lk, std::chrono::seconds(15), [&] {
-			return a->ready || a->failed;
-		});
-		if (!ok) {
-			set_error(a, "timed out starting the pipeline");
+		if (!a->cv.wait_for(lk, std::chrono::seconds(15), [&] {
+				return a->ready || a->failed;
+			}) && !a->ready) {
+			/* The engine may reach RUN right at the timeout boundary;
+			 * re-check after the unlock too, so a late PREFILL tick is
+			 * not torn down by a "timed out" failure. set_error locks
+			 * the state mutex itself. */
+			lk.unlock();
+			if (!a->ready.load(std::memory_order_acquire)) {
+				set_error(a, "timed out starting the pipeline");
+			}
 		}
 	}
 
@@ -1132,13 +1242,18 @@ extern "C" void fxpw_stop(FXPW *h)
 	if (h == NULL)
 		return;
 
-	if (h->loop != NULL)
-		pw_main_loop_quit(h->loop);
+	quit_loop(h);
 	if (h->worker.joinable())
 		h->worker.join();
-	/* Restore a still-connected device, not a stale Bluetooth sink name. */
+	/* Restore a still-connected device, not a stale Bluetooth sink name.
+	 * A default the user picked mid-session stays untouched; the fallback
+	 * check covers the case where PulseAudio already moved the default to
+	 * auto_null after a sink loss, which would otherwise leave the system
+	 * on Dummy Output after SauceFX exits. */
 	auto snapshot = h->outputs->snapshot();
-	if (h->output_state.routed && snapshot.defaultSink == h->sink_name)
+	if (h->output_state.routed &&
+	    (snapshot.defaultSink == h->sink_name ||
+	     strncmp(snapshot.defaultSink.c_str(), "auto_null", 9) == 0))
 		if (const auto *target = saucefx::chooseOutput(snapshot,
 			h->output_state.preferred_name, h->output_state.preferred_port))
 			h->outputs->setDefault(target->name);
@@ -1273,12 +1388,31 @@ extern "C" int fxpw_preset_name(FXPW *h, const wchar_t *path, char *out, size_t 
 		return -1;
 
 	if (h != NULL) {
-		DfxPreset info = h->dsp->getPresetInfo(path);
-		if (!info.name.empty()) {
-			size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
-			if (n != (size_t)-1) {
-				out[n] = '\0';
-				return 0;
+		/* getPresetInfo frees a stack-garbage handle when a file does not
+		 * parse (upstream leaves its out-parameter uninitialized on the
+		 * failure paths). Gate on the CLASS1 header here — implemented
+		 * inline because upstream's own valsCheckFileType() closes its
+		 * stream twice for exactly the valid CLASS1 files we would feed
+		 * it (Valsfile.cpp). The Rust scan already rejects structurally
+		 * invalid files, so this is the second gate. */
+		char header_path[1024];
+		if (wcstombs(header_path, path, sizeof(header_path) - 1) != (size_t)-1) {
+			header_path[sizeof(header_path) - 1] = '\0';
+			FILE *header = fopen(header_path, "r");
+			if (header != NULL) {
+				char first_line[16] = "";
+				const char *read = fgets(first_line, sizeof(first_line), header);
+				fclose(header);
+				if (read != NULL && strncmp(first_line, "CLASS1", 6) == 0) {
+					DfxPreset info = h->dsp->getPresetInfo(path);
+					if (!info.name.empty()) {
+						size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
+						if (n != (size_t)-1) {
+							out[n] = '\0';
+							return 0;
+						}
+					}
+				}
 			}
 		}
 	}

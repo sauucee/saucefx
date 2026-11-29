@@ -81,7 +81,7 @@
         preset curves. Moving a band by hand still uses 1 dB steps.</p>
       </description>
     </release>
-    <release version="0.3.4" date="2026-11-22">
+    <release version="0.3.4" date="2026-11-27">
       <description>
         <p>Fix the autostart hang at login (the audio engine now starts with
         retries instead of blocking before the window exists), draw the

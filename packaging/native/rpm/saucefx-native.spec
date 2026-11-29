@@ -2,16 +2,16 @@ Name:           saucefx
 Version:        0.3.6
 Release:        1%{?dist}
 Summary:        Sound EQ and audio enhancement for Linux (native Rust/Slint UI)
-License:        AGPL-3.0-only
+License:        AGPL-3.0-or-later
 URL:            https://github.com/sauucee/saucefx
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  gcc-c++ make rust cargo clang llvm-devel ninja-build
 BuildRequires:  pipewire-devel pulseaudio-libs-devel fontconfig-devel
 BuildRequires:  freetype-devel libxkbcommon-devel mesa-libGL-devel
-BuildRequires:  mesa-libEGL-devel desktop-file-utils libappstream-glib
-Requires:       pipewire pipewire-pulseaudio pulseaudio-libs zenity
-Requires:       fontconfig freetype libxkbcommon mesa-libGL mesa-libEGL
+BuildRequires:  mesa-libEGL-devel desktop-file-utils libappstream-glib appstream
+Requires:       pipewire pipewire-pulseaudio pulseaudio-libs pulseaudio-utils zenity
+Requires:       fontconfig freetype libxkbcommon libxkbcommon-x11 mesa-libGL mesa-libEGL
 Requires:       hicolor-icon-theme
 
 %description
@@ -50,7 +50,7 @@ appstreamcli validate --no-net \
 %{_datadir}/applications/io.github.sauucee.SauceFX.desktop
 %{_datadir}/metainfo/io.github.sauucee.SauceFX.metainfo.xml
 %{_datadir}/icons/hicolor/512x512/apps/io.github.sauucee.SauceFX.png
-%license LICENSE
+%license LICENSE assets/Fonts/OFL.txt
 
 %changelog
 * Sat Nov 28 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.6-1

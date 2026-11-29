@@ -25,10 +25,15 @@ CXX := g++
 # plus Linux. WIN32 is deliberately NOT defined (see docs/ENGINEERING.md).
 DEFINES := -DDSPSOFT_TARGET -DPT_DSP_BUILD=PT_DSP_DFX -DPT_NON_MFC -DNDEBUG
 
-# -funsigned-char matches MSVC default char signedness.
-# -fno-strict-aliasing: legacy C DSP code predates strict-aliasing rules.
+# -funsigned-char deliberately DIVERGES from MSVC (whose char is signed by
+# default): it is the configuration every Linux waveform and registry test
+# has been validated against. -fno-strict-aliasing: legacy C DSP code
+# predates strict-aliasing rules.
 COMMON   := -O2 -funsigned-char -fno-strict-aliasing -w
-CFLAGS   := $(COMMON) -std=c99 -MMD
+# Strict c99 hides the POSIX declarations (nanosleep, struct timespec) the
+# shims and dsp helpers use; _DEFAULT_SOURCE restores glibc's default
+# visibility (C++ builds get it from g++'s implicit _GNU_SOURCE).
+CFLAGS   := $(COMMON) -std=c99 -MMD -D_DEFAULT_SOURCE
 CXXFLAGS := $(COMMON) -std=c++17 -MMD
 
 # Include order mirrors the MSVC project + the SauceFX shim dir first so the
@@ -46,7 +51,7 @@ SRCS := $(shell cat $(SRC_DIR)/sources.txt)
 OBJS := $(patsubst %,$(OBJDIR)/%,$(patsubst %.cpp,%.o,$(patsubst %.c,%.o,$(SRCS))))
 SRCDEPS := $(addprefix $(ROOT)/,$(SRCS))
 
-.PHONY: all run test test-eq-registry test-audio-latency test-output-routing rt clean
+.PHONY: all run test test-eq-registry test-audio-latency test-silence-gate test-output-routing rt clean
 
 all: $(HARNESS)
 
@@ -80,7 +85,7 @@ test-eq-registry: $(EQ_REGISTRY_TEST)
 # Sink lifecycle regressions: restart reaping (SIGKILL + relaunch) and
 # live-sibling preservation. Needs pactl, plus unprivileged user/PID
 # namespaces for the restart test; scripts exit 77 when unavailable.
-test: test-eq-registry test-audio-latency rt test-output-routing
+test: test-eq-registry test-audio-latency test-silence-gate rt test-output-routing
 	@bash $(SRC_DIR)/harness/sinkrestarttest.sh "$(abspath $(RT))"; \
 		rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ]
 	@bash $(SRC_DIR)/harness/sinklivesiblingtest.sh "$(abspath $(RT))"; \
@@ -133,7 +138,21 @@ $(AUDIO_LATENCY_TEST): $(SRC_DIR)/harness/audiolatencytest.cpp $(PWDIR)/fxpw.cpp
 test-audio-latency: $(AUDIO_LATENCY_TEST)
 	$(AUDIO_LATENCY_TEST)
 
--include $(wildcard $(OBJDIR)/*/*.d) $(wildcard $(OBJDIR)/*.d)
+# The digital-silence gate is header-only in the bridge; its regression
+# test builds standalone (it was never wired into `make test`).
+SILENCE_GATE_TEST := $(BIN)/silencegatetest
+
+$(SILENCE_GATE_TEST): $(SRC_DIR)/harness/silencegatetest.cpp $(PWDIR)/silence_gate.h | $(BIN)
+	$(CXX) $(CXXFLAGS) -I$(PWDIR) -o $@ $< -lm
+
+test-silence-gate: $(SILENCE_GATE_TEST)
+	$(SILENCE_GATE_TEST)
+
+# Dependency files sit up to five levels under the object dir
+# (build/obj/dsp/ptutil/dfxp/...); a fixed-depth wildcard silently missed
+# most of them, so incremental rebuilds linked stale objects.
+DEPS := $(shell find $(OBJDIR) -name '*.d' 2>/dev/null)
+-include $(DEPS)
 
 clean:
 	rm -rf $(BUILD)

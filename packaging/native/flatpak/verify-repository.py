@@ -10,6 +10,8 @@ import tempfile
 
 APP_ID = "io.github.sauucee.SauceFX"
 REPO_URL = "https://sauucee.github.io/saucefx/flatpak/"
+# build-flatpak.sh builds the repository for the host machine.
+ARCH = os.uname().machine
 
 
 def verify(repository, public_key):
@@ -18,12 +20,15 @@ def verify(repository, public_key):
     for name in ("config", "summary", "summary.sig", "SauceFX.flatpakref", "SauceFX.flatpakrepo"):
         if not (repository / name).is_file():
             raise SystemExit(f"Signed update source is incomplete: {name}")
+    branch = None
     for filename, section in (("SauceFX.flatpakref", "Flatpak Ref"), ("SauceFX.flatpakrepo", "Flatpak Repo")):
         descriptor = configparser.ConfigParser(interpolation=None)
         descriptor.read(repository / filename)
         values = descriptor[section]
         if values["Url"] != REPO_URL or base64.b64decode(values["GPGKey"], validate=True) != public_key.read_bytes():
             raise SystemExit("Update descriptor does not match the expected URL and public key.")
+        if filename == "SauceFX.flatpakref":
+            branch = values["Branch"]
     with tempfile.TemporaryDirectory(prefix="saucefx-signature-check-") as temp:
         root = Path(temp)
         environment = dict(os.environ, FLATPAK_USER_DIR=str(root / "installation"),
@@ -36,10 +41,10 @@ def verify(repository, public_key):
         # Installation without a runtime is sufficient to verify both signed
         # metadata and the actual application commit. Never launch this copy.
         flatpak("install", "--user", "--no-deps", "--no-related", "--noninteractive", "--assumeyes",
-                "verified-source", f"{APP_ID}//master")
+                "verified-source", f"{APP_ID}//{branch}")
         commit = flatpak("info", "--user", "--show-commit", APP_ID)
         expected = subprocess.check_output(["ostree", f"--repo={repository}", "rev-parse",
-                                            f"app/{APP_ID}/x86_64/master"], text=True).strip()
+                                            f"app/{APP_ID}/{ARCH}/{branch}"], text=True).strip()
         if commit != expected:
             raise SystemExit("Verified installation differs from the published application ref.")
         print(f"Verified signed SauceFX source and application commit {commit}.")

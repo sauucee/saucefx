@@ -2,6 +2,14 @@
 
 # SauceFX
 
+> [!IMPORTANT]
+> **Retired documentation of the 0.2.x JUCE line (last release 0.2.4).**
+> Since 0.3.0 the app is a native Rust/Slint interface — see the repository
+> root [README](../README.md) for current installation and build steps. The
+> install commands below predate that migration: the RPM has shipped as
+> `saucefx-<version>-1.fc42.x86_64.rpm` since 0.3.0, and the old
+> `SauceFX-x86_64.rpm` alias no longer exists.
+
 **Give Linux the sound it deserves — native PipeWire processing, a 31-band EQ,
 live spectrum, rich effects, presets, and a slick desktop UI.**
 

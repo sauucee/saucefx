@@ -5,17 +5,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// Apply the initial window visibility for this launch.
-pub fn show_on_launch(
-    window: &slint::Window,
-    autostart_launch: bool,
-) -> Result<(), slint::PlatformError> {
-    if !autostart_launch {
-        window.show()?;
-    }
-    Ok(())
-}
-
 /// `<config>/autostart/saucefx.desktop` (`configDir().getChildFile(...)`).
 pub fn autostart_file(config_dir: &Path) -> PathBuf {
     config_dir.join("autostart").join("saucefx.desktop")
@@ -30,7 +19,12 @@ pub fn autostart_entry(exec: &str, icon: &str) -> String {
     text.push_str("Version=1.0\n");
     text.push_str("Name=SauceFX\n");
     text.push_str("Comment=SauceFX sound EQ and audio enhancement for Linux\n");
-    text.push_str(&format!("Icon=\"{icon}\"\n"));
+    let icon = icon
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    text.push_str(&format!("Icon={icon}\n"));
     text.push_str(&format!("Exec={exec}\n"));
     text.push_str("Terminal=false\n");
     text.push_str("X-GNOME-Autostart-enabled=true\n");
@@ -80,7 +74,7 @@ pub fn resolve_launch(
             }
         }
     }
-    let icon = icon.to_string_lossy().replace('"', "\\\"");
+    let icon = icon.to_string_lossy().into_owned();
     (exec, icon)
 }
 
@@ -112,31 +106,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn login_launch_stays_hidden_until_opened_normally() {
-        use slint::ComponentHandle;
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-        use slint::platform::{Platform, PlatformError, WindowAdapter};
-        use std::rc::Rc;
-
-        struct OffscreenPlatform;
-        impl Platform for OffscreenPlatform {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
-            }
-        }
-        slint::platform::set_platform(Box::new(OffscreenPlatform)).unwrap();
-        let app = saucefx_ui::AppWindow::new().unwrap();
-        show_on_launch(app.window(), true).unwrap();
-        assert!(!app.window().is_visible(), "login must not pop up a window");
-        show_on_launch(app.window(), false).unwrap();
-        assert!(
-            app.window().is_visible(),
-            "a normal launch shows the window"
-        );
-        app.hide().unwrap();
-    }
-
-    #[test]
     fn autostart_file_is_the_xdg_entry_under_the_config_dir() {
         assert_eq!(
             autostart_file(Path::new("/home/u/.config")),
@@ -153,7 +122,7 @@ mod tests {
             "Version=1.0\n",
             "Name=SauceFX\n",
             "Comment=SauceFX sound EQ and audio enhancement for Linux\n",
-            "Icon=\"/img/logo.png\"\n",
+            "Icon=/img/logo.png\n",
             "Exec=\"/opt/bin/SauceFX\" --autostart\n",
             "Terminal=false\n",
             "X-GNOME-Autostart-enabled=true\n",

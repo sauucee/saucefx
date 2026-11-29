@@ -93,6 +93,7 @@ fi
 install -Dm0644 "$ROOT/assets/Images/saucefx-logo-512.png" \
     "$APPDIR/usr/bin/images/saucefx-logo-512.png"
 install -Dm0644 "$ROOT/LICENSE" "$APPDIR/usr/share/licenses/saucefx/LICENSE"
+install -Dm0644 "$ROOT/assets/Fonts/OFL.txt" "$APPDIR/usr/share/licenses/saucefx/Figtree-OFL.txt"
 install -Dm0644 "$TOOLS/runtime-LICENSE" "$APPDIR/usr/share/licenses/saucefx/AppImage-runtime-LICENSE"
 
 # PipeWire client library + its version-coupled plugins and client config.
@@ -122,6 +123,16 @@ PW_LIBDIR=$(pkg-config --variable=libdir libpipewire-0.3)
 install -Dm0644 "$(readlink -f "$PW_LIBDIR/libpipewire-0.3.so.0")" \
     "$APPDIR/usr/lib/libpipewire-0.3.so.0"
 python3 "$SCRIPT_DIR/../../appimage/collect-licenses.py" "$APPDIR"
+
+# linuxdeploy rewrites only the main [Desktop Entry] Exec, and AppImageLauncher
+# regenerates integrated entries without the Desktop Actions, so the
+# right-click actions would resolve to a SauceFX command that is not on PATH.
+# Point the actions and TryExec at AppRun; distro packages keep Exec=SauceFX.
+sed -i \
+    -e 's/^Exec=SauceFX$/Exec=AppRun/' \
+    -e 's/^Exec=SauceFX /Exec=AppRun /' \
+    -e 's/^TryExec=SauceFX$/TryExec=AppRun/' \
+    "$APPDIR/usr/share/applications/io.github.sauucee.SauceFX.desktop"
 
 IMAGE="$RELEASE_DIR/SauceFX-$VERSION-$ARCH.AppImage"
 TEMP_IMAGE="$IMAGE.part"

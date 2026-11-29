@@ -253,7 +253,7 @@ export function Hero({ ready }: { ready: boolean }) {
             <b>06</b> accents
           </li>
           <li className="hero__spec">
-            <b>02</b> install formats
+            <b>05</b> install formats
           </li>
         </ul>
       </div>

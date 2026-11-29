@@ -34,17 +34,23 @@ pub const ENGINE_START_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Runs `attempt` up to `max_attempts` times, waiting
 /// `ENGINE_START_RETRY_DELAY` after every failed attempt, and returns the
-/// first success (or None when the budget runs out). The injected `sleep`
-/// keeps the policy testable without real waiting.
+/// first success. None ends the budget: either every attempt failed, or the
+/// injected `sleep` returned true to abort it early — the headless login
+/// wait aborts when a deliberate Open asks to see the window. The `sleep`
+/// callback keeps the policy testable without real waiting.
 pub fn start_with_retry<T>(
     mut attempt: impl FnMut() -> Result<T, String>,
     max_attempts: u32,
-    sleep: &mut impl FnMut(Duration),
+    sleep: &mut impl FnMut(Duration) -> bool,
 ) -> Option<T> {
     for index in 0..max_attempts {
         match attempt() {
             Ok(engine) => return Some(engine),
-            Err(_) if index + 1 < max_attempts => sleep(ENGINE_START_RETRY_DELAY),
+            Err(_) if index + 1 < max_attempts => {
+                if sleep(ENGINE_START_RETRY_DELAY) {
+                    return None;
+                }
+            }
             Err(_) => {}
         }
     }
@@ -367,7 +373,10 @@ mod tests {
                 }
             },
             ENGINE_START_MAX_ATTEMPTS,
-            &mut |delay| sleeps.push(delay),
+            &mut |delay| {
+                sleeps.push(delay);
+                false
+            },
         );
         assert_eq!(*attempts.borrow(), 3, "two failures then a success");
         assert_eq!(started, Some(2));
@@ -389,7 +398,10 @@ mod tests {
                 Err::<u32, String>("still down".to_string())
             },
             4,
-            &mut |delay| sleeps.push(delay),
+            &mut |delay| {
+                sleeps.push(delay);
+                false
+            },
         );
         assert!(started.is_none());
         assert_eq!(attempts, 4, "the budget caps the attempts");
@@ -397,6 +409,27 @@ mod tests {
             sleeps.len(),
             3,
             "a wait between attempts, none after the final failure"
+        );
+    }
+
+    #[test]
+    fn engine_start_retry_aborts_when_the_wait_says_to() {
+        // The headless login wait aborts the budget when a deliberate Open
+        // arrives: the user asked to see the window, not for more retries.
+        let attempts = std::cell::Cell::new(0u32);
+        let started = start_with_retry(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err::<u32, String>("audio stack not ready".to_string())
+            },
+            ENGINE_START_MAX_ATTEMPTS,
+            &mut |_| attempts.get() == 1,
+        );
+        assert!(started.is_none());
+        assert_eq!(
+            attempts.get(),
+            1,
+            "the abort fires between attempts, before the next one"
         );
     }
 

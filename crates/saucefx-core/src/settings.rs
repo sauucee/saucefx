@@ -1,10 +1,11 @@
 //! `settings.txt` codec.
 //!
 //! Mirrors `loadGuiSettings` / `saveGuiSettings` in `src/gui/Main.cpp:537-605`:
-//! six keys, LF-terminated, split at the first `=`. Keys are matched
-//! case-sensitively as prefixes (`"theme="`), values are trimmed for
-//! theme/accent/autostart/output but kept verbatim for the device and port
-//! names so a sink identity is never replaced by its description.
+//! their six keys, plus the app's own `hinted=` marker, LF-terminated, split
+//! at the first `=`. Keys are matched case-sensitively as prefixes
+//! (`"theme="`), values are trimmed for theme/accent/autostart/output but
+//! kept verbatim for the device and port names so a sink identity is never
+//! replaced by its description.
 
 /// Dark/light theme, stored as `dark` / `light`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,7 +17,9 @@ pub enum ThemeMode {
     Light,
 }
 
-/// The six persisted GUI settings.
+/// The six persisted GUI settings, plus the app's own first-listen marker
+/// (the legacy file format has no counterpart for it; unknown keys are
+/// ignored by both readers).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuiSettings {
     /// Saved theme.
@@ -35,6 +38,8 @@ pub struct GuiSettings {
     pub output_device: String,
     /// Remembered output port name, verbatim (`output-port=`).
     pub output_port: String,
+    /// The first-listen routing guide was offered once (`hinted=on|off`).
+    pub first_listen_hinted: bool,
 }
 
 impl Default for GuiSettings {
@@ -47,6 +52,7 @@ impl Default for GuiSettings {
             output_routed: false,
             output_device: String::new(),
             output_port: String::new(),
+            first_listen_hinted: false,
         }
     }
 }
@@ -78,6 +84,8 @@ pub fn parse_settings(text: &str) -> GuiSettings {
             settings.output_device = value.to_string();
         } else if let Some(value) = line.strip_prefix("output-port=") {
             settings.output_port = value.to_string();
+        } else if let Some(value) = line.strip_prefix("hinted=") {
+            settings.first_listen_hinted = value.trim().eq_ignore_ascii_case("on");
         }
     }
     settings
@@ -157,7 +165,8 @@ pub fn encode_settings(settings: &GuiSettings) -> Result<String, SettingsError> 
          autostart={}\n\
          output={}\n\
          output-device={}\n\
-         output-port={}\n",
+         output-port={}\n\
+         hinted={}\n",
         if settings.autostart { "on" } else { "off" },
         if settings.output_routed {
             "saucefx"
@@ -165,6 +174,11 @@ pub fn encode_settings(settings: &GuiSettings) -> Result<String, SettingsError> 
             "system"
         },
         settings.output_device,
-        settings.output_port
+        settings.output_port,
+        if settings.first_listen_hinted {
+            "on"
+        } else {
+            "off"
+        }
     ))
 }
