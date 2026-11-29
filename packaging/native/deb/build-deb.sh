@@ -34,7 +34,7 @@ Version: $VERSION
 Section: sound
 Priority: optional
 Architecture: $ARCH
-Depends: pipewire, pipewire-pulse, wireplumber, pulseaudio-utils, libpulse0, zenity, fontconfig, libfreetype6, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, hicolor-icon-theme
+Depends: pipewire, pipewire-pulse, wireplumber | pipewire-session-manager, pulseaudio-utils, libpulse0, zenity, fontconfig, libfreetype6, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, hicolor-icon-theme
 Maintainer: SauceFX <sauucee@users.noreply.github.com>
 Description: Sound EQ and audio enhancement for Linux (native UI)
  System-wide equalizer and audio enhancements over PipeWire, with a
