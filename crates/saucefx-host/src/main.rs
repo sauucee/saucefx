@@ -369,6 +369,11 @@ fn main() {
             // phase with whatever is left of it.
             let attempts = Cell::new(1u32);
             let show_requested = Cell::new(false);
+            // A desktop Quit during the windowless wait (audit-036 #2): the
+            // helper already reported success to the shell, so the wait must
+            // abort and the process must end instead of retrying for the
+            // rest of the budget and leaving the marker behind.
+            let quit_requested = Cell::new(false);
             // The failure card shows what actually broke last, not attempt
             // #1's stale message.
             let last_error = RefCell::new(first_error.clone());
@@ -388,6 +393,10 @@ fn main() {
                 &mut |delay| {
                     let deadline = Instant::now() + delay;
                     while Instant::now() < deadline {
+                        if single_instance::consume_quit_request(&state) {
+                            quit_requested.set(true);
+                            return true;
+                        }
                         if single_instance::consume_show_request(&state) {
                             show_requested.set(true);
                             return true;
@@ -398,6 +407,13 @@ fn main() {
                 },
             ) {
                 Some(engine) => engine,
+                None if quit_requested.get() => {
+                    // Desktop Quit ended the windowless wait: every attempt
+                    // failed, so no engine handle exists to stop and there
+                    // is nothing to save. End cleanly (exit 0) without
+                    // another attempt, a window, or a stale quit.request.
+                    return;
+                }
                 None if show_requested.get() => {
                     run_boot_phase(
                         settings.clone(),
@@ -408,6 +424,12 @@ fn main() {
                     );
                 }
                 None => {
+                    // A Quit can land between the last wait poll and this
+                    // wake-up, exactly like the Open below: honour it as a
+                    // clean end instead of dying with a stale marker.
+                    if single_instance::consume_quit_request(&state) {
+                        return;
+                    }
                     // The budget ran out with an Open still pending (the
                     // marker can land between the last attempt and this
                     // wake-up): a deliberate Open gets the visible boot

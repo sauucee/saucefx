@@ -11,6 +11,11 @@
 #   3. A launch whose budget DOES exhaust must end in a visible failure
 #      state (no silent exit with stderr only), and its Try again action
 #      must really start the engine once audio is back.
+#   4. A desktop Quit while the windowless --autostart login is still
+#      retrying audio must stop the original instance cleanly (exit 0
+#      within 3s of the request), leave no quit.request behind and map no
+#      window or engine (audit-036 fix #2); Quit with no primary must stay
+#      a no-op helper exit 0.
 #
 # The window caption carries the boot phase ("SauceFX — waiting for audio",
 # "SauceFX — audio unavailable"), which is what these checks observe. The
@@ -233,6 +238,55 @@ for ((i = 0; i < 100; ++i)); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0
 test "$(kill -0 "$APP_PID" 2>/dev/null && echo alive || echo dead)" = dead
 wait "$APP_PID"  # The working session must quit cleanly, not just disappear.
 stop_audio
+
+# --- 3b (audit-036 fix #2): desktop Quit stops the windowless login wait ---
+# The windowless autostart retry polls the request markers between attempts:
+# a packaged --quit must end the ORIGINAL instance promptly, leave no
+# quit.request behind and map no window — the helper already reported
+# success to the desktop shell, so a leftover retrying process is the bug.
+launch "$WORK/app3.log" --autostart
+for ((i=0; i<100; ++i)); do
+    test -z "$(app_windows)"
+    if grep -q 'retrying the audio engine' "$WORK/app3.log"; then break; fi
+    kill -0 "$APP_PID"
+    sleep 0.1
+done
+grep -q 'retrying the audio engine' "$WORK/app3.log"
+test -z "$(app_windows)"
+HEADLESS_PID=$APP_PID
+kill -0 "$HEADLESS_PID"
+test ! -e "$APP_STATE_DIR/quit.request"
+# One deadline from invocation, not three seconds starting after an
+# unbounded helper. The parent still owns and reaps the original instance.
+if ! timeout -k 1 3 bash -c '
+    "$1" --quit || exit 1
+    while kill -0 "$2" 2>/dev/null; do sleep 0.05; done
+' _ "$APPDIR_TEST/AppRun" "$HEADLESS_PID" >"$WORK/quit-headless.log" 2>&1; then
+    echo "FAIL: desktop Quit did not stop the windowless retrying instance within 3s" >&2
+    exit 1
+fi
+wait "$HEADLESS_PID"  # disappearing with an error is not a clean Quit
+test ! -e "$APP_STATE_DIR/quit.request"
+test -z "$(app_windows)"  # Quit must not map a window
+test ! -S "$XDG_RUNTIME_DIR/pulse/native"  # Quit must not start an engine
+assert_no_instance() {
+    local proc_dir
+    for proc_dir in /proc/[0-9]*; do
+        if [ "$(readlink "$proc_dir/exe" 2>/dev/null)" = "$APPDIR_TEST/usr/bin/SauceFX" ]; then
+            echo "FAIL: a SauceFX process survived Quit: $proc_dir" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+assert_no_instance
+echo "audio-wait: desktop Quit stopped the windowless retrying instance cleanly"
+# Quit with no primary: the helper must exit 0 and start nothing.
+timeout 10 "$APPDIR_TEST/AppRun" --quit >"$WORK/quit-no-primary.log" 2>&1
+test ! -e "$APP_STATE_DIR/quit.request"
+test -z "$(app_windows)"
+test ! -S "$XDG_RUNTIME_DIR/pulse/native"
+assert_no_instance
 
 launch "$WORK/app2.log"
 APP2_PID=$APP_PID
