@@ -159,6 +159,8 @@ fn incomplete_sessions_are_rejected_with_the_source_reason() {
 
 #[test]
 fn duplicate_band_lines_do_not_cover_missing_bands_and_power_spellings_match() {
+    use saucefx_core::session::SessionError;
+
     let mut duplicated = String::from("version=1\n");
     for effect in 0..5 {
         duplicated.push_str(&format!("effect{effect}=0.000000\n"));
