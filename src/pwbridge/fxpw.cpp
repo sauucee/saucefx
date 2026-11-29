@@ -172,7 +172,7 @@ struct FXPW {
 	int rate;
 	/* negotiated render rate; the fallback frame request converts the
 	 * graph quantum with the render stream's rate, not the capture's */
-	int render_rate;
+	std::atomic<int> render_rate{0};
 
 	/* dsp */
 	DfxDsp *dsp;
@@ -472,9 +472,9 @@ static void render_param_changed(void *data, uint32_t id, const struct spa_pod *
 	if (spa_format_audio_raw_parse(param, &info.info.raw) < 0)
 		return;
 
-	a->render_rate = info.info.raw.rate;
+	a->render_rate.store(info.info.raw.rate, std::memory_order_relaxed);
 	log_info(a, "render negotiated: %d ch @ %d Hz, float32",
-		 info.info.raw.channels, a->render_rate);
+		 info.info.raw.channels, info.info.raw.rate);
 }
 
 static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
@@ -489,7 +489,9 @@ static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
 	if (match != nullptr && match->size > 0)
 		return match->size;
 	const auto *position = a->render_position.load(std::memory_order_acquire);
-	int rate = a->render_rate > 0 ? a->render_rate : a->rate;
+	int rate = a->render_rate.load(std::memory_order_relaxed) > 0
+		? a->render_rate.load(std::memory_order_relaxed)
+		: a->rate;
 	if (position != nullptr && position->clock.rate.denom > 0 && rate > 0)
 		return (uint64_t)ceil((double)position->clock.duration * rate *
 			position->clock.rate.num / position->clock.rate.denom);
@@ -1194,13 +1196,17 @@ extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 	/* Wait for the pipeline to reach the running state (or fail). */
 	{
 		std::unique_lock<std::mutex> lk(a->mtx);
-		bool ok = a->cv.wait_for(lk, std::chrono::seconds(15), [&] {
-			return a->ready || a->failed;
-		});
-		if (!ok) {
-			/* set_error locks the state mutex itself. */
+		if (!a->cv.wait_for(lk, std::chrono::seconds(15), [&] {
+				return a->ready || a->failed;
+			}) && !a->ready) {
+			/* The engine may reach RUN right at the timeout boundary;
+			 * re-check after the unlock too, so a late PREFILL tick is
+			 * not torn down by a "timed out" failure. set_error locks
+			 * the state mutex itself. */
 			lk.unlock();
-			set_error(a, "timed out starting the pipeline");
+			if (!a->ready.load(std::memory_order_acquire)) {
+				set_error(a, "timed out starting the pipeline");
+			}
 		}
 	}
 
