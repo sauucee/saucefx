@@ -273,8 +273,13 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 
 	if (a->pending_preset) {
 		a->pending_preset = false;
-		if (push_preset(a, a->pending_preset_path) != 0)
-			return;
+		if (push_preset(a, a->pending_preset_path) != 0) {
+			/* Keep the request and the caller's power state: the next
+			 * buffer retries (a bad path costs one failed file open),
+			 * instead of leaving the DSP silent while the UI reports
+			 * it powered on. */
+			a->pending_preset = true;
+		}
 		a->dsp->powerOn(a->power_on);
 		log_info(a, "dsp powered on (with preset)");
 	} else if (first) {
