@@ -732,15 +732,15 @@ fn run_ui(
         });
     }
 
-    // GNOME's window-manager Quit asks the native window to close. Only the
-    // in-app X is a hide-to-background action; desktop Quit must really exit.
-    let weak = window.as_weak();
-    window.window().on_close_requested(move || {
-        if let Some(window) = weak.upgrade() {
-            window.invoke_quit_clicked();
-        }
-        slint::CloseRequestResponse::HideWindow
-    });
+    // The window manager's close (titlebar X, Alt+F4, GNOME Close) hides the
+    // session to the background and keeps the EQ running: closing the visible
+    // window must never silently stop a system-wide processor. Quitting is
+    // explicit — the in-app Quit, the launcher's Quit action, or `--quit`.
+    // Relaunching re-shows this hidden window through the show-request
+    // marker, exactly like the in-app X path.
+    window
+        .window()
+        .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
 
     // Save dialog -> confirm: the engine writes the live state as
     // <name>.fac into the user preset directory (sanitized, never
