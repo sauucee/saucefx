@@ -203,9 +203,14 @@ test -n "$LAUNCH_METHOD" || {
     exit 1
 }
 
-# The window must carry the declared WM class.
-[ "$(timeout 5 xdotool getwindowclassname "$WIN_ID" 2>/dev/null || true)" = "$DESKTOP_ID" ] || \
-    fail "window class is '$(timeout 5 xdotool getwindowclassname "$WIN_ID" 2>/dev/null || true)', expected $DESKTOP_ID"
+# The window must carry the declared WM class. xdotool's
+# getwindowclassname returns the *instance* part of WM_CLASS, so read the
+# full property and require the class part to be the desktop id.
+WM_CLASS_LINE=$(timeout 5 xprop -id "$WIN_ID" WM_CLASS 2>/dev/null || true)
+case "$WM_CLASS_LINE" in
+    *"\"$DESKTOP_ID\""*) ;;
+    *) fail "WM_CLASS is '$WM_CLASS_LINE', expected class \"$DESKTOP_ID\"" ;;
+esac
 [ "$(timeout 5 xdotool getwindowname "$WIN_ID" 2>/dev/null || true)" = "SauceFX" ] || \
     fail "window title is '$(timeout 5 xdotool getwindowname "$WIN_ID" 2>/dev/null || true)', expected SauceFX"
 
