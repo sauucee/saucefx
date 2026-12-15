@@ -18,6 +18,12 @@
 # desktop entry + desktop database + StartupWMClass path under Xvfb, without
 # a full GNOME Shell session.
 set -euo pipefail
+if [ -n "${DEBUG_TRACE:-}" ]; then set -x; fi
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
 IMAGE=$(realpath "${1:?pass the AppImage path}")
@@ -75,25 +81,27 @@ EOF
 pipewire >"$WORK/pipewire.log" 2>&1 &
 PIDS+=("$!")
 for ((i=0; i<100; ++i)); do [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] || break; sleep 0.05; done
-test -S "$XDG_RUNTIME_DIR/pipewire-0"
+[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || fail "pipewire did not create its socket"
 pipewire-pulse >"$WORK/pulse.log" 2>&1 &
 PIDS+=("$!")
 wireplumber >"$WORK/wireplumber.log" 2>&1 &
 PIDS+=("$!")
 for ((i=0; i<100; ++i)); do if pactl info >/dev/null 2>&1; then break; fi; sleep 0.05; done
+pactl info >/dev/null 2>&1 || fail "pipewire-pulse never answered pactl"
 MODULE=
 for ((i=0; i<100; ++i)); do
     if MODULE=$(env PULSE_PROP=media.category=Manager pactl load-module \
         module-null-sink sink_name=AppImageTestOutput 2>"$WORK/setup.log"); then break; fi
     sleep 0.1
 done
-test -n "$MODULE"
+[ -n "$MODULE" ] || fail "could not load the test null sink: $(cat "$WORK/setup.log" 2>/dev/null)"
 for ((i=0; i<100; ++i)); do
     if env PULSE_PROP=media.category=Manager pactl set-default-sink AppImageTestOutput \
         2>"$WORK/setup.log"; then break; fi
     sleep 0.1
 done
-test "$(pactl get-default-sink)" = AppImageTestOutput
+[ "$(pactl get-default-sink 2>/dev/null || true)" = AppImageTestOutput ] || \
+    fail "default sink is '$(pactl get-default-sink 2>/dev/null || true)', expected AppImageTestOutput"
 
 openbox >"$WORK/wm.log" 2>&1 &
 PIDS+=("$!")
@@ -118,9 +126,9 @@ for line in open(src):
     out.append(line)
 open(dst, 'w').write(''.join(out))
 PY
-grep -Fxq "StartupWMClass=$DESKTOP_ID" "$DESKTOP_FILE"
+grep -Fxq "StartupWMClass=$DESKTOP_ID" "$DESKTOP_FILE" || fail "the entry lost StartupWMClass=$DESKTOP_ID"
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "$DESKTOP_FILE"
+    desktop-file-validate "$DESKTOP_FILE" || fail "desktop-file-validate rejected the installed entry"
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$DESKTOP_DIR"
@@ -196,8 +204,10 @@ test -n "$LAUNCH_METHOD" || {
 }
 
 # The window must carry the declared WM class.
-test "$(timeout 5 xdotool getwindowclassname "$WIN_ID" 2>/dev/null || true)" = "$DESKTOP_ID"
-test "$(timeout 5 xdotool getwindowname "$WIN_ID" 2>/dev/null || true)" = "SauceFX"
+[ "$(timeout 5 xdotool getwindowclassname "$WIN_ID" 2>/dev/null || true)" = "$DESKTOP_ID" ] || \
+    fail "window class is '$(timeout 5 xdotool getwindowclassname "$WIN_ID" 2>/dev/null || true)', expected $DESKTOP_ID"
+[ "$(timeout 5 xdotool getwindowname "$WIN_ID" 2>/dev/null || true)" = "SauceFX" ] || \
+    fail "window title is '$(timeout 5 xdotool getwindowname "$WIN_ID" 2>/dev/null || true)', expected SauceFX"
 
 # Identify the process behind the window and prove it is the AppImage.
 WIN_PID=$(timeout 5 xdotool getwindowpid "$WIN_ID" 2>/dev/null || true)
@@ -210,10 +220,10 @@ if [ -z "$WIN_PID" ] || [ "$WIN_PID" = 0 ]; then
         fi
     done
 fi
-test -n "${WIN_PID:-}" && test "$WIN_PID" != 0
-kill -0 "$WIN_PID"
+[ -n "${WIN_PID:-}" ] && [ "$WIN_PID" != 0 ] || fail "no process found for the SauceFX window"
+kill -0 "$WIN_PID" 2>/dev/null || fail "window process $WIN_PID is gone"
 EXE=$(readlink "/proc/$WIN_PID/exe")
-test "$(basename -- "$EXE")" = "SauceFX"
+[ "$(basename -- "$EXE")" = "SauceFX" ] || fail "window process binary is $EXE, expected SauceFX"
 case "$EXE" in
     */appimage_extracted_*/*|*/.mount_*/*) ;;
     *)
