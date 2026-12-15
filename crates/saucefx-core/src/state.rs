@@ -84,6 +84,7 @@ pub struct UiState {
     eq_freqs: [f32; BAND_COUNT],
     eq_gains: [f32; BAND_COUNT],
     applied_effects: [f32; EFFECT_COUNT],
+    applied_eq_freqs: [f32; BAND_COUNT],
     applied_eq_gains: [f32; BAND_COUNT],
     output: OutputState,
 }
@@ -106,6 +107,7 @@ impl UiState {
             eq_freqs: EQ_FREQUENCIES,
             eq_gains: [0.0; BAND_COUNT],
             applied_effects: [0.0; EFFECT_COUNT],
+            applied_eq_freqs: EQ_FREQUENCIES,
             applied_eq_gains: [0.0; BAND_COUNT],
             output: OutputState::default(),
         }
@@ -201,15 +203,23 @@ impl UiState {
         self.applied_eq_gains.get(index).copied()
     }
 
+    /// Applied baseline band centre for `index`, if in range.
+    pub fn applied_eq_frequency(&self, index: usize) -> Option<f32> {
+        self.applied_eq_freqs.get(index).copied()
+    }
+
     /// Whether the current effects/EQ differ from the applied baseline.
     pub fn edited(&self) -> bool {
-        self.effects != self.applied_effects || self.eq_gains != self.applied_eq_gains
+        self.effects != self.applied_effects
+            || self.eq_gains != self.applied_eq_gains
+            || self.eq_freqs != self.applied_eq_freqs
     }
 
     /// Treat the current effects/EQ as the applied baseline.
     pub fn mark_applied(&mut self) {
         self.applied_effects = self.effects;
         self.applied_eq_gains = self.eq_gains;
+        self.applied_eq_freqs = self.eq_freqs;
     }
 
     /// Remember which output device/port the user prefers. Never touches

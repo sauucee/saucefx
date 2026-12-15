@@ -222,3 +222,19 @@ fn applied_baseline_accessors_report_the_baseline_not_the_edit() {
     assert_eq!(state.applied_effect(0), Some(7.0));
     assert_eq!(state.applied_eq_gain(3), Some(-5.0));
 }
+
+#[test]
+fn frequency_edits_join_the_applied_baseline() {
+    let mut state = UiState::new();
+    assert_eq!(state.applied_eq_frequency(0), Some(EQ_FREQUENCIES[0]));
+    assert_eq!(state.applied_eq_frequency(BAND_COUNT), None);
+
+    assert!(state.set_eq_frequency(0, 100.0).is_ok());
+    assert!(state.edited(), "changing a band centre is an edit");
+    state.mark_applied();
+    assert!(!state.edited());
+    assert_eq!(state.applied_eq_frequency(0), Some(100.0));
+
+    assert!(state.set_eq_frequency(0, 200.0).is_ok());
+    assert!(state.edited(), "a second centre change is an edit again");
+}

@@ -28,7 +28,10 @@ bool OutputDevice::operator==(const OutputDevice &other) const
 
 bool OutputDevice::available(const std::string &port) const
 {
-	if (!port.empty())
+	/* A remembered jack only applies to a device that has ports: a portless
+	 * sink (USB/Bluetooth, or a device whose ports vanished) stays usable
+	 * even when the old port name is stale. */
+	if (!port.empty() && !ports.empty())
 		return std::any_of(ports.begin(), ports.end(), [&](const auto &p) {
 			return p.name == port && p.available;
 		});
@@ -47,11 +50,8 @@ const OutputDevice *chooseOutput(const OutputSnapshot &snapshot,
 	const OutputDevice *best = nullptr;
 	const OutputDevice *automatic = nullptr;
 	for (const auto &device : snapshot.devices) {
-		/* A remembered jack only applies to a device that has ports: a
-		 * portless sink (USB/Bluetooth, or a device whose ports vanished)
-		 * must not be skipped just because the old port name is stale. */
 		if (!preferred.empty() && device.name == preferred &&
-		    (port.empty() || device.ports.empty() || device.available(port)))
+		    device.available(port))
 			return &device;
 		if (!device.available())
 			continue;
