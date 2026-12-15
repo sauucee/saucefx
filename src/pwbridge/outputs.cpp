@@ -47,8 +47,11 @@ const OutputDevice *chooseOutput(const OutputSnapshot &snapshot,
 	const OutputDevice *best = nullptr;
 	const OutputDevice *automatic = nullptr;
 	for (const auto &device : snapshot.devices) {
+		/* A remembered jack only applies to a device that has ports: a
+		 * portless sink (USB/Bluetooth, or a device whose ports vanished)
+		 * must not be skipped just because the old port name is stale. */
 		if (!preferred.empty() && device.name == preferred &&
-		    device.available(port))
+		    (port.empty() || device.ports.empty() || device.available(port)))
 			return &device;
 		if (!device.available())
 			continue;
