@@ -67,6 +67,23 @@
     <display_length compare="ge">768</display_length>
   </requires>
   <releases>
+    <release version="0.3.8" date="2026-12-16">
+      <description>
+        <p>Recover audio automatically when PipeWire or pipewire-pulse restarts
+        and show a reconnecting note while the link rebuilds. Quit is honoured
+        while the audio engine starts and offered immediately on the waiting
+        card. A login item disabled in desktop settings stays disabled. Preset
+        saving suggests the live name, presets group correctly, and saved
+        paths keep trailing spaces. The updater verifies its source before
+        reporting up to date. Accessibility and keyboard navigation cover the
+        equalizer reset, header buttons, accent swatches, the login switch,
+        band labels and toasts. The output caption shows the selected device's
+        own detail, and the desktop entry matches the window class so docks
+        associate the window correctly. New CI checks cover sound-service
+        recovery, desktop-entry launch, a weekly playback soak and the
+        accessibility tree.</p>
+      </description>
+    </release>
     <release version="0.3.7" date="2026-11-30">
       <description>
         <p>Complete the 0.3.6 audit fixes: preset saving, export and import no
