@@ -645,6 +645,35 @@ fn save_dialog_refreshes_the_suggestion_from_both_entry_points() {
 }
 
 #[test]
+fn catalog_groups_by_fixture_flag_when_handed_a_combined_scan_list() {
+    let mut binding = UiBinding::default();
+    let factory = PresetFixture::flat("Default", true);
+    let mut user = PresetFixture::flat("Evening listen", false);
+    user.path = "/home/u/.local/share/saucefx/presets/Evening listen.fac".into();
+
+    // The host scans factory and user directories into one list with a flag
+    // per fixture; the catalog must group by that flag, not by argument.
+    binding.install_catalog(vec![factory, user], Vec::new(), Vec::new(), 1);
+
+    let rows = binding.preset_rows();
+    let factory_i = rows.iter().position(|row| row.label == "Default").unwrap();
+    let custom_i = rows
+        .iter()
+        .position(|row| row.is_group && row.label == "CUSTOM")
+        .unwrap();
+    let user_i = rows
+        .iter()
+        .position(|row| row.label == "Evening listen")
+        .unwrap();
+    assert!(factory_i < custom_i && custom_i < user_i);
+    assert_eq!(rows[factory_i].detail, "");
+    assert_eq!(rows[user_i].detail, "Custom");
+    assert!(rows.last().unwrap().label.starts_with("Save current"));
+    assert!(binding.choose_preset(user_i));
+    assert_eq!(binding.preset_name(), "Evening listen");
+}
+
+#[test]
 fn apply_saved_preset_installs_selects_and_closes_the_layers() {
     let mut binding = UiBinding::default();
     binding.open_save();

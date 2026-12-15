@@ -349,18 +349,27 @@ pub struct SceneCatalog {
 
 impl SceneCatalog {
     fn build(factory: &[PresetFixture], saved: &[PresetFixture]) -> Self {
+        // The per-fixture flag is authoritative: the host scans factory and
+        // user directories into one list, and preview saves carry
+        // `factory: false`. Grouping by the flag keeps the CUSTOM group
+        // correct no matter which argument a fixture arrived in.
+        let (factory_items, custom_items): (Vec<_>, Vec<_>) = factory
+            .iter()
+            .chain(saved.iter())
+            .cloned()
+            .partition(|fixture| fixture.factory);
         let mut presets = vec![MenuRow::group("FACTORY")];
         let mut preset_values: Vec<Option<PresetFixture>> = vec![None];
-        for fixture in factory {
+        for fixture in factory_items {
             presets.push(MenuRow::entry(&fixture.label, ""));
-            preset_values.push(Some(fixture.clone()));
+            preset_values.push(Some(fixture));
         }
-        if !saved.is_empty() {
+        if !custom_items.is_empty() {
             presets.push(MenuRow::group("CUSTOM"));
             preset_values.push(None);
-            for fixture in saved {
+            for fixture in custom_items {
                 presets.push(MenuRow::entry(&fixture.label, "Custom"));
-                preset_values.push(Some(fixture.clone()));
+                preset_values.push(Some(fixture));
             }
         }
         presets.push(MenuRow::entry("Save current\u{2026}", ""));
@@ -532,19 +541,7 @@ pub struct UiBinding {
 }
 
 /// The host's rescans return factory and user files in one list with a
-/// `factory` flag per fixture. Split it for the catalog — user presets also
-/// include the preview's in-memory saves — so the CUSTOM group survives the
-/// Save and Import rebuilds instead of relisting everything under FACTORY.
-fn split_by_factory(
-    fixtures: Vec<PresetFixture>,
-    saved_presets: &[PresetFixture],
-) -> (Vec<PresetFixture>, Vec<PresetFixture>) {
-    let (factory, mut saved): (Vec<_>, Vec<_>) =
-        fixtures.into_iter().partition(|fixture| fixture.factory);
-    saved.extend(saved_presets.iter().cloned());
-    (factory, saved)
-}
-
+/// `factory` flag per fixture; `SceneCatalog::build` groups by that flag.
 impl Default for UiBinding {
     fn default() -> Self {
         Self::new()
@@ -589,17 +586,17 @@ impl UiBinding {
         self.engine = Some(engine);
     }
 
-    /// Replace the synthetic catalog with real preset/output rows. `factory`
-    /// carries the .fac library fixtures (real paths, zeroed values — the
-    /// engine loads them on selection); `outputs` are engine-provided rows.
+    /// Replace the synthetic catalog with real preset/output rows. `fixtures`
+    /// carries every scanned .fac fixture; each fixture's `factory` flag picks
+    /// FACTORY vs CUSTOM. `saved` carries preview-only in-memory saves.
     pub fn install_catalog(
         &mut self,
-        factory: Vec<PresetFixture>,
+        fixtures: Vec<PresetFixture>,
         saved: Vec<PresetFixture>,
         outputs: Vec<MenuRow>,
         selected_output: usize,
     ) {
-        self.catalog = SceneCatalog::build(&factory, &saved);
+        self.catalog = SceneCatalog::build(&fixtures, &saved);
         self.catalog.outputs = outputs;
         self.selected_preset = 1;
         self.selected_output = selected_output;
@@ -1043,6 +1040,7 @@ impl UiBinding {
             }
             self.selected_preset = index;
             self.preset_open = false;
+            self.refresh_save_name_if_open();
             return true;
         }
         let effects = fixture.effects;
@@ -1052,6 +1050,7 @@ impl UiBinding {
         }
         self.selected_preset = index;
         self.preset_open = false;
+        self.refresh_save_name_if_open();
         true
     }
 
@@ -1197,7 +1196,12 @@ impl UiBinding {
 
     /// The name `SavePresetDialog` suggests when it opens.
     pub fn save_suggestion(&self) -> String {
-        let base = format!("{} Custom", self.preset_name());
+        let preset = self.preset_name().trim();
+        let base = if preset.is_empty() {
+            "Custom".to_string()
+        } else {
+            format!("{preset} Custom")
+        };
         let names = self.existing_preset_names();
         if !names.iter().any(|name| name == &base) {
             return base;
@@ -1210,6 +1214,14 @@ impl UiBinding {
             counter += 1;
         }
         format!("{base} {counter}")
+    }
+
+    /// Keep an open Save dialog in step with the selected preset, like the
+    /// reference's `useEffect([open, suggestion])`.
+    fn refresh_save_name_if_open(&mut self) {
+        if self.save_open {
+            self.save_name = self.save_suggestion();
+        }
     }
 
     /// Every preset name the save dialog treats as taken.
@@ -1286,6 +1298,7 @@ impl UiBinding {
             self.selected_preset = index;
         }
         self.save_open = false;
+        self.save_name.clear();
         // Opened from settings, a successful save closes both layers.
         self.settings_open = false;
         self.show_toast(&format!(
@@ -1299,10 +1312,10 @@ impl UiBinding {
     /// path still exists.
     pub fn install_presets(&mut self, fixtures: Vec<PresetFixture>) {
         let selected = self.selected_preset_path().to_string();
-        let (factory, saved) = split_by_factory(fixtures, &self.saved_presets);
-        self.catalog = SceneCatalog::build(&factory, &saved);
+        self.catalog = SceneCatalog::build(&fixtures, &self.saved_presets);
         if let Some(index) = self.find_preset_by_path(&selected) {
             self.selected_preset = index;
+            self.refresh_save_name_if_open();
         }
     }
 
@@ -1343,13 +1356,14 @@ impl UiBinding {
     /// is selected, both layers close and the reference toast shows —
     /// without re-loading the file (the engine state IS the saved state).
     pub fn apply_saved_preset(&mut self, name: &str, path: &str, fixtures: Vec<PresetFixture>) {
-        let (factory, saved) = split_by_factory(fixtures, &self.saved_presets);
         self.state.mark_applied();
-        self.catalog = SceneCatalog::build(&factory, &saved);
+        self.catalog = SceneCatalog::build(&fixtures, &self.saved_presets);
         if let Some(index) = self.find_preset_by_path(path) {
             self.selected_preset = index;
         }
+        self.refresh_save_name_if_open();
         self.save_open = false;
+        self.save_name.clear();
         self.settings_open = false;
         self.show_toast(&format!("Saved preset \"{name}\"."));
     }

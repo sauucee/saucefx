@@ -664,6 +664,26 @@ mod tests {
     }
 
     #[test]
+    fn scan_tags_factory_and_user_files_and_keeps_factory_first() {
+        let dir = std::env::temp_dir().join(format!("saucefx-scan-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let factory = dir.join("factory");
+        let user = dir.join("user");
+        std::fs::create_dir_all(&factory).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        // Zeta sorts after Alpha, but factory files must still come first.
+        std::fs::write(factory.join("Zeta.fac"), valid_fac()).unwrap();
+        std::fs::write(user.join("Alpha.fac"), valid_fac()).unwrap();
+
+        let scanned = scan(&factory, &user);
+
+        assert_eq!(scanned.len(), 2);
+        assert!(scanned[0].path.ends_with("Zeta.fac") && scanned[0].factory);
+        assert!(scanned[1].path.ends_with("Alpha.fac") && !scanned[1].factory);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn importing_a_malformed_preset_counts_as_failed() {
         let dir = std::env::temp_dir().join("saucefx-import-guard");
         let _ = std::fs::remove_dir_all(&dir);
