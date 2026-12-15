@@ -574,6 +574,11 @@ mod tests {
             .expect("restart pipewire-pulse");
         assert!(status.success());
 
+        // The restart drops every pulse module, including the test's own
+        // physical sink; recreate it so the engine has a real output to list
+        // again (the SauceFX sink is the engine's own to respawn).
+        let _saved = TestSink::create("RestartPhysicalOutput", "3000");
+
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let connected = engine.borrow().connected();
