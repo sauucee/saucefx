@@ -641,7 +641,10 @@ export component AppWindow inherits Window {
 
             // Fixed action row pinned above the bottom edge: a deterministic
             // target for pointer users and the startup regression tests.
-            if root.boot-failed : Rectangle {
+            // Quit is offered while the retry budget is still running, so a
+            // deliberate Open is never stuck on the waiting card for ~58 s;
+            // Try again only appears once the budget is spent.
+            if root.boot-waiting || root.boot-failed : Rectangle {
                 y: parent.height - 84px;
                 height: 28px;
                 width: parent.width;
@@ -650,7 +653,7 @@ export component AppWindow inherits Window {
                     alignment: center;
                     spacing: 10px;
 
-                    Rectangle {
+                    if root.boot-failed : Rectangle {
                         width: 108px;
                         height: 28px;
                         border-radius: 6px;
@@ -675,6 +678,7 @@ export component AppWindow inherits Window {
                             mouse-cursor: pointer;
                             clicked => { root.boot-retry-clicked(); }
                         }
+                    }
                     }
 
                     Rectangle {

@@ -22,7 +22,8 @@
 # failure card's Try again button sits at a fixed offset in the 1040x568
 # window: the action row is pinned at y = 568-84 (height 28) and holds a
 # 108px Try again and an 84px Quit button centred (108+10+84=202), so the
-# Try again centre is at (473, 498) in window coordinates.
+# Try again centre is at (473, 498) in window coordinates. The waiting card
+# shows only the 84px Quit button, centred at (520, 498).
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 IMAGE=$(realpath "${1:?pass the AppImage path}")
@@ -351,3 +352,24 @@ kill -0 "$APP2_PID"
 test "$(pactl list short sinks | awk '$2 == "SauceFX" {n++} END {print n+0}')" -eq 1
 edit_and_check_save "$FAILED_ID" eq17gain 3 6 694 388
 echo "PASS: after Retry the same window accepted and saved a new 1 kHz edit (+3 to +6 dB)"
+
+# --- 6: the waiting card is actionable before the budget is spent ---
+# A deliberate Open with no audio service must offer Quit immediately, not
+# only after the ~58s retry budget: click the centred Quit button on the
+# waiting card and require a clean exit with no leftover marker.
+"$APPDIR_TEST/AppRun" --quit >"$WORK/quit2.log" 2>&1
+for ((i = 0; i < 100; ++i)); do kill -0 "$APP2_PID" 2>/dev/null || break; sleep 0.1; done
+test "$(kill -0 "$APP2_PID" 2>/dev/null && echo alive || echo dead)" = dead
+wait "$APP2_PID"
+stop_audio
+launch "$WORK/app4.log"
+wait_for_waiting
+WAITING_QUIT_ID=$WAIT_ID
+xdotool mousemove --window "$WAITING_QUIT_ID" 520 498 click 1
+for ((i = 0; i < 50; ++i)); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.1; done
+test "$(kill -0 "$APP_PID" 2>/dev/null && echo alive || echo dead)" = dead
+wait "$APP_PID"  # a clean Quit exits 0; disappearing with an error is not enough
+test -z "$(app_windows)"
+test ! -e "$APP_STATE_DIR/quit.request"
+assert_no_instance
+echo "audio-wait: the waiting card's Quit button ended the launch before the budget was spent"
