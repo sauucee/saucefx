@@ -1086,7 +1086,9 @@ static void connect_streams(FXPW *a)
 	a->capture = pw_stream_new(a->core, "SauceFX - capture", pc);
 
 	if (a->capture == NULL) {
-		set_error(a, "pw_stream_new failed");
+		/* Fatal at startup; during a reconnect the server may still be
+		 * coming up, so let the supervisor retry with backoff. */
+		bridge_failure(a, "pw_stream_new failed");
 		return;
 	}
 
@@ -1098,7 +1100,7 @@ static void connect_streams(FXPW *a)
 						     PW_STREAM_FLAG_MAP_BUFFERS |
 						     PW_STREAM_FLAG_RT_PROCESS),
 			      params, 1) < 0) {
-		set_error(a, "capture pw_stream_connect failed");
+		bridge_failure(a, "capture pw_stream_connect failed");
 		return;
 	}
 
