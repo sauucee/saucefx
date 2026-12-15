@@ -787,7 +787,7 @@ export component SettingsDialog inherits Rectangle {
                             background: Palette.muted-2;
                         }
                         autostart-switch-ta := TouchArea {
-                            accessible-role: switch;
+                            accessible-role: AccessibleRole.switch;
                             accessible-label: "Start at login";
                             accessible-checkable: true;
                             accessible-checked: root.autostart;
