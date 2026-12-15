@@ -1020,9 +1020,13 @@ impl UiBinding {
         }
         // Group and disabled rows are already rejected. The sole action row
         // has no fixture; neither its caption nor a user's label is an ID.
+        // The action row opens the save layer through the same path as the
+        // Settings button: `open_save` refreshes the suggested name from the
+        // currently selected preset, so a name typed and cancelled earlier
+        // cannot leak back in.
         if matches!(self.catalog.preset_values.get(index), Some(None)) {
-            self.save_open = true;
             self.preset_open = false;
+            self.open_save();
             return true;
         }
         let Some(Some(fixture)) = self.catalog.preset_values.get(index) else {
@@ -1232,6 +1236,10 @@ impl UiBinding {
     /// Close the save dialog without saving.
     pub fn close_save(&mut self) {
         self.save_open = false;
+        // Drop the unfinished name: both entry points re-derive it on open
+        // (`SavePresetDialog`'s `useEffect(() => setName(suggestion), [open,
+        // suggestion])`), so a cancelled edit must not resurface later.
+        self.save_name.clear();
     }
 
     /// Current save-dialog name.

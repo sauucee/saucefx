@@ -614,6 +614,37 @@ fn save_dialog_validates_names_and_suggests_the_reference_title() {
 }
 
 #[test]
+fn save_dialog_refreshes_the_suggestion_from_both_entry_points() {
+    let mut binding = UiBinding::default();
+    // Settings → Save preset opens with the reference suggestion.
+    binding.open_save();
+    assert_eq!(binding.save_name(), "Default Custom");
+
+    // Cancelling drops the unfinished name instead of keeping it for the
+    // next open: the reference resets `name` to `suggestion` on every open.
+    binding.set_save_name("oldname");
+    binding.close_save();
+    assert_eq!(binding.save_name(), "", "cancel drops the unfinished name");
+
+    // Switch to General, then open the preset menu's "Save current…" row.
+    assert!(binding.choose_preset(2));
+    assert_eq!(binding.preset_name(), "General");
+    let last = binding.preset_rows().len() - 1;
+    assert!(binding.choose_preset(last));
+    assert!(binding.save_open());
+    assert_eq!(
+        binding.save_name(),
+        "General Custom",
+        "the menu path suggests the selected preset, not the cancelled name"
+    );
+    assert!(binding.save_valid(), "a suggestion is always a valid name");
+    assert!(
+        !binding.preset_menu_open(),
+        "picking the action row closes the preset menu"
+    );
+}
+
+#[test]
 fn apply_saved_preset_installs_selects_and_closes_the_layers() {
     let mut binding = UiBinding::default();
     binding.open_save();
