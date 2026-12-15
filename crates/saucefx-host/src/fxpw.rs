@@ -220,7 +220,11 @@ impl FxpwEngine {
         let quit = crate::single_instance::quit_request_file(state_dir);
         let quit_c = CString::new(quit.to_string_lossy().as_bytes())
             .map_err(|_| "invalid quit request path".to_string())?;
-        Self::start_inner(Some(quit_request_pending), quit_c.as_ptr() as *mut c_void)
+        // The callback reads the CString object itself, not its byte pointer.
+        Self::start_inner(
+            Some(quit_request_pending),
+            &quit_c as *const CString as *mut c_void,
+        )
     }
 
     fn start_inner(
@@ -411,7 +415,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = crate::single_instance::quit_request_file(dir.path());
         let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        let ctx = c.as_ptr() as *mut c_void;
+        let ctx = &c as *const CString as *mut c_void;
         assert_eq!(quit_request_pending(ctx), 0);
         std::fs::write(&path, b"quit\n").unwrap();
         assert_eq!(quit_request_pending(ctx), 1);
