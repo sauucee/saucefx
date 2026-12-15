@@ -32,6 +32,7 @@ impl UpdateStatus {
             Self::Checking | Self::Installing(_) => "Working…",
             Self::RestartRequired => "Restart now",
             Self::Failed(_) => "Try again",
+            Self::Unsupported => "Unavailable",
             _ => "Check & update",
         }
     }
@@ -97,5 +98,10 @@ mod tests {
         assert!(!status.message().contains("up to date"));
         assert!(!status.message().contains("installed"));
         assert!(!UpdateStatus::Unsupported.action_enabled());
+        assert_eq!(
+            UpdateStatus::Unsupported.action_label(),
+            "Unavailable",
+            "a disabled action must not promise an update it cannot run"
+        );
     }
 }
