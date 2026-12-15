@@ -643,20 +643,23 @@ mod tests {
                 .lines()
                 .filter(|l| l.contains("module-null-sink") && l.contains("sink_name=SauceFX "))
                 .count();
+            let default_sink = pactl(&["get-default-sink"]);
+            let outputs = engine.borrow().outputs();
             if connected
                 && sinks == 1
-                && pactl(&["get-default-sink"]) == "SauceFX"
-                && engine
-                    .borrow()
-                    .outputs()
-                    .iter()
-                    .any(|o| o.device == "RestartPhysicalOutput")
+                && default_sink == "SauceFX"
+                && outputs.iter().any(|o| o.device == "RestartPhysicalOutput")
             {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "no recovery after pulse restart: connected={connected} sinks={sinks}"
+                "no recovery after pulse restart: connected={connected} sinks={sinks} default={default_sink} routed={:?} outputs={:?}",
+                engine.borrow().output_state().2,
+                outputs
+                    .iter()
+                    .map(|o| (o.device.clone(), o.available))
+                    .collect::<Vec<_>>()
             );
             thread::sleep(Duration::from_millis(200));
         }
