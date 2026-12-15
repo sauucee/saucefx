@@ -263,6 +263,29 @@ fn encode_keeps_paths_identity_power_and_signed_values() {
     assert_eq!(parse_session(&text).expect("still valid").preset_path, "");
 }
 
+#[test]
+fn preset_paths_keep_trailing_spaces_across_a_restart() {
+    use saucefx_core::session::encode_session;
+
+    let with_spaces = synthetic_session("1", 2).replace("Night Drive.fxp", "Night Drive .fxp");
+    let with_factory = format!("{with_spaces}factory-preset=Club Night .fac\n");
+    let session = parse_session(&with_factory).expect("complete session");
+    assert_eq!(
+        session.preset_path, "/synthetic/presets/Night Drive .fxp",
+        "a trailing space in the file name is part of the path"
+    );
+    assert_eq!(
+        session.factory_preset.as_deref(),
+        Some("Club Night .fac"),
+        "the factory basename keeps its trailing space too"
+    );
+    assert_eq!(session.factory_preset_basename(), Some("Club Night .fac"));
+
+    let text = encode_session(&session).expect("encodable");
+    let reparsed = parse_session(&text).expect("encoded text parses again");
+    assert_eq!(reparsed, session, "the path survives a write/read round trip");
+}
+
 /// A session whose band count is arbitrary, used to probe the encoder bounds.
 fn session_with_bands(eq_bands: usize) -> PresetSession {
     PresetSession {
