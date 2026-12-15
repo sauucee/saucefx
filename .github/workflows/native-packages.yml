@@ -52,7 +52,8 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-0 \
             desktop-file-utils imagemagick libglib2.0-bin libgtk-3-bin \
             pipewire pipewire-pulse wireplumber pulseaudio-utils \
-            dbus-x11 xvfb xauth x11-utils openbox xdotool sway python3 python3-pil
+            dbus-x11 xvfb xauth x11-utils openbox xdotool sway python3 python3-pil \
+            at-spi2-core python3-gi gir1.2-atspi-2.0
 
       - name: Build AppImage
         env:
@@ -119,6 +120,12 @@ jobs:
       # and fail visibly (retryable) when the retry budget exhausts.
       - name: Test the audio-wait startup surface
         run: packaging/native/appimage/test-audio-wait.sh release/SauceFX-*-x86_64.AppImage
+
+      # Per-PR AT-SPI smoke test: the live Slint accessible tree exposes the
+      # names/roles the UI declares (Settings, EQ reset, power switch, band
+      # sliders, accent radio group, Start at login, Custom accent color).
+      - name: Test the accessibility tree
+        run: packaging/native/appimage/test-accessibility.sh release/SauceFX-*-x86_64.AppImage
 
       - name: Check background visualizer on native Wayland
         env:
