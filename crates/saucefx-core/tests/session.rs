@@ -283,7 +283,10 @@ fn preset_paths_keep_trailing_spaces_across_a_restart() {
 
     let text = encode_session(&session).expect("encodable");
     let reparsed = parse_session(&text).expect("encoded text parses again");
-    assert_eq!(reparsed, session, "the path survives a write/read round trip");
+    assert_eq!(
+        reparsed, session,
+        "the path survives a write/read round trip"
+    );
 }
 
 /// A session whose band count is arbitrary, used to probe the encoder bounds.
