@@ -125,13 +125,14 @@ export component AppWindow inherits Window {
     out property <bool> output-selector-focused: output-selector.keyboard-focused;
     out property <bool> power-focused: app-header.power-focused;
     out property <float> settings-save-action-y: settings-dialog.save-action-y;
+    out property <float> eq-reset-x: eq-panel.reset-x;
+    out property <float> eq-reset-y: eq-panel.reset-y;
     out property <float> settings-update-action-y: settings-dialog.update-action-y;
 
     callback power-toggled();
     callback effect-changed(int, float);
     callback eq-band-changed(int, float);
     callback eq-reset();
-    callback reset-all();
     callback eq-band-reset(int);
     callback eq-band-stepped(int, int);
     callback eq-band-hovered(int);
@@ -266,7 +267,7 @@ export component AppWindow inherits Window {
                         border-width: 1px;
                         border-color: Palette.border;
 
-                        EqualizerPanel {
+                        eq-panel := EqualizerPanel {
                             // styles.css uses box-sizing: border-box, so the
                             // 1px panel border eats into the content box: the
                             // child starts at 1,1 and is 2px smaller. Without
@@ -286,7 +287,7 @@ export component AppWindow inherits Window {
                             enabled: root.power;
                             band-stepped(i, d) => { root.eq-band-stepped(i, d); }
                             band-reset(i) => { root.eq-band-reset(i); }
-                            reset-all => { root.reset-all(); }
+                            eq-reset => { root.eq-reset(); }
                             labels: root.eq-labels;
                             label-positions: root.eq-label-positions;
                             band-changed(i, g) => { root.eq-band-changed(i, g); }

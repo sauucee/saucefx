@@ -21,7 +21,12 @@ export component EqualizerPanel inherits Rectangle {
     callback band-blurred(int);
     callback band-stepped(int, int);
     callback band-reset(int);
-    callback reset-all();
+    // The reference labels this IconButton "Reset equalizer" and its handler
+    // restores only the 31 gains (App.tsx handleEqResetAll -> `eq-reset`).
+    callback eq-reset();
+    // Centre of the reset icon, for the bound-view tests that click it.
+    out property <float> reset-x: (reset-button.absolute-position.x + reset-button.width / 2) / 1px;
+    out property <float> reset-y: (reset-button.absolute-position.y + reset-button.height / 2) / 1px;
 
     VerticalLayout {
         width: parent.width;
@@ -72,7 +77,7 @@ export component EqualizerPanel inherits Rectangle {
             // so `.icon-button:disabled` never matches and the glyph keeps its
             // rest pixels — verified pixel-identical in the reference pair.
             // Only the TouchArea below gates the interaction.
-            Rectangle {
+            reset-button := Rectangle {
                 width: Layout.icon-button;
                 height: Layout.icon-button;
                 border-radius: 6px;
@@ -107,7 +112,7 @@ export component EqualizerPanel inherits Rectangle {
                 reset-ta := TouchArea {
                     enabled: root.enabled;
                     mouse-cursor: root.enabled ? pointer : default;
-                    clicked => { root.reset-all(); }
+                    clicked => { root.eq-reset(); }
                 }
             }
         }

@@ -89,7 +89,7 @@ fn power_off_blocks_preset_effect_eq_and_reset_but_not_output_or_settings() {
     assert_eq!(
         binding.effects()[1],
         5.0,
-        "Reset All cannot rewrite a paused rack"
+        "the resets cannot rewrite a paused rack"
     );
     assert_eq!(binding.eq_gains()[2], 6.0);
 
@@ -811,13 +811,33 @@ fn choosing_a_factory_preset_applies_its_values_and_moves_the_baseline() {
         "the baseline was captured"
     );
 
-    binding.set_effect(0, 9.5);
+    binding.set_effect(0, 9.5); // the view's 1.0 step rounds to 10
+    binding.set_eq_gain(4, 7.0);
+    let edited_rack = binding.effects();
+    assert_ne!(edited_rack[0], chosen.effects[0]);
     assert!(binding.edited());
-    binding.reset_all();
+    // The Equalizer panel's reset icon ("Reset equalizer" in the reference)
+    // restores the bands only; the effect rack keeps its edit.
+    binding.reset_eq();
+    assert_eq!(
+        binding.eq_gains(),
+        chosen.eq,
+        "Reset equalizer restores the preset's bands"
+    );
+    assert_eq!(
+        binding.effects(),
+        edited_rack,
+        "the effect rack is not part of Reset equalizer"
+    );
+    assert!(
+        binding.edited(),
+        "the effect edit still marks the sound edited"
+    );
+    assert_eq!(binding.reset_effect(0), EditOutcome::Applied);
     assert_eq!(
         binding.effects(),
         chosen.effects,
-        "Reset All restores that preset"
+        "resetting the effect restores the rack"
     );
     assert!(!binding.edited(), "and it is not called Flat");
 }
@@ -874,17 +894,27 @@ fn power_off_blocks_the_preset_menu_and_flat_reset_visibly() {
     let mut binding = UiBinding::default();
     binding.choose_preset(4);
     let baseline = binding.effects();
+    let eq_baseline = binding.eq_gains();
     binding.set_effect(1, 8.0);
+    binding.set_eq_gain(1, 6.0);
     binding.toggle_power();
-    binding.reset_all();
+    binding.reset_effects();
+    binding.reset_eq();
     assert_eq!(
         binding.effects()[1],
         8.0,
-        "Reset All is disabled while processing is off, so the edit stays"
+        "effect reset is disabled while processing is off, so the edit stays"
+    );
+    assert_eq!(
+        binding.eq_gains()[1],
+        6.0,
+        "the Equalizer reset icon is disabled while processing is off too"
     );
     binding.toggle_power();
-    binding.reset_all();
+    binding.reset_effects();
+    binding.reset_eq();
     assert_eq!(binding.effects(), baseline);
+    assert_eq!(binding.eq_gains(), eq_baseline);
 }
 
 #[test]
@@ -1137,6 +1167,47 @@ fn engine_sink_forwards_applied_changes_and_real_preset_paths() {
 }
 
 #[test]
+fn equalizer_reset_forwards_bands_only_and_the_rack_keeps_its_own_reset() {
+    let engine = Rc::new(RefCell::new(MockEngine::default()));
+    let mut binding = UiBinding::default();
+    binding.set_engine(Rc::clone(&engine) as Rc<RefCell<dyn saucefx_ui::binding::Engine>>);
+    assert_eq!(binding.set_effect(0, 9.0), EditOutcome::Applied);
+    assert_eq!(binding.set_eq_gain(2, 7.0), EditOutcome::Applied);
+    engine.borrow_mut().effects.clear();
+    engine.borrow_mut().eq.clear();
+
+    // The Equalizer panel's reset icon reaches the engine as the 31 gains and
+    // never as effect changes (reference App.tsx handleEqResetAll -> eq-reset).
+    binding.reset_eq();
+    assert!(
+        engine.borrow().effects.is_empty(),
+        "Reset equalizer must not touch the effect rack"
+    );
+    let batch = engine.borrow().eq.clone();
+    assert_eq!(batch.len(), BAND_COUNT);
+    assert_eq!(
+        batch[2],
+        (2, 0.0),
+        "the edited band returns to its baseline"
+    );
+    assert_eq!(batch[0], (0, 0.0), "every band is sent, in index order");
+    assert_eq!(binding.effects()[0], 9.0, "the rack keeps its edit");
+    assert_eq!(binding.eq_gains()[2], 0.0);
+
+    // The rack reset is its own path and never sends band values.
+    engine.borrow_mut().effects.clear();
+    engine.borrow_mut().eq.clear();
+    binding.reset_effects();
+    assert!(
+        engine.borrow().eq.is_empty(),
+        "the rack reset must not send band changes"
+    );
+    assert_eq!(engine.borrow().effects.len(), EFFECT_COUNT);
+    assert_eq!(engine.borrow().effects[0], (0, 0.0));
+    assert_eq!(binding.effects()[0], 0.0);
+}
+
+#[test]
 fn output_refresh_tracks_devices_without_reapplying_audio() {
     use saucefx_ui::binding::MenuRow;
 
@@ -1362,7 +1433,7 @@ fn captured_eq_gains_keep_fractional_decibels_before_becoming_baseline() {
         assert!(!binding.edited(), "reset restores the exact baseline");
     }
 
-    // Full Reset All restores the same fractional values.
+    // Reset equalizer restores the same fractional values.
     binding.set_eq_gain(0, 9.0);
     binding.set_eq_gain(30, -9.0);
     assert!(binding.edited());
@@ -1424,9 +1495,9 @@ fn choosing_a_preset_with_fractional_gains_does_not_snap_them() {
     assert_eq!(binding.eq_gains()[2], 1.2);
     assert!(!binding.edited());
 
-    // Reset All keeps the fractional preset as the baseline.
+    // Reset equalizer keeps the fractional preset as the baseline.
     binding.set_eq_gain(3, 5.0);
-    binding.reset_all();
+    binding.reset_eq();
     assert_eq!(binding.eq_gains(), expected);
     assert!(!binding.edited());
 }

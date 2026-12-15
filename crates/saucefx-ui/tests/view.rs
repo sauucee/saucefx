@@ -157,7 +157,8 @@ fn reset(window: &AppWindow, binding: &Rc<RefCell<UiBinding>>) {
         if state.theme() == ThemeMode::Light {
             state.set_light(false);
         }
-        state.reset_all();
+        state.reset_effects();
+        state.reset_eq();
         state.set_active_eq_band(None);
         state.sync(window);
     }
@@ -1253,6 +1254,46 @@ fn scenario_eq_click_arrows(
     );
 }
 
+/// The Equalizer panel's reset icon is "Reset equalizer" in the reference:
+/// it restores the 31 gains and leaves the effect rack alone.
+fn scenario_eq_reset_icon(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    let baseline_eq = binding.borrow().eq_gains();
+    let baseline_effects = binding.borrow().effects();
+    let effect_target = if baseline_effects[0] > 5.0 { 1.0 } else { 9.0 };
+    let band_target = if baseline_eq[2] > 0.0 { -5.0 } else { 7.0 };
+    {
+        let mut state = binding.borrow_mut();
+        state.set_effect(0, effect_target);
+        state.set_eq_gain(2, band_target);
+    }
+    sync(window, binding);
+    let edited_effects = binding.borrow().effects();
+    checks.is(
+        "the band edit is live before the reset click",
+        binding.borrow().eq_gains()[2] != baseline_eq[2],
+        "band 2 did not move",
+    );
+    click(window, window.get_eq_reset_x(), window.get_eq_reset_y());
+    settle();
+    checks.eq(
+        "Reset equalizer restores every band",
+        binding.borrow().eq_gains(),
+        baseline_eq,
+    );
+    checks.eq(
+        "Reset equalizer leaves the effect rack edited",
+        binding.borrow().effects(),
+        edited_effects,
+    );
+    // Put the rack back so later scenarios start from the baseline.
+    binding.borrow_mut().reset_effects();
+}
+
 fn scenario_eq_focus_after_leave(
     window: &AppWindow,
     binding: &Rc<RefCell<UiBinding>>,
@@ -1670,6 +1711,7 @@ fn bound_view_modal_and_eq_regressions() {
     scenario_update_settings(&window, &binding, &mut checks, &Rc::new(RefCell::new(0)));
     scenario_eq_hit_areas(&window, &binding, &mut checks);
     scenario_eq_click_arrows(&window, &binding, &mut checks);
+    scenario_eq_reset_icon(&window, &binding, &mut checks);
     scenario_eq_focus_after_leave(&window, &binding, &mut checks);
     scenario_modal_containment(&window, &binding, &mut checks);
     scenario_settings_close_opener(&window, &binding, &mut checks);

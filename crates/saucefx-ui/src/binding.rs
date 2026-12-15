@@ -897,7 +897,9 @@ impl UiBinding {
         }
     }
 
-    /// Restore every EQ band to the applied baseline.
+    /// Restore every EQ band to the applied baseline. This is the Equalizer
+    /// panel's reset icon ("Reset equalizer" in the reference); the effect
+    /// rack is a separate control and keeps its edits.
     pub fn reset_eq(&mut self) {
         if !self.state.power() {
             return;
@@ -963,15 +965,6 @@ impl UiBinding {
             }
             Err(error) => EditOutcome::from_error(error),
         }
-    }
-
-    /// Reset All: every effect and band returns to the applied baseline.
-    pub fn reset_all(&mut self) {
-        if !self.state.power() {
-            return;
-        }
-        self.reset_effects();
-        self.reset_eq();
     }
 
     /// Currently selected output caption.
@@ -1782,7 +1775,6 @@ impl UiBinding {
         wire!(on_power_toggled, |s: &mut Self| s.toggle_power());
         wire!(on_settings_clicked, |s: &mut Self| s.open_settings());
         wire!(on_settings_closed, |s: &mut Self| s.close_settings());
-        wire!(on_reset_all, |s: &mut Self| s.reset_all());
         wire!(on_eq_reset, |s: &mut Self| s.reset_eq());
         wire!(on_preset_toggle, |s: &mut Self| s.toggle_preset_menu());
         wire!(on_output_toggle, |s: &mut Self| s.toggle_output_menu());
