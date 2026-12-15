@@ -35,6 +35,17 @@ FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 		 int make_default, int bypass, int stats, int quiet,
 		 char *err, size_t errsz);
 
+typedef int (*fxpw_cancel_fn)(void *ctx);
+
+/* Like fxpw_start, but polls cancel(ctx) about every 100 ms while waiting
+ * for the pipeline; a non-zero return aborts startup with "startup
+ * cancelled" and cleans up before returning NULL. */
+FXPW *fxpw_start_cancellable(const char *sink_name, const wchar_t *preset_path,
+			     const char *out_name,
+			     int make_default, int bypass, int stats, int quiet,
+			     char *err, size_t errsz,
+			     fxpw_cancel_fn cancel, void *ctx);
+
 /* Clean shutdown: joins the worker, unloads the sink module, restores
  * the default sink if it was switched. */
 void fxpw_stop(FXPW *h);

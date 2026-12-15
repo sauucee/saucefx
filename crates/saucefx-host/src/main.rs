@@ -399,7 +399,7 @@ fn main() {
     if !auto_start_launch {
         run_boot_phase(settings, state, factory_dir, 0, String::new());
     }
-    let engine = match fxpw::FxpwEngine::start().map_err(|error| {
+    let engine = match fxpw::FxpwEngine::start_cancellable(&state).map_err(|error| {
         eprintln!("saucefx: {error}; retrying the audio engine");
         error.to_string()
     }) {
@@ -423,7 +423,7 @@ fn main() {
             match fxpw::start_with_retry(
                 || {
                     attempts.set(attempts.get() + 1);
-                    fxpw::FxpwEngine::start().map_err(|error| {
+                    fxpw::FxpwEngine::start_cancellable(&state).map_err(|error| {
                         eprintln!("saucefx: {error}; retrying the audio engine");
                         *last_error.borrow_mut() = error.clone();
                         error
@@ -1265,7 +1265,7 @@ fn spawn_boot_future(
                 async_io::Timer::after(fxpw::ENGINE_START_RETRY_DELAY).await;
             }
             spent += 1;
-            match fxpw::FxpwEngine::start() {
+            match fxpw::FxpwEngine::start_cancellable(&state) {
                 Ok(engine) => break engine,
                 Err(error) => {
                     eprintln!("saucefx: {error}; retrying the audio engine");

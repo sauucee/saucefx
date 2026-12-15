@@ -1300,10 +1300,11 @@ static void bridge_thread_main(FXPW *a)
 	a->cv.notify_all();
 }
 
-extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
-			    const char *out_name, int make_default,
-			    int bypass, int stats, int quiet,
-			    char *err, size_t errsz)
+static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
+			     const char *out_name, int make_default,
+			     int bypass, int stats, int quiet,
+			     char *err, size_t errsz,
+			     fxpw_cancel_fn cancel, void *ctx)
 {
 	FXPW *a;
 
@@ -1355,20 +1356,33 @@ extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 
 	a->worker = std::thread(bridge_thread_main, a);
 
-	/* Wait for the pipeline to reach the running state (or fail). */
+	/* Wait for the pipeline to reach the running state (or fail), polling
+	 * the optional cancel hook so a desktop Quit is honoured while this
+	 * call blocks (a half-alive audio server can hold it for ~15 s). */
 	{
+		auto deadline =
+			std::chrono::steady_clock::now() + std::chrono::seconds(15);
 		std::unique_lock<std::mutex> lk(a->mtx);
-		if (!a->cv.wait_for(lk, std::chrono::seconds(15), [&] {
-				return a->ready || a->failed;
-			}) && !a->ready) {
-			/* The engine may reach RUN right at the timeout boundary;
-			 * re-check after the unlock too, so a late PREFILL tick is
-			 * not torn down by a "timed out" failure. set_error locks
-			 * the state mutex itself. */
-			lk.unlock();
-			if (!a->ready.load(std::memory_order_acquire)) {
-				set_error(a, "timed out starting the pipeline");
+		bool cancelled = false;
+		while (!a->ready && !a->failed &&
+		       std::chrono::steady_clock::now() < deadline) {
+			if (cancel != NULL && cancel(ctx)) {
+				cancelled = true;
+				break;
 			}
+			a->cv.wait_for(lk, std::chrono::milliseconds(100),
+				[&] { return a->ready || a->failed; });
+		}
+		lk.unlock();
+		/* The engine may reach RUN right at the timeout boundary;
+		 * re-check after the unlock too, so a late PREFILL tick is
+		 * not torn down by a "timed out" failure. set_error locks
+		 * the state mutex itself. */
+		if (cancelled && !a->ready.load(std::memory_order_acquire)) {
+			set_error(a, "startup cancelled");
+		} else if (!a->ready.load(std::memory_order_acquire) && !a->failed &&
+			   std::chrono::steady_clock::now() >= deadline) {
+			set_error(a, "timed out starting the pipeline");
 		}
 	}
 
@@ -1387,6 +1401,26 @@ extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 	}
 
 	return a;
+}
+
+extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
+			    const char *out_name, int make_default,
+			    int bypass, int stats, int quiet,
+			    char *err, size_t errsz)
+{
+	return fxpw_start_impl(sink_name, preset_path, out_name, make_default,
+			       bypass, stats, quiet, err, errsz, NULL, NULL);
+}
+
+extern "C" FXPW *fxpw_start_cancellable(const char *sink_name,
+					const wchar_t *preset_path,
+					const char *out_name, int make_default,
+					int bypass, int stats, int quiet,
+					char *err, size_t errsz,
+					fxpw_cancel_fn cancel, void *ctx)
+{
+	return fxpw_start_impl(sink_name, preset_path, out_name, make_default,
+			       bypass, stats, quiet, err, errsz, cancel, ctx);
 }
 
 extern "C" void fxpw_stop(FXPW *h)
