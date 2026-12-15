@@ -7,6 +7,9 @@ name: Native packages
 on:
   workflow_dispatch:
   workflow_call:
+  schedule:
+    # Weekly long-playback soak of the AppImage (SOAK_SECONDS=120).
+    - cron: '0 4 * * 0'
   pull_request:
     branches: [main]
   push:
@@ -47,7 +50,7 @@ jobs:
             libxcursor-dev libxcomposite-dev libfreetype6-dev libfontconfig1-dev \
             libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
             libxkbcommon-dev libxkbcommon-x11-0 \
-            desktop-file-utils imagemagick \
+            desktop-file-utils imagemagick libglib2.0-bin libgtk-3-bin \
             pipewire pipewire-pulse wireplumber pulseaudio-utils \
             dbus-x11 xvfb xauth x11-utils openbox xdotool sway python3 python3-pil
 
@@ -97,6 +100,19 @@ jobs:
         env:
           SAUCEFX_EQ_PARITY_OUT: ${{ github.event_name == 'pull_request' && format('{0}/eq-parity', runner.temp) || '' }}
         run: packaging/native/appimage/smoke-test.sh release/SauceFX-*-x86_64.AppImage
+
+      # Cheap proxy for the GNOME dock-click proof: install the shipped
+      # desktop entry with Exec pointing at the AppImage, launch it through
+      # gio/gtk-launch, and require the StartupWMClass window from the AppImage.
+      - name: Test desktop-entry launch proxy
+        run: packaging/native/appimage/test-desktop-launch.sh release/SauceFX-*-x86_64.AppImage
+
+      # Weekly/manual long-playback soak (kept off the per-PR path).
+      - name: Soak-test portable AppImage (120s)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          SOAK_SECONDS: '120'
+        run: packaging/native/test-soak.sh release/SauceFX-*-x86_64.AppImage
 
       # audit-036 fix #1: a deliberate Open with the audio service absent
       # must show the waiting state, transition in place when audio arrives,
