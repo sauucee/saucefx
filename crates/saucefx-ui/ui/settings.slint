@@ -8,6 +8,7 @@ component SwatchButton inherits Rectangle {
     in property <bool> pressed: false;
     in property <bool> focused: false;
     in property <bool> custom: false;
+    in property <string> label: "";
     callback picked();
 
     // styles.css .swatch-button:hover scales the button 1.06; Slint has no
@@ -79,6 +80,11 @@ component SwatchButton inherits Rectangle {
     }
 
     touch := TouchArea {
+        accessible-role: radio-button;
+        accessible-label: root.label;
+        accessible-checkable: true;
+        accessible-checked: root.pressed;
+        accessible-action-default => { root.picked(); }
         mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
@@ -487,17 +493,19 @@ export component SettingsDialog inherits Rectangle {
                     HorizontalLayout {
                         spacing: 0px;
                         alignment: end;
+                        accessible-role: radiogroup;
+                        accessible-label: "Accent color";
                         // Reference .settings-row aligns its items on the
                         // cross axis; Slint stretches children by default,
                         // which top-aligned the 24px swatches in the 35px row.
                         cross-axis-self-alignment: center;
                         for swatch[i] in [
-                            { n: 0, c: #ff2e57 },
-                            { n: 1, c: #3b82f6 },
-                            { n: 2, c: #2fa572 },
-                            { n: 3, c: #12a8a0 },
-                            { n: 4, c: #d4922a },
-                            { n: 5, c: #8b7cf6 },
+                            { n: 0, c: #ff2e57, l: "Red" },
+                            { n: 1, c: #3b82f6, l: "Blue" },
+                            { n: 2, c: #2fa572, l: "Green" },
+                            { n: 3, c: #12a8a0, l: "Teal" },
+                            { n: 4, c: #d4922a, l: "Amber" },
+                            { n: 5, c: #8b7cf6, l: "Violet" },
                         ] : Rectangle {
                             // 24px control + the reference 8px gap, so the
                             // gaps do not rely on layout `spacing` (the hidden
@@ -506,6 +514,7 @@ export component SettingsDialog inherits Rectangle {
                             height: 24px;
                             SwatchButton {
                                 swatch: swatch.c;
+                                label: swatch.l;
                                 pressed: !root.custom-accent && root.accent-index == swatch.n;
                                 focused: root.focus-index == swatch.n + 3;
                                 picked => { root.select(swatch.n + 3); root.accent-chosen(swatch.n); }
@@ -514,6 +523,7 @@ export component SettingsDialog inherits Rectangle {
                         SwatchButton {
                             swatch: Palette.accent;
                             custom: true;
+                            label: "Custom color";
                             pressed: root.custom-accent;
                             focused: root.focus-index == 9;
                             picked => { root.select(9); root.custom-accent-clicked(); }
@@ -544,6 +554,7 @@ export component SettingsDialog inherits Rectangle {
                                     width: parent.width - 12px;
                                     height: parent.height;
                                     vertical-alignment: center;
+                                    accessible-label: "Custom accent color";
                                     text: root.custom-hex-text;
                                     color: Palette.text;
                                     font-family: Typography.family;

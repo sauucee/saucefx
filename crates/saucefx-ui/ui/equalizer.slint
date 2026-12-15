@@ -109,10 +109,25 @@ export component EqualizerPanel inherits Rectangle {
                     stroke: reset-ta.has-hover ? Palette.text : Palette.muted;
                     commands: "M 3 12 A 9 9 0 1 0 12 3 A 9.75 9.75 0 0 0 5.26 5.74 L 3 8 M 3 3 L 3 8 L 8 8";
                 }
+                reset-focus := FocusScope {
+                    accessible-role: button;
+                    accessible-label: "Reset equalizer";
+                    accessible-action-default => { if (root.enabled) { root.eq-reset(); } }
+                    enabled: root.enabled;
+                    width: parent.width;
+                    height: parent.height;
+                    key-pressed(event) => {
+                        if (event.text == "\u{000a}" || event.text == "\u{0020}") {
+                            root.eq-reset();
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 reset-ta := TouchArea {
                     enabled: root.enabled;
                     mouse-cursor: root.enabled ? pointer : default;
-                    clicked => { root.eq-reset(); }
+                    clicked => { reset-focus.focus(); root.eq-reset(); }
                 }
             }
         }
