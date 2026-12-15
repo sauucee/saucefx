@@ -137,6 +137,14 @@ pub const SPECTRUM_IDLE_ALPHA: f32 = 0.78;
 /// Activity window in milliseconds (`Spectrum.tsx` live check).
 pub const SPECTRUM_ACTIVE_MS: u64 = 1200;
 
+/// How long a toast stays up. `App.tsx` clears it after 2800 ms; the same
+/// window here keeps the native UI's messages from outliving their action.
+pub const TOAST_DURATION_MS: u64 = 2800;
+
+/// How often the toast's window is checked. Short enough that the pill leaves
+/// on time, long enough to stay idle between messages.
+pub const TOAST_CHECK_INTERVAL_MS: u64 = 100;
+
 /// The Rose accent App.tsx falls back to when custom accents are off/invalid.
 pub const ACCENT_ROSE: u32 = 0xffff_2e57;
 
@@ -507,6 +515,12 @@ pub struct UiBinding {
     save_name: String,
     active_eq_band: Option<usize>,
     toast: Option<String>,
+    /// When the showing toast was posted (0 = nothing showing). Used to expire
+    /// it after [`TOAST_DURATION_MS`], like the reference's 2800 ms timer.
+    toast_since_ms: u64,
+    /// The repeating timer that expires the toast. Held here because Slint
+    /// stops a timer whose handle is dropped. `Rc` keeps `UiBinding: Clone`.
+    toast_timer: RefCell<Option<Rc<slint::Timer>>>,
     /// Real engine sink, when the host installed one.
     engine: Option<Rc<RefCell<dyn Engine>>>,
     /// Last (rows, selection) pushed into each menu model, so sync() does
@@ -561,6 +575,8 @@ impl UiBinding {
             save_name: String::new(),
             active_eq_band: None,
             toast: None,
+            toast_since_ms: 0,
+            toast_timer: RefCell::new(None),
             engine: None,
             menu_cache_preset: RefCell::new((Vec::new(), 0)),
             menu_cache_output: RefCell::new((Vec::new(), 0)),
@@ -1271,7 +1287,7 @@ impl UiBinding {
         self.save_open = false;
         // Opened from settings, a successful save closes both layers.
         self.settings_open = false;
-        self.toast = Some(format!(
+        self.show_toast(&format!(
             "Preset \u{201c}{name}\u{201d} saved (preview only)"
         ));
         true
@@ -1334,12 +1350,35 @@ impl UiBinding {
         }
         self.save_open = false;
         self.settings_open = false;
-        self.toast = Some(format!("Saved preset \"{name}\"."));
+        self.show_toast(&format!("Saved preset \"{name}\"."));
     }
 
     /// Push a toast from the host (save errors, status messages).
     pub fn show_toast(&mut self, message: &str) {
+        self.show_toast_at(message, now_ms());
+    }
+
+    /// Post a toast as if the clock read `now`. `show_toast` is the real entry
+    /// point; this exists so tests can drive expiry without sleeping.
+    pub fn show_toast_at(&mut self, message: &str, now: u64) {
         self.toast = Some(message.to_string());
+        self.toast_since_ms = now;
+    }
+
+    /// Drop the toast once its display window has elapsed, mirroring the
+    /// reference's 2800 ms timer (`App.tsx`: `setTimeout(() => setToast(null),
+    /// 2800)`). The host calls this from its UI timer; without it a toast from
+    /// an old action would sit on screen forever. Returns true when the toast
+    /// was dropped, so the caller knows to re-sync the window.
+    pub fn expire_toast(&mut self, now: u64) -> bool {
+        if self.toast.is_none() {
+            return false;
+        }
+        if now.saturating_sub(self.toast_since_ms) < TOAST_DURATION_MS {
+            return false;
+        }
+        self.clear_toast();
+        true
     }
 
     /// The current toast message, when one is showing.
@@ -1349,12 +1388,12 @@ impl UiBinding {
 
     /// Import is not wired in the preview: it explains itself in a toast.
     pub fn import_presets(&mut self) {
-        self.toast = Some("Preview only: preset import is not wired.".into());
+        self.show_toast("Preview only: preset import is not wired.");
     }
 
     /// Export is not wired in the preview: it explains itself in a toast.
     pub fn export_presets(&mut self) {
-        self.toast = Some("Preview only: preset export is not wired.".into());
+        self.show_toast("Preview only: preset export is not wired.");
     }
 
     /// The reference quits the app. The preview shows an explanatory toast and
@@ -1362,7 +1401,7 @@ impl UiBinding {
     /// `slint::quit_event_loop()` instead.
     pub fn quit_requested(&mut self) {
         self.settings_open = false;
-        self.toast = Some("Preview only: the real app quits from here.".into());
+        self.show_toast("Preview only: the real app quits from here.");
     }
 
     /// Index of the drawn accent in `ACCENTS`, or -1 for a custom colour.
@@ -1426,6 +1465,7 @@ impl UiBinding {
     /// Dismiss the toast.
     pub fn clear_toast(&mut self) {
         self.toast = None;
+        self.toast_since_ms = 0;
     }
 
     /// Current toast text, if any.
@@ -1997,6 +2037,36 @@ impl UiBinding {
                     state.sync(&window);
                 }
             });
+        }
+
+        // The toast is a transient acknowledgement: it must leave the screen
+        // on its own after TOAST_DURATION_MS, like the reference's
+        // `setTimeout(() => setToast(null), 2800)`. Owned here so every window
+        // (host session, preview, capture) shares the one behaviour. The timer
+        // lives in the binding (not a local) because Slint stops a timer whose
+        // handle drops at the end of this function.
+        {
+            // Weak on purpose: the binding *owns* the timer, so a strong Rc
+            // captured here would form a cycle that never frees.
+            let cell = Rc::downgrade(&binding);
+            let weak = window.as_weak();
+            let timer = slint::Timer::default();
+            timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(TOAST_CHECK_INTERVAL_MS),
+                move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(cell) = cell.upgrade() else {
+                        return;
+                    };
+                    if cell.borrow_mut().expire_toast(now_ms()) {
+                        cell.borrow().sync(&window);
+                    }
+                },
+            );
+            *binding.borrow().toast_timer.borrow_mut() = Some(Rc::new(timer));
         }
 
         binding.borrow().sync(window);

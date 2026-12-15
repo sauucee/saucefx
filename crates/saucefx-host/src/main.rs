@@ -1005,7 +1005,8 @@ fn run_ui(
 
     // The timers keep the session current for the rest of the process; hand
     // them to the caller together with the window, because a dropped Timer
-    // stops.
+    // stops. (The toast timer is not here: the binding owns it so the preview
+    // and capture binaries expire toasts identically to the real session.)
     Some(RunningUi {
         window,
         timers: vec![update_timer, output_timer, save_timer, restore_timer],

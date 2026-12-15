@@ -7,8 +7,8 @@ use std::rc::Rc;
 use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT};
 use saucefx_ui::binding::{
     ACCENT_ROSE, EditOutcome, FACTORY_PRESET_COUNT, PresetFixture, SPECTRUM_BANDS,
-    SPECTRUM_HISTORY, SPECTRUM_SLOTS, SpectrumHistory, UiBinding, argb_to_color, color_to_argb,
-    eq_curve_commands, eq_curve_fill_commands, factory_fixtures, format_gain,
+    SPECTRUM_HISTORY, SPECTRUM_SLOTS, SpectrumHistory, TOAST_DURATION_MS, UiBinding, argb_to_color,
+    color_to_argb, eq_curve_commands, eq_curve_fill_commands, factory_fixtures, format_gain,
 };
 
 const BLUE: u32 = 0xff3b82f6;
@@ -1497,4 +1497,86 @@ fn first_launch_loads_the_selected_preset_into_the_engine() {
     binding.toggle_power();
     assert!(!binding.load_selected_preset());
     assert_eq!(engine.borrow().loaded.len(), 1, "no second engine load");
+}
+
+#[test]
+fn toast_disappears_after_the_reference_2800ms_window() {
+    // App.tsx clears a toast 2800 ms after it appears. The native UI used to
+    // keep it forever, so an old "Saved preset" pill sat on screen until the
+    // next action replaced it.
+    let mut binding = UiBinding::default();
+    binding.show_toast_at("Saved preset \"Evening listen\".", 1_000);
+    assert_eq!(
+        binding.toast(),
+        Some("Saved preset \"Evening listen\"."),
+        "the toast shows immediately"
+    );
+
+    // Still up just before the window ends.
+    assert!(
+        !binding.expire_toast(1_000 + TOAST_DURATION_MS - 1),
+        "the toast is still showing before 2800 ms"
+    );
+    assert!(binding.toast().is_some());
+
+    // Gone exactly at the boundary, and the second check is a no-op.
+    assert!(
+        binding.expire_toast(1_000 + TOAST_DURATION_MS),
+        "the toast expires at 2800 ms"
+    );
+    assert_eq!(binding.toast(), None);
+    assert!(
+        !binding.expire_toast(1_000 + TOAST_DURATION_MS + 5_000),
+        "an expired toast reports nothing to redraw"
+    );
+}
+
+#[test]
+fn a_newer_toast_restarts_the_window_instead_of_inheriting_the_old_deadline() {
+    let mut binding = UiBinding::default();
+    binding.show_toast_at("Could not update the login item.", 1_000);
+    // A later action posts a new message 2 s in.
+    binding.show_toast_at("Imported 2 presets", 3_000);
+    assert!(
+        !binding.expire_toast(1_000 + TOAST_DURATION_MS),
+        "the new toast outlives the old deadline"
+    );
+    assert_eq!(binding.toast(), Some("Imported 2 presets"));
+    assert!(binding.expire_toast(3_000 + TOAST_DURATION_MS));
+    assert_eq!(binding.toast(), None);
+}
+
+#[test]
+fn every_preview_toast_gets_a_deadline() {
+    // The placeholder actions used to assign the field directly, which would
+    // leave a toast with no timestamp and never expire it.
+    let cases: [fn(&mut UiBinding); 3] = [
+        UiBinding::import_presets,
+        UiBinding::export_presets,
+        UiBinding::quit_requested,
+    ];
+    for action in cases {
+        let mut binding = UiBinding::default();
+        action(&mut binding);
+        let message = binding.toast().map(str::to_owned).expect("a toast");
+        assert!(
+            binding.expire_toast(u64::MAX),
+            "the toast from {message:?} must be expirable"
+        );
+        assert_eq!(binding.toast(), None);
+    }
+}
+
+#[test]
+fn clearing_a_toast_leaves_no_stale_deadline() {
+    let mut binding = UiBinding::default();
+    binding.show_toast_at("Could not save preset \"X\".", 500);
+    binding.clear_toast();
+    assert!(!binding.expire_toast(u64::MAX), "nothing left to expire");
+    assert_eq!(binding.toast(), None);
+
+    // A toast posted after a clear starts a fresh window.
+    binding.show_toast_at("Saved preset \"Y\".", 10_000);
+    assert!(!binding.expire_toast(10_000 + TOAST_DURATION_MS - 1));
+    assert_eq!(binding.toast(), Some("Saved preset \"Y\"."));
 }
