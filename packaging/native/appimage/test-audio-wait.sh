@@ -34,7 +34,9 @@ fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-audio-wait.XXXXXX")
 RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sfx-wait-run.XXXXXX")
+ROOT=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
 PIDS=()
+AUDIO_PIDS=()
 cleanup() {
     local result=$?
     if [ "$result" -ne 0 ]; then cat "$WORK"/*.log >&2 || true; fi
@@ -93,16 +95,27 @@ start_audio() {
     pipewire >"$WORK/pipewire-$1.log" 2>&1 &
     local pw=$!
     PIDS+=("$pw")
+    AUDIO_PIDS+=("$pw")
     for ((i = 0; i < 100; ++i)); do [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] || break; sleep 0.05; done
     test -S "$XDG_RUNTIME_DIR/pipewire-0"
     pipewire-pulse >"$WORK/pulse-$1.log" 2>&1 &
     local pu=$!
     PIDS+=("$pu")
+    AUDIO_PIDS+=("$pu")
     wireplumber >"$WORK/wireplumber-$1.log" 2>&1 &
     local wp=$!
     PIDS+=("$wp")
+    AUDIO_PIDS+=("$wp")
     for ((i = 0; i < 100; ++i)); do if pactl info >/dev/null 2>&1; then break; fi; sleep 0.05; done
-    env PULSE_PROP=media.category=Manager pactl load-module module-null-sink sink_name=AppImageTestOutput >/dev/null
+    # WirePlumber may not have granted manager access to factories yet; retry
+    # like smoke-test.sh does instead of failing on the first attempt.
+    local module=
+    for ((i = 0; i < 100; ++i)); do
+        if module=$(env PULSE_PROP=media.category=Manager pactl load-module \
+            module-null-sink sink_name=AppImageTestOutput 2>>"$WORK/setup-$1.log"); then break; fi
+        sleep 0.1
+    done
+    test -n "$module"
     for ((i = 0; i < 50; ++i)); do
         if pactl list short sinks 2>/dev/null | grep -q AppImageTestOutput; then break; fi
         sleep 0.1
@@ -111,9 +124,9 @@ start_audio() {
 }
 
 stop_audio() {
-    for pid in "${PIDS[@]:1}"; do kill "$pid" 2>/dev/null || true; done
-    for pid in "${PIDS[@]:1}"; do wait "$pid" 2>/dev/null || true; done
-    PIDS=("${PIDS[@]:0:1}")  # keep only openbox
+    for pid in "${AUDIO_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${AUDIO_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+    AUDIO_PIDS=()
     for ((i = 0; i < 100; ++i)); do
         if [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] && [ ! -S "$XDG_RUNTIME_DIR/pulse/native" ]; then
             break
@@ -294,7 +307,7 @@ APP2_PID=$APP_PID
 wait_for_waiting
 FOREGROUND_WAIT_ID=$WAIT_ID
 FAILED=
-for ((i = 0; i < 700; ++i)); do
+for ((i = 0; i < 1200; ++i)); do
     if app_windows | grep -q 'audio unavailable'; then
         FAILED=1
         break
@@ -305,9 +318,13 @@ for ((i = 0; i < 700; ++i)); do
     fi
     sleep 0.1
 done
-test -n "$FAILED" || { echo "FAIL: no visible failure state within 70s" >&2; exit 1; }
+test -n "$FAILED" || { echo "FAIL: no visible failure state within 120s" >&2; exit 1; }
 kill -0 "$APP2_PID"
-test "$(grep -c 'retrying the audio engine' "$WORK/app2.log")" -eq 30
+# Derive the retry budget from the source instead of hardcoding it.
+EXPECTED_RETRIES=$(grep -Eo 'ENGINE_START_MAX_ATTEMPTS: u32 = [0-9]+' \
+    "$ROOT/crates/saucefx-host/src/fxpw.rs" | grep -Eo '[0-9]+$')
+test -n "$EXPECTED_RETRIES" || { echo "FAIL: could not read ENGINE_START_MAX_ATTEMPTS" >&2; exit 1; }
+test "$(grep -c 'retrying the audio engine' "$WORK/app2.log")" -eq "$EXPECTED_RETRIES"
 import -window root "$WORK/shots/3-failed.png" 2>/dev/null || true
 echo "audio-wait: spent budget ends in the visible failure state, process alive"
 

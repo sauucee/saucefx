@@ -8,6 +8,7 @@ on:
       - src/harness/silencefloor.cpp
       - src/harness/idle_audio.py
       - src/harness/compare_idle_waveforms.py
+      - presets/**
       - .github/workflows/audio-idle.yml
 permissions:
   contents: read

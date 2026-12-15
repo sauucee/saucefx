@@ -39,7 +39,7 @@ jobs:
             .
 
       - name: Test (core + ui, host needs untracked DSP archives)
-        run: xvfb-run -a cargo test -p saucefx-core -p saucefx-ui -- --test-threads=1
+        run: xvfb-run -a cargo test --locked -p saucefx-core -p saucefx-ui -- --test-threads=1
 
       - name: Build release (skia, default)
         run: |

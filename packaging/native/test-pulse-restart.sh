@@ -59,21 +59,57 @@ env PULSE_PROP=media.category=Manager pactl unload-module "$PROBE"
 # The test runs this with the work dir as its only argument. It restarts the
 # pulse server and only returns once a fresh one answers on the same socket.
 cat > "$WORK/restart-pulse.sh" <<'EOF'
-kill "$(cat "$1/pulse.pid")" 2>/dev/null || true
-# Wait until the old server stops answering, so the replacement binds the
-# same pulse socket instead of losing the race to the dying one.
+# A killed child of the test script lingers as a zombie until the parent
+# reaps it; treat that as gone so the old server really has exited.
+alive() {
+    local stat
+    stat=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+    case "$stat" in Z*) return 1 ;; esac
+    return 0
+}
+OLD_PID=$(cat "$1/pulse.pid")
+kill "$OLD_PID" 2>/dev/null || true
+# Wait until the old server has exited and stops answering, so the
+# replacement binds the same pulse socket instead of losing the race to the
+# dying one.
+for _ in $(seq 1 100); do
+    alive "$OLD_PID" || break
+    sleep 0.05
+done
+if alive "$OLD_PID"; then
+    echo "restart-pulse: old pipewire-pulse $OLD_PID did not exit" >&2
+    exit 1
+fi
 for _ in $(seq 1 100); do
     pactl info >/dev/null 2>&1 || break
     sleep 0.05
 done
 pipewire-pulse >>"$1/pulse.log" 2>&1 &
-echo $! >"$1/pulse.pid"
-for _ in $(seq 1 100); do pactl info >/dev/null 2>&1 && exit 0; sleep 0.05; done
+NEW_PID=$!
+echo "$NEW_PID" >"$1/pulse.pid"
+if ! alive "$NEW_PID"; then
+    echo "restart-pulse: new pipewire-pulse $NEW_PID exited immediately" >&2
+    exit 1
+fi
+for _ in $(seq 1 100); do
+    if alive "$NEW_PID" && pactl info >/dev/null 2>&1; then exit 0; fi
+    sleep 0.05
+done
+echo "restart-pulse: new pipewire-pulse $NEW_PID did not answer pactl info" >&2
 exit 1
 EOF
 chmod +x "$WORK/restart-pulse.sh"
 export SAUCEFX_TEST_RESTART_PULSE="$WORK/restart-pulse.sh $WORK"
-cargo test --manifest-path "$ROOT/Cargo.toml" --locked --jobs 2 \
+TEST_OUTPUT=$(cargo test --manifest-path "$ROOT/Cargo.toml" --locked --jobs 2 \
     -p saucefx-host --no-default-features --features renderer-skia \
     fxpw::tests::engine_reconnects_after_pulse_restart \
-    -- --exact --ignored --test-threads=1
+    -- --exact --ignored --test-threads=1 2>&1) || {
+    printf '%s\n' "$TEST_OUTPUT" >&2
+    exit 1
+}
+printf '%s\n' "$TEST_OUTPUT"
+# A renamed or removed test makes cargo run 0 tests and still exit 0.
+grep -Eq 'test result: ok\. 1 passed' <<<"$TEST_OUTPUT" || {
+    echo "FAIL: expected exactly 1 test to pass, cargo did not report 'test result: ok. 1 passed'" >&2
+    exit 1
+}
