@@ -286,7 +286,7 @@ struct OutputMonitor::Impl {
 		if (reconnectEvent != nullptr || api == nullptr)
 			return;
 		struct timeval tv;
-		pa_timeval_rtstore(&tv, pa_rtclock_now() + PA_USEC_PER_SEC, true);
+		pa_timeval_store(&tv, pa_rtclock_now() + PA_USEC_PER_SEC);
 		reconnectEvent = api->time_new(api, &tv, reconnectNow, this);
 	}
 
