@@ -326,6 +326,148 @@ fn scenario_settings_keyboard(
         ThemeMode::Dark,
     );
 
+    // Arrow keys move focus inside the theme group without changing the
+    // theme; only Enter/Space activates the focused option.
+    press(window, "\u{f703}"); // RightArrow
+    checks.eq(
+        "Right moves focus to Light",
+        report(window),
+        "settings:2".to_string(),
+    );
+    checks.eq(
+        "Right leaves the theme unchanged",
+        binding.borrow().theme(),
+        ThemeMode::Dark,
+    );
+    press(window, "\u{f702}"); // LeftArrow
+    checks.eq(
+        "Left moves focus back to Dark",
+        report(window),
+        "settings:1".to_string(),
+    );
+    checks.eq(
+        "Left leaves the theme unchanged",
+        binding.borrow().theme(),
+        ThemeMode::Dark,
+    );
+    press(window, "\u{f702}"); // LeftArrow wraps to Light
+    checks.eq(
+        "Left wraps to Light",
+        report(window),
+        "settings:2".to_string(),
+    );
+    press(window, "\u{f703}"); // RightArrow wraps to Dark
+    checks.eq(
+        "Right wraps to Dark",
+        report(window),
+        "settings:1".to_string(),
+    );
+    press(window, "\u{f72b}"); // End
+    checks.eq(
+        "End jumps to Light",
+        report(window),
+        "settings:2".to_string(),
+    );
+    checks.eq(
+        "End leaves the theme unchanged",
+        binding.borrow().theme(),
+        ThemeMode::Dark,
+    );
+    press(window, "\u{f729}"); // Home
+    checks.eq(
+        "Home jumps to Dark",
+        report(window),
+        "settings:1".to_string(),
+    );
+
+    // Tab enters the accent radio group at the selected swatch, not always
+    // the first one.
+    press(window, "\t");
+    checks.eq(
+        "Tab moves to Light before the accent group",
+        report(window),
+        "settings:2".to_string(),
+    );
+    binding.borrow_mut().choose_accent(2);
+    sync(window, binding);
+    let accent_before = binding.borrow().accent();
+    press(window, "\t");
+    checks.eq(
+        "Tab from Light lands on the selected accent swatch",
+        report(window),
+        "settings:5".to_string(),
+    );
+
+    // Right/Left wrap inside the accent group (3..8) without choosing.
+    press(window, "\u{f703}"); // RightArrow -> 6
+    press(window, "\u{f703}"); // RightArrow -> 7
+    press(window, "\u{f703}"); // RightArrow -> 8
+    press(window, "\u{f703}"); // RightArrow wraps -> 3
+    checks.eq(
+        "Right wraps from the last accent swatch to the first",
+        report(window),
+        "settings:3".to_string(),
+    );
+    press(window, "\u{f702}"); // LeftArrow wraps -> 8
+    checks.eq(
+        "Left wraps from the first accent swatch to the last",
+        report(window),
+        "settings:8".to_string(),
+    );
+    checks.eq(
+        "Arrow movement leaves the accent unchanged",
+        binding.borrow().accent(),
+        accent_before,
+    );
+
+    // Tab leaves the accent group for the custom swatch; Backtab returns to
+    // the selected swatch.
+    press(window, "\t");
+    checks.eq(
+        "Tab from the accent group reaches the custom swatch",
+        report(window),
+        "settings:9".to_string(),
+    );
+    press(window, "\u{19}");
+    checks.eq(
+        "Backtab from the custom swatch returns to the selected accent",
+        report(window),
+        "settings:5".to_string(),
+    );
+
+    // With a custom accent active, Tab from Light lands on the first swatch
+    // and Backtab from the custom swatch also returns to the first swatch.
+    binding.borrow_mut().choose_custom_accent();
+    sync(window, binding);
+    press(window, "\u{19}"); // Backtab from the accent group -> Light
+    checks.eq(
+        "Backtab from the accent group returns to Light",
+        report(window),
+        "settings:2".to_string(),
+    );
+    press(window, "\t");
+    checks.eq(
+        "Tab from Light lands on the first swatch with a custom accent",
+        report(window),
+        "settings:3".to_string(),
+    );
+    press(window, "\t");
+    checks.eq(
+        "Tab from the first swatch reaches the custom swatch",
+        report(window),
+        "settings:9".to_string(),
+    );
+    press(window, "\u{19}");
+    checks.eq(
+        "Backtab from custom returns to the first swatch with a custom accent",
+        report(window),
+        "settings:3".to_string(),
+    );
+
+    // Restore the shipped accent so later scenarios start from the default.
+    binding.borrow_mut().choose_accent(0);
+    sync(window, binding);
+
     press(window, "\u{1b}");
     checks.is(
         "Escape closes Settings",
@@ -840,11 +982,11 @@ fn scenario_settings_opener_return(
 ) {
     reset(window, binding);
     open_settings(window, binding);
-    for _ in 0..12 {
+    for _ in 0..7 {
         press(window, "\t");
     }
     checks.eq(
-        "Tab 12 reaches the Save opener",
+        "Tab 7 reaches the Save opener",
         report(window),
         "settings:13".to_string(),
     );
@@ -892,9 +1034,11 @@ fn scenario_settings_focus_order(
     );
 
     // Source order includes the update action when enabled. Its stable ID (15)
-    // leaves the existing Start (10) and Quit (14) references unchanged.
+    // leaves the existing Start (10) and Quit (14) references unchanged. The
+    // theme and accent rows are radio groups, so Tab visits the selected
+    // accent swatch (3 here) and then the custom swatch (9), not every swatch.
     let mut order = vec![0usize];
-    for _ in 0..15 {
+    for _ in 0..10 {
         press(window, "\t");
         let focus = report(window);
         let index = focus
@@ -904,20 +1048,20 @@ fn scenario_settings_focus_order(
         order.push(index);
     }
     checks.eq(
-        "Settings Tab order follows the source 0..9,11,12,13,10,15,14",
+        "Settings Tab order follows the source 0..3,9,11,12,13,10,15,14",
         order,
-        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 10, 15, 14],
+        vec![0, 1, 2, 3, 9, 11, 12, 13, 10, 15, 14],
     );
 
     // After a cancelled Save restores the Save opener (13), Tab selects Start,
     // then Update and Quit. The public IDs of Start/Quit remain unchanged.
     reset(window, binding);
     open_settings(window, binding);
-    for _ in 0..12 {
+    for _ in 0..7 {
         press(window, "\t");
     }
     checks.eq(
-        "Tab 12 reaches the Save opener",
+        "Tab 7 reaches the Save opener",
         report(window),
         "settings:13".to_string(),
     );
@@ -1102,7 +1246,7 @@ fn scenario_update_settings(
     binding.borrow_mut().close_settings();
     sync(window, binding);
     open_settings(window, binding);
-    for _ in 0..14 {
+    for _ in 0..9 {
         press(window, "\t");
     }
     checks.eq(

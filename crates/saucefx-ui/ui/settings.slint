@@ -174,6 +174,23 @@ export component SettingsDialog inherits Rectangle {
                 root.focus-index = root.prev-focus(root.focus-index);
                 return accept;
             }
+            // Arrow keys move focus inside the theme and accent radio groups
+            // without activating: the theme/accent only changes on Enter,
+            // Space or a click. Slint delivers arrows as U+F700..U+F703, not
+            // as "ArrowRight" text. They stay in key-pressed (not capture) so
+            // the custom hex field can still use Left/Right for its caret.
+            if (event.text == "\u{f703}") {
+                root.focus-index = root.arrow-focus(root.focus-index, true);
+                return accept;
+            }
+            if (event.text == "\u{f702}") {
+                root.focus-index = root.arrow-focus(root.focus-index, false);
+                return accept;
+            }
+            if (event.text == Key.Home || event.text == Key.End) {
+                root.focus-index = root.edge-focus(root.focus-index, event.text == Key.End);
+                return accept;
+            }
             if (event.text == "\u{000a}" || event.text == "\u{0020}") {
                 root.activate(root.focus-index);
                 return accept;
@@ -210,16 +227,16 @@ export component SettingsDialog inherits Rectangle {
     // accents(3-8), custom(9), Import(11), Export(12), Save preset(13),
     // Start at login(10), Update(15), Quit(14). Action IDs stay fixed so the
     // existing Start and Quit references remain compatible.
+    //
+    // The theme and accent rows are radio groups, so Tab enters each group at
+    // its checked option (the selected accent swatch, or the first swatch when
+    // a custom accent is active) and leaves the group as a whole; the arrow
+    // keys move between options inside a group.
     function next-focus(index: int) -> int {
         if index == 0 { return 1; }
         if index == 1 { return 2; }
-        if index == 2 { return 3; }
-        if index == 3 { return 4; }
-        if index == 4 { return 5; }
-        if index == 5 { return 6; }
-        if index == 6 { return 7; }
-        if index == 7 { return 8; }
-        if index == 8 { return 9; }
+        if index == 2 { return root.custom-accent ? 3 : 3 + root.accent-index; }
+        if index >= 3 && index <= 8 { return 9; }
         if index == 9 { return 11; }
         if index == 11 { return 12; }
         if index == 12 { return 13; }
@@ -237,15 +254,32 @@ export component SettingsDialog inherits Rectangle {
         if index == 13 { return 12; }
         if index == 12 { return 11; }
         if index == 11 { return 9; }
-        if index == 9 { return 8; }
-        if index == 8 { return 7; }
-        if index == 7 { return 6; }
-        if index == 6 { return 5; }
-        if index == 5 { return 4; }
-        if index == 4 { return 3; }
-        if index == 3 { return 2; }
+        if index == 9 { return root.custom-accent ? 3 : 3 + root.accent-index; }
+        if index >= 3 && index <= 8 { return 2; }
         if index == 2 { return 1; }
         return 0;
+    }
+
+    // Arrow movement inside the two radio groups. Outside a group the focus
+    // index is returned unchanged. The theme group (1-2) and the accent group
+    // (3-8) both wrap at their ends.
+    function arrow-focus(index: int, forward: bool) -> int {
+        if index == 1 || index == 2 {
+            if forward { return index == 1 ? 2 : 1; }
+            return index == 2 ? 1 : 2;
+        }
+        if index >= 3 && index <= 8 {
+            if forward { return index == 8 ? 3 : index + 1; }
+            return index == 3 ? 8 : index - 1;
+        }
+        return index;
+    }
+
+    // Home/End jump to the first/last option of the focused radio group.
+    function edge-focus(index: int, last: bool) -> int {
+        if index == 1 || index == 2 { return last ? 2 : 1; }
+        if index >= 3 && index <= 8 { return last ? 8 : 3; }
+        return index;
     }
 
     // Restores keyboard focus to the dialog without resetting the focused
