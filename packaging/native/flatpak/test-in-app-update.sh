@@ -137,6 +137,11 @@ run_probe --expect-up-to-date >"$WORK/runtime-only.log" 2>&1
 test "$(installed_commit "$RUNTIME_REF")" = "$RUNTIME_NEW"
 test "$(installed_commit "$REF")" = "$OLD"
 
+# An empty transaction that leaves the app current is only "up to date" when
+# the source verifier agrees. A failed verification must override it.
+run_probe --source-broken --expect-source-unusable >"$WORK/source-broken.log" 2>&1
+test "$(installed_commit "$REF")" = "$OLD"
+
 # A new signed app commit on the same version must still require restart.
 printf new >"$APP/files/version-marker"
 export_app new
@@ -200,8 +205,22 @@ printf unsigned >"$APP/files/version-marker"
 flatpak build-export "$REPO" "$APP" master >"$WORK/export-unsigned.log" 2>&1
 refresh_summary
 test "$(published_commit "$REF")" != "$STAGED"
-run_probe --expect-error >"$WORK/unsigned.log" 2>&1
+run_probe --expect-source-unusable >"$WORK/unsigned.log" 2>&1
 test "$(installed_commit "$REF")" = "$STAGED"
-cat "$WORK/runtime-only.log" "$WORK/update.log" "$WORK/current.log" "$WORK/denied.log" \
-    "$WORK/staged.log" "$WORK/staged-current.log" "$WORK"/query-*.log "$WORK/unsigned.log"
-printf '%s\n' 'PASS: runtime-only update, same-version app update, staged/repeated checks, confirmed restart, failure handling and signature enforcement'
+
+# Upstream flatpak may treat a dead remote as non-fatal (warn and exit 0) for
+# an installed ref, leaving the app "current"; the probe's verifier must turn
+# that into an actionable unusable-source status instead of "up to date".
+flatpak remote-modify --user --url="file://$WORK/missing" update-test
+upstream=0
+timeout --kill-after=5s 60s flatpak update --user --noninteractive --assumeyes "$REF" \
+    >"$WORK/dead-remote.log" 2>&1 || upstream=$?
+printf 'dead remote: upstream flatpak update exited %s\n' "$upstream"
+test "$(installed_commit "$REF")" = "$STAGED"
+run_probe --source-broken --expect-source-unusable >"$WORK/dead-probe.log" 2>&1
+test "$(installed_commit "$REF")" = "$STAGED"
+cat "$WORK/runtime-only.log" "$WORK/source-broken.log" "$WORK/update.log" \
+    "$WORK/current.log" "$WORK/denied.log" "$WORK/staged.log" \
+    "$WORK/staged-current.log" "$WORK"/query-*.log "$WORK/unsigned.log" \
+    "$WORK/dead-remote.log" "$WORK/dead-probe.log"
+printf '%s\n' 'PASS: runtime-only update, same-version app update, staged/repeated checks, confirmed restart, failure handling, signature enforcement and unusable-source detection'

@@ -157,7 +157,8 @@ fn reset(window: &AppWindow, binding: &Rc<RefCell<UiBinding>>) {
         if state.theme() == ThemeMode::Light {
             state.set_light(false);
         }
-        state.reset_all();
+        state.reset_effects();
+        state.reset_eq();
         state.set_active_eq_band(None);
         state.sync(window);
     }
@@ -324,6 +325,148 @@ fn scenario_settings_keyboard(
         binding.borrow().theme(),
         ThemeMode::Dark,
     );
+
+    // Arrow keys move focus inside the theme group without changing the
+    // theme; only Enter/Space activates the focused option.
+    press(window, "\u{f703}"); // RightArrow
+    checks.eq(
+        "Right moves focus to Light",
+        report(window),
+        "settings:2".to_string(),
+    );
+    checks.eq(
+        "Right leaves the theme unchanged",
+        binding.borrow().theme(),
+        ThemeMode::Dark,
+    );
+    press(window, "\u{f702}"); // LeftArrow
+    checks.eq(
+        "Left moves focus back to Dark",
+        report(window),
+        "settings:1".to_string(),
+    );
+    checks.eq(
+        "Left leaves the theme unchanged",
+        binding.borrow().theme(),
+        ThemeMode::Dark,
+    );
+    press(window, "\u{f702}"); // LeftArrow wraps to Light
+    checks.eq(
+        "Left wraps to Light",
+        report(window),
+        "settings:2".to_string(),
+    );
+    press(window, "\u{f703}"); // RightArrow wraps to Dark
+    checks.eq(
+        "Right wraps to Dark",
+        report(window),
+        "settings:1".to_string(),
+    );
+    press(window, "\u{f72b}"); // End
+    checks.eq(
+        "End jumps to Light",
+        report(window),
+        "settings:2".to_string(),
+    );
+    checks.eq(
+        "End leaves the theme unchanged",
+        binding.borrow().theme(),
+        ThemeMode::Dark,
+    );
+    press(window, "\u{f729}"); // Home
+    checks.eq(
+        "Home jumps to Dark",
+        report(window),
+        "settings:1".to_string(),
+    );
+
+    // Tab enters the accent radio group at the selected swatch, not always
+    // the first one.
+    press(window, "\t");
+    checks.eq(
+        "Tab moves to Light before the accent group",
+        report(window),
+        "settings:2".to_string(),
+    );
+    binding.borrow_mut().choose_accent(2);
+    sync(window, binding);
+    let accent_before = binding.borrow().accent();
+    press(window, "\t");
+    checks.eq(
+        "Tab from Light lands on the selected accent swatch",
+        report(window),
+        "settings:5".to_string(),
+    );
+
+    // Right/Left wrap inside the accent group (3..8) without choosing.
+    press(window, "\u{f703}"); // RightArrow -> 6
+    press(window, "\u{f703}"); // RightArrow -> 7
+    press(window, "\u{f703}"); // RightArrow -> 8
+    press(window, "\u{f703}"); // RightArrow wraps -> 3
+    checks.eq(
+        "Right wraps from the last accent swatch to the first",
+        report(window),
+        "settings:3".to_string(),
+    );
+    press(window, "\u{f702}"); // LeftArrow wraps -> 8
+    checks.eq(
+        "Left wraps from the first accent swatch to the last",
+        report(window),
+        "settings:8".to_string(),
+    );
+    checks.eq(
+        "Arrow movement leaves the accent unchanged",
+        binding.borrow().accent(),
+        accent_before,
+    );
+
+    // Tab leaves the accent group for the custom swatch; Backtab returns to
+    // the selected swatch.
+    press(window, "\t");
+    checks.eq(
+        "Tab from the accent group reaches the custom swatch",
+        report(window),
+        "settings:9".to_string(),
+    );
+    press(window, "\u{19}");
+    checks.eq(
+        "Backtab from the custom swatch returns to the selected accent",
+        report(window),
+        "settings:5".to_string(),
+    );
+
+    // With a custom accent active, Tab from Light lands on the first swatch
+    // and Backtab from the custom swatch also returns to the first swatch.
+    binding.borrow_mut().choose_custom_accent();
+    sync(window, binding);
+    press(window, "\u{19}"); // Backtab from the accent group -> Light
+    checks.eq(
+        "Backtab from the accent group returns to Light",
+        report(window),
+        "settings:2".to_string(),
+    );
+    press(window, "\t");
+    checks.eq(
+        "Tab from Light lands on the first swatch with a custom accent",
+        report(window),
+        "settings:3".to_string(),
+    );
+    press(window, "\t");
+    checks.eq(
+        "Tab from the first swatch reaches the custom swatch",
+        report(window),
+        "settings:9".to_string(),
+    );
+    press(window, "\u{19}");
+    checks.eq(
+        "Backtab from custom returns to the first swatch with a custom accent",
+        report(window),
+        "settings:3".to_string(),
+    );
+
+    // Restore the shipped accent so later scenarios start from the default.
+    binding.borrow_mut().choose_accent(0);
+    sync(window, binding);
 
     press(window, "\u{1b}");
     checks.is(
@@ -839,11 +982,11 @@ fn scenario_settings_opener_return(
 ) {
     reset(window, binding);
     open_settings(window, binding);
-    for _ in 0..12 {
+    for _ in 0..7 {
         press(window, "\t");
     }
     checks.eq(
-        "Tab 12 reaches the Save opener",
+        "Tab 7 reaches the Save opener",
         report(window),
         "settings:13".to_string(),
     );
@@ -891,9 +1034,11 @@ fn scenario_settings_focus_order(
     );
 
     // Source order includes the update action when enabled. Its stable ID (15)
-    // leaves the existing Start (10) and Quit (14) references unchanged.
+    // leaves the existing Start (10) and Quit (14) references unchanged. The
+    // theme and accent rows are radio groups, so Tab visits the selected
+    // accent swatch (3 here) and then the custom swatch (9), not every swatch.
     let mut order = vec![0usize];
-    for _ in 0..15 {
+    for _ in 0..10 {
         press(window, "\t");
         let focus = report(window);
         let index = focus
@@ -903,20 +1048,20 @@ fn scenario_settings_focus_order(
         order.push(index);
     }
     checks.eq(
-        "Settings Tab order follows the source 0..9,11,12,13,10,15,14",
+        "Settings Tab order follows the source 0..3,9,11,12,13,10,15,14",
         order,
-        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 10, 15, 14],
+        vec![0, 1, 2, 3, 9, 11, 12, 13, 10, 15, 14],
     );
 
     // After a cancelled Save restores the Save opener (13), Tab selects Start,
     // then Update and Quit. The public IDs of Start/Quit remain unchanged.
     reset(window, binding);
     open_settings(window, binding);
-    for _ in 0..12 {
+    for _ in 0..7 {
         press(window, "\t");
     }
     checks.eq(
-        "Tab 12 reaches the Save opener",
+        "Tab 7 reaches the Save opener",
         report(window),
         "settings:13".to_string(),
     );
@@ -1056,11 +1201,52 @@ fn scenario_update_settings(
         1usize,
     );
 
+    let unusable_message = "A newer SauceFX is published, but this installation's update source did not offer it. Reinstall SauceFX from its .flatpakref.";
+    binding
+        .borrow_mut()
+        .set_update_status(UpdateStatus::SourceUnusable(unusable_message.into()));
+    sync(window, binding);
+    checks.eq(
+        "unusable source status shows the diagnostic",
+        window.get_update_status().to_string(),
+        unusable_message.to_string(),
+    );
+    checks.is(
+        "unusable source never reports up to date",
+        !window
+            .get_update_status()
+            .to_string()
+            .contains("up to date"),
+        "unusable source is presented as up to date",
+    );
+    checks.eq(
+        "unusable source action label",
+        window.get_update_action_label().to_string(),
+        "Try again".to_string(),
+    );
+    checks.is(
+        "unusable source action is enabled",
+        window.get_update_action_enabled(),
+        "unusable source action is disabled",
+    );
+    checks.is(
+        "unusable source busy state",
+        !window.get_update_busy(),
+        "unusable source is reported as busy",
+    );
+    click(window, 750.0, window.get_settings_update_action_y());
+    settle();
+    checks.eq(
+        "unusable source action emits callback",
+        *update_clicks.borrow(),
+        2usize,
+    );
+
     binding.borrow_mut().set_update_status(UpdateStatus::Ready);
     binding.borrow_mut().close_settings();
     sync(window, binding);
     open_settings(window, binding);
-    for _ in 0..14 {
+    for _ in 0..9 {
         press(window, "\t");
     }
     checks.eq(
@@ -1072,7 +1258,7 @@ fn scenario_update_settings(
     checks.eq(
         "Enter activates enabled Update",
         *update_clicks.borrow(),
-        2usize,
+        3usize,
     );
 }
 
@@ -1251,6 +1437,46 @@ fn scenario_eq_click_arrows(
         binding.borrow().eq_gains(),
         before,
     );
+}
+
+/// The Equalizer panel's reset icon is "Reset equalizer" in the reference:
+/// it restores the 31 gains and leaves the effect rack alone.
+fn scenario_eq_reset_icon(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    let baseline_eq = binding.borrow().eq_gains();
+    let baseline_effects = binding.borrow().effects();
+    let effect_target = if baseline_effects[0] > 5.0 { 1.0 } else { 9.0 };
+    let band_target = if baseline_eq[2] > 0.0 { -5.0 } else { 7.0 };
+    {
+        let mut state = binding.borrow_mut();
+        state.set_effect(0, effect_target);
+        state.set_eq_gain(2, band_target);
+    }
+    sync(window, binding);
+    let edited_effects = binding.borrow().effects();
+    checks.is(
+        "the band edit is live before the reset click",
+        binding.borrow().eq_gains()[2] != baseline_eq[2],
+        "band 2 did not move",
+    );
+    click(window, window.get_eq_reset_x(), window.get_eq_reset_y());
+    settle();
+    checks.eq(
+        "Reset equalizer restores every band",
+        binding.borrow().eq_gains(),
+        baseline_eq,
+    );
+    checks.eq(
+        "Reset equalizer leaves the effect rack edited",
+        binding.borrow().effects(),
+        edited_effects,
+    );
+    // Put the rack back so later scenarios start from the baseline.
+    binding.borrow_mut().reset_effects();
 }
 
 fn scenario_eq_focus_after_leave(
@@ -1647,6 +1873,237 @@ fn scenario_settings_close_opener(
     );
 }
 
+/// Reset equalizer icon: keyboard focus paints the :focus-visible ring, while
+/// a click focuses programmatically and must not show it.
+fn scenario_reset_focus_ring(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    let mut reached = window.get_eq_reset_focus_visible();
+    for _ in 0..80 {
+        if reached {
+            break;
+        }
+        press(window, "\t");
+        settle();
+        reached = window.get_eq_reset_focus_visible();
+    }
+    checks.is(
+        "Tab reaches the Reset equalizer button",
+        reached,
+        "eq_reset_focus_visible stayed false after 80 Tabs",
+    );
+    if reached {
+        press(window, "\t");
+        settle();
+        checks.is(
+            "Tab away clears the reset focus ring",
+            !window.get_eq_reset_focus_visible(),
+            "eq_reset_focus_visible is still true after leaving",
+        );
+    }
+    click(window, window.get_eq_reset_x(), window.get_eq_reset_y());
+    settle();
+    checks.is(
+        "Clicking Reset does not show the keyboard focus ring",
+        !window.get_eq_reset_focus_visible(),
+        "eq_reset_focus_visible is true after a click",
+    );
+}
+
+/// Header settings opener: Tab focus shows the :focus-visible ring, leaving
+/// clears it.
+fn scenario_header_focus_ring(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    let mut reached = window.get_settings_focus_visible();
+    for _ in 0..80 {
+        if reached {
+            break;
+        }
+        press(window, "\t");
+        settle();
+        reached = window.get_settings_focus_visible();
+    }
+    checks.is(
+        "Tab reaches the Settings opener",
+        reached,
+        "settings_focus_visible stayed false after 80 Tabs",
+    );
+    if reached {
+        press(window, "\t");
+        settle();
+        checks.is(
+            "Tab away clears the settings focus ring",
+            !window.get_settings_focus_visible(),
+            "settings_focus_visible is still true after leaving",
+        );
+    }
+}
+
+/// Start at login is a labelled, checkable switch whose checked state follows
+/// the bound autostart flag.
+fn scenario_autostart_switch_semantics(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    open_settings(window, binding);
+    checks.eq(
+        "Start at login switch exposes its accessible label",
+        window.get_autostart_switch_label().to_string(),
+        "Start at login".to_string(),
+    );
+    let initial = binding.borrow().autostart();
+    checks.eq(
+        "Start at login switch checked follows autostart",
+        window.get_autostart_switch_checked(),
+        initial,
+    );
+    // Tab from Close reaches Start at login at focus index 10 (8 Tabs).
+    for _ in 0..8 {
+        press(window, "\t");
+    }
+    checks.eq(
+        "Tab 8 reaches Start at login",
+        report(window),
+        "settings:10".to_string(),
+    );
+    press(window, "\u{000a}"); // Return
+    settle();
+    checks.eq(
+        "Enter toggles autostart from the switch",
+        binding.borrow().autostart(),
+        !initial,
+    );
+    checks.eq(
+        "Start at login switch checked follows the toggle",
+        window.get_autostart_switch_checked(),
+        !initial,
+    );
+    checks.eq(
+        "Start at login switch keeps its label after toggling",
+        window.get_autostart_switch_label().to_string(),
+        "Start at login".to_string(),
+    );
+    binding.borrow_mut().set_autostart(initial);
+    sync(window, binding);
+}
+
+/// EQ band sliders expose the reference accessible name (`20 Hz band`) and
+/// value text (`7 decibels`) rather than a positional "EQ band N (dB)".
+fn scenario_eq_band_accessible_text(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    checks.eq(
+        "EQ band 0 accessible label",
+        window.invoke_eq_band_label(0).to_string(),
+        "20 Hz band".to_string(),
+    );
+    checks.eq(
+        "EQ band 20 accessible label",
+        window.invoke_eq_band_label(20).to_string(),
+        "2 kHz band".to_string(),
+    );
+    checks.eq(
+        "EQ band 30 accessible label",
+        window.invoke_eq_band_label(30).to_string(),
+        "20 kHz band".to_string(),
+    );
+    checks.eq(
+        "EQ band 0 accessible value text at 0 dB",
+        window.invoke_eq_band_value_text(0).to_string(),
+        "0 decibels".to_string(),
+    );
+    {
+        let mut state = binding.borrow_mut();
+        state.set_eq_gain(2, 7.0);
+        state.set_eq_gain(5, -3.0);
+    }
+    sync(window, binding);
+    checks.eq(
+        "EQ band 2 accessible value text follows the gain",
+        window.invoke_eq_band_value_text(2).to_string(),
+        "7 decibels".to_string(),
+    );
+    checks.eq(
+        "EQ band 5 accessible value text keeps the sign",
+        window.invoke_eq_band_value_text(5).to_string(),
+        "-3 decibels".to_string(),
+    );
+    checks.eq(
+        "EQ band label model has 31 entries",
+        window.get_eq_band_labels().row_count(),
+        BAND_COUNT,
+    );
+    checks.eq(
+        "EQ band value model has 31 entries",
+        window.get_eq_band_value_texts().row_count(),
+        BAND_COUNT,
+    );
+    checks.eq(
+        "EQ band label model row 0 matches the caption",
+        window
+            .get_eq_band_labels()
+            .row_data(0)
+            .map(|v| v.to_string()),
+        Some("20 Hz".to_string()),
+    );
+    checks.eq(
+        "EQ band value model row 2 matches the gain",
+        window
+            .get_eq_band_value_texts()
+            .row_data(2)
+            .map(|v| v.to_string()),
+        Some("7 decibels".to_string()),
+    );
+    reset(window, binding);
+}
+
+/// Toast messages are announced through a polite live region.
+fn scenario_toast_live_region(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    checks.is(
+        "Toast message is a polite live region",
+        window.get_toast_polite_live(),
+        "toast_polite_live is false",
+    );
+    binding
+        .borrow_mut()
+        .show_toast("Saved preset \"Evening listen\".");
+    sync(window, binding);
+    checks.is(
+        "Toast becomes visible",
+        window.get_toast_visible(),
+        "toast_visible is false",
+    );
+    checks.eq(
+        "Toast message is bound",
+        window.get_toast_message().to_string(),
+        "Saved preset \"Evening listen\".".to_string(),
+    );
+    checks.is(
+        "Visible toast keeps the polite live region",
+        window.get_toast_polite_live(),
+        "toast_polite_live is false while showing",
+    );
+    binding.borrow_mut().clear_toast();
+    sync(window, binding);
+}
+
 #[test]
 fn bound_view_modal_and_eq_regressions() {
     let window = AppWindow::new().expect("create the Slint window");
@@ -1670,11 +2127,17 @@ fn bound_view_modal_and_eq_regressions() {
     scenario_update_settings(&window, &binding, &mut checks, &Rc::new(RefCell::new(0)));
     scenario_eq_hit_areas(&window, &binding, &mut checks);
     scenario_eq_click_arrows(&window, &binding, &mut checks);
+    scenario_eq_reset_icon(&window, &binding, &mut checks);
     scenario_eq_focus_after_leave(&window, &binding, &mut checks);
     scenario_modal_containment(&window, &binding, &mut checks);
     scenario_settings_close_opener(&window, &binding, &mut checks);
     scenario_preset_menu_keyboard(&window, &binding, &mut checks);
     scenario_power_keyboard(&window, &binding, &mut checks);
     scenario_eq_range_keys(&window, &binding, &mut checks);
+    scenario_reset_focus_ring(&window, &binding, &mut checks);
+    scenario_header_focus_ring(&window, &binding, &mut checks);
+    scenario_autostart_switch_semantics(&window, &binding, &mut checks);
+    scenario_eq_band_accessible_text(&window, &binding, &mut checks);
+    scenario_toast_live_region(&window, &binding, &mut checks);
     checks.finish();
 }

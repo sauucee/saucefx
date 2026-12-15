@@ -7,20 +7,38 @@ export component GlyphButton inherits Rectangle {
     in property <bool> keyboard-enabled: true;
     in property <length> button-width: Layout.icon-button;
     out property <bool> keyboard-focused: focus.has-focus;
+    // Keyboard-acquired focus, for the :focus-visible ring and view test.
+    out property <bool> focus-visible: focus.keyboard-visible;
     public function take-focus() { focus.focus(); }
     callback clicked();
     width: root.button-width;
     height: Layout.icon-button;
     border-radius: 7px;
+    // styles.css .icon-button: 1px transparent border at rest, accent-border
+    // on :focus-visible.
+    border-width: 1px;
+    border-color: focus.keyboard-visible ? Palette.accent-border : transparent;
     background: touch.has-hover ? (danger ? Palette.danger-wash : Palette.surface-hover) : transparent;
 
     focus := FocusScope {
         accessible-role: button;
         accessible-label: root.glyph == "gear" ? "Settings" : root.glyph == "minus" ? "Minimize" : "Close window";
         accessible-action-default => { if (root.keyboard-enabled) { root.clicked(); } }
+        private property <bool> keyboard-visible: false;
         enabled: root.keyboard-enabled;
+        focus-on-click: false;
         width: parent.width;
         height: parent.height;
+        focus-gained(reason) => {
+            if (reason == FocusReason.programmatic) {
+                self.keyboard-visible = false;
+            } else {
+                self.keyboard-visible = true;
+            }
+        }
+        focus-lost(reason) => {
+            self.keyboard-visible = false;
+        }
         key-pressed(event) => {
             if (event.text == "\u{000a}" || event.text == "\u{0020}") {
                 root.clicked();
@@ -33,6 +51,19 @@ export component GlyphButton inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { focus.focus(); root.clicked(); }
+    }
+
+    // styles.css .icon-button:focus-visible box-shadow: 0 0 0 3px
+    // var(--accent-wash), drawn as an outer 3px ring.
+    if focus.keyboard-visible : Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 10px;
+        border-width: 3px;
+        border-color: Palette.accent-wash;
+        background: transparent;
     }
 
     // Icon glyphs: muted like styles.css .icon-button, text color on hover.
@@ -103,7 +134,7 @@ export component PowerPill inherits Rectangle {
     border-color: pill-focus.has-focus ? Palette.accent : transparent;
 
     pill-focus := FocusScope {
-        accessible-role: switch;
+        accessible-role: AccessibleRole.switch;
         accessible-label: "Audio effects";
         accessible-checkable: true;
         accessible-checked: root.on;
@@ -172,6 +203,7 @@ export component AppHeader inherits Rectangle {
     in property <bool> power: true;
     in property <bool> keyboard-enabled: true;
     out property <bool> power-focused: power-pill.keyboard-focused;
+    out property <bool> settings-focus-visible: settings-opener.focus-visible;
     public function focus-settings-opener() { settings-opener.take-focus(); }
     callback power-toggled();
     callback settings-clicked();

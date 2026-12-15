@@ -8,6 +8,11 @@ export component EqualizerPanel inherits Rectangle {
     in property <string> curve-commands;
     in property <string> fill-commands;
     in property <[string]> labels;
+    // Full frequency captions (20 Hz .. 20 kHz) for each band's accessible
+    // name, mirroring Equalizer.tsx `aria-label={`${formatFrequency(...)} band`}`.
+    in property <[string]> band-labels;
+    // Per-band accessible value text (`${next} decibels`), synced from gains.
+    in property <[string]> band-value-texts;
     in property <[float]> label-positions;
     in property <string> readout: "";
     in property <bool> enabled: true;
@@ -21,7 +26,23 @@ export component EqualizerPanel inherits Rectangle {
     callback band-blurred(int);
     callback band-stepped(int, int);
     callback band-reset(int);
-    callback reset-all();
+    // The reference labels this IconButton "Reset equalizer" and its handler
+    // restores only the 31 gains (App.tsx handleEqResetAll -> `eq-reset`).
+    callback eq-reset();
+    // Centre of the reset icon, for the bound-view tests that click it.
+    out property <float> reset-x: (reset-button.absolute-position.x + reset-button.width / 2) / 1px;
+    out property <float> reset-y: (reset-button.absolute-position.y + reset-button.height / 2) / 1px;
+    // Keyboard-acquired focus on the reset icon, for the focus-ring view test.
+    out property <bool> reset-focus-visible: reset-button.focus-visible;
+
+    // The FocusScope bindings below read through these so a view test can
+    // assert the exact accessible name/value the slider exposes.
+    public pure function band-accessible-label(index: int) -> string {
+        return (index < root.band-labels.length ? root.band-labels[index] : "") + " band";
+    }
+    public pure function band-accessible-value(index: int) -> string {
+        return index < root.band-value-texts.length ? root.band-value-texts[index] : "";
+    }
 
     VerticalLayout {
         width: parent.width;
@@ -72,10 +93,15 @@ export component EqualizerPanel inherits Rectangle {
             // so `.icon-button:disabled` never matches and the glyph keeps its
             // rest pixels — verified pixel-identical in the reference pair.
             // Only the TouchArea below gates the interaction.
-            Rectangle {
+            reset-button := Rectangle {
+                property <bool> focus-visible: reset-focus.keyboard-visible;
                 width: Layout.icon-button;
                 height: Layout.icon-button;
                 border-radius: 6px;
+                // styles.css .icon-button has a 1px transparent border at rest
+                // and `.icon-button:focus-visible` swaps it to accent-border.
+                border-width: 1px;
+                border-color: self.focus-visible ? Palette.accent-border : transparent;
                 background: reset-ta.has-hover && root.enabled ? Palette.surface-hover : transparent;
                 Path {
                     // lucide RotateCcw (the reference reset glyph).
@@ -104,10 +130,52 @@ export component EqualizerPanel inherits Rectangle {
                     stroke: reset-ta.has-hover ? Palette.text : Palette.muted;
                     commands: "M 3 12 A 9 9 0 1 0 12 3 A 9.75 9.75 0 0 0 5.26 5.74 L 3 8 M 3 3 L 3 8 L 8 8";
                 }
+                reset-focus := FocusScope {
+                    accessible-role: button;
+                    accessible-label: "Reset equalizer";
+                    accessible-action-default => { if (root.enabled) { root.eq-reset(); } }
+                    // styles.css `:focus-visible` belongs to keyboard-acquired
+                    // focus only; a click focuses programmatically.
+                    private property <bool> keyboard-visible: false;
+                    enabled: root.enabled;
+                    focus-on-click: false;
+                    width: parent.width;
+                    height: parent.height;
+                    focus-gained(reason) => {
+                        if (reason == FocusReason.programmatic) {
+                            self.keyboard-visible = false;
+                        } else {
+                            self.keyboard-visible = true;
+                        }
+                    }
+                    focus-lost(reason) => {
+                        self.keyboard-visible = false;
+                    }
+                    key-pressed(event) => {
+                        if (event.text == "\u{000a}" || event.text == "\u{0020}") {
+                            root.eq-reset();
+                            return accept;
+                        }
+                        reject
+                    }
+                }
                 reset-ta := TouchArea {
                     enabled: root.enabled;
                     mouse-cursor: root.enabled ? pointer : default;
-                    clicked => { root.reset-all(); }
+                    clicked => { reset-focus.focus(); root.eq-reset(); }
+                }
+                // styles.css .icon-button:focus-visible box-shadow: 0 0 0 3px
+                // var(--accent-wash). Slint borders paint inward, so the outer
+                // ring is a 3px-bordered box grown by 3px on every side.
+                if self.focus-visible : Rectangle {
+                    x: -3px;
+                    y: -3px;
+                    width: parent.width + 6px;
+                    height: parent.height + 6px;
+                    border-radius: 9px;
+                    border-width: 3px;
+                    border-color: Palette.accent-wash;
+                    background: transparent;
                 }
             }
         }
@@ -226,8 +294,8 @@ export component EqualizerPanel inherits Rectangle {
 
                 focus := FocusScope {
                     accessible-role: slider;
-                    accessible-label: "EQ band " + (i + 1) + " (dB)";
-                    accessible-value: root.gains[i];
+                    accessible-label: root.band-accessible-label(i);
+                    accessible-value: root.band-accessible-value(i);
                     accessible-value-minimum: -12;
                     accessible-value-maximum: 12;
                     accessible-value-step: 1;

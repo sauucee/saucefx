@@ -130,7 +130,7 @@ fn output_rows(entries: Vec<fxpw::OutputEntry>) -> Vec<MenuRow> {
     rows.push(MenuRow::group("WITHOUT EFFECTS"));
     rows.push(MenuRow::output(
         "Direct playback",
-        "No effects. Choose Automatic to enable.",
+        "Use system output without SauceFX",
         "direct",
         "",
         true,
@@ -399,7 +399,7 @@ fn main() {
     if !auto_start_launch {
         run_boot_phase(settings, state, factory_dir, 0, String::new());
     }
-    let engine = match fxpw::FxpwEngine::start().map_err(|error| {
+    let engine = match fxpw::FxpwEngine::start_cancellable(&state).map_err(|error| {
         eprintln!("saucefx: {error}; retrying the audio engine");
         error.to_string()
     }) {
@@ -423,7 +423,7 @@ fn main() {
             match fxpw::start_with_retry(
                 || {
                     attempts.set(attempts.get() + 1);
-                    fxpw::FxpwEngine::start().map_err(|error| {
+                    fxpw::FxpwEngine::start_cancellable(&state).map_err(|error| {
                         eprintln!("saucefx: {error}; retrying the audio engine");
                         *last_error.borrow_mut() = error.clone();
                         error
@@ -556,13 +556,10 @@ fn run_ui(
         binding.set_first_listen_hinted(settings.first_listen_hinted);
         let scanned = presets::scan(&factory_dir, &user_preset_dir());
         let fixtures = presets::fixtures(&engine.borrow(), &scanned);
-        // The scan keeps the factory flag per file; splitting here gives the
-        // user's presets their own CUSTOM menu group instead of listing them
-        // under FACTORY.
-        let (factory, saved): (Vec<_>, Vec<_>) =
-            fixtures.into_iter().partition(|fixture| fixture.factory);
+        // The scan keeps the factory flag per file; the catalog groups by it,
+        // so user presets land under CUSTOM instead of FACTORY.
         let outputs = output_rows(engine.borrow().outputs());
-        binding.install_catalog(factory, saved, outputs, 1);
+        binding.install_catalog(fixtures, Vec::new(), outputs, 1);
     }
     // First launch (no usable session): new users start on the Default
     // preset like the reference, located by name — the scanned library's
@@ -589,9 +586,13 @@ fn run_ui(
     );
     // Re-apply the login item at startup (the saved state, or on by default
     // for new users) — registering it must not depend on the user toggling
-    // the switch, matching the reference's startup behaviour.
+    // the switch, matching the reference's startup behaviour. The desktop's
+    // own Startup Applications dialog edits the same file (GNOME writes
+    // Hidden=true and X-GNOME-Autostart-enabled=false to turn it off), so a
+    // desktop-disabled entry is adopted and left alone instead of being
+    // overwritten on the next launch.
     {
-        let enabled = binding.borrow().autostart();
+        let saved = binding.borrow().autostart();
         let launch = autostart::resolve_launch(
             &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saucefx")),
             std::env::var("FLATPAK_ID").ok().as_deref(),
@@ -600,7 +601,12 @@ fn run_ui(
         );
         let entry = autostart::autostart_entry(&launch.0, &launch.1);
         let file = autostart::autostart_file(&config_dir());
-        if !autostart::apply_autostart(enabled, &file, &entry) {
+        let existing = std::fs::read_to_string(&file).ok();
+        let (enabled, write) = autostart::startup_plan(saved, existing.as_deref());
+        if enabled != saved {
+            binding.borrow_mut().set_autostart(enabled);
+        }
+        if write && !autostart::apply_autostart(enabled, &file, &entry) {
             // A transient write failure must not rewrite the saved
             // preference into settings.txt: the switch keeps the user's
             // choice and the next start retries the registration. The
@@ -932,14 +938,28 @@ fn run_ui(
 
     // Keep the device menu current without applying routing again.
     let output_timer = Timer::default();
+    // Last host-reported link state, so only a change repaints the window.
+    let link_up = Rc::new(Cell::new(true));
     {
         let binding = Rc::clone(&binding);
         let engine = Rc::clone(&engine);
         let window = window.as_weak();
+        let link_up = Rc::clone(&link_up);
         output_timer.start(
             TimerMode::Repeated,
             Duration::from_millis(OUTPUT_INTERVAL_MS),
             move || {
+                // The worker rebuilds its PipeWire session after an audio
+                // server restart; mirror that into the binding so the output
+                // caption says it is reconnecting instead of going quiet.
+                let connected = engine.borrow().connected();
+                if link_up.get() != connected {
+                    link_up.set(connected);
+                    binding.borrow_mut().set_audio_connected(connected);
+                    if let Some(window) = window.upgrade() {
+                        binding.borrow().sync(&window);
+                    }
+                }
                 let rows = output_rows(engine.borrow().outputs());
                 let changed = binding.borrow_mut().refresh_outputs(rows);
                 if changed && let Some(window) = window.upgrade() {
@@ -1005,7 +1025,8 @@ fn run_ui(
 
     // The timers keep the session current for the rest of the process; hand
     // them to the caller together with the window, because a dropped Timer
-    // stops.
+    // stops. (The toast timer is not here: the binding owns it so the preview
+    // and capture binaries expire toasts identically to the real session.)
     Some(RunningUi {
         window,
         timers: vec![update_timer, output_timer, save_timer, restore_timer],
@@ -1244,7 +1265,7 @@ fn spawn_boot_future(
                 async_io::Timer::after(fxpw::ENGINE_START_RETRY_DELAY).await;
             }
             spent += 1;
-            match fxpw::FxpwEngine::start() {
+            match fxpw::FxpwEngine::start_cancellable(&state) {
                 Ok(engine) => break engine,
                 Err(error) => {
                     eprintln!("saucefx: {error}; retrying the audio engine");

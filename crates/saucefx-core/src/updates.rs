@@ -9,6 +9,8 @@ pub enum UpdateStatus {
     UpToDate,
     RestartRequired,
     Failed(String),
+    /// The Flatpak origin is missing, wrong, untrusted, unreachable, or stale.
+    SourceUnusable(String),
     Unsupported,
 }
 
@@ -23,6 +25,7 @@ impl UpdateStatus {
                 "A newer app version is installed. Restart SauceFX to use it.".into()
             }
             Self::Failed(message) => message.clone(),
+            Self::SourceUnusable(message) => message.clone(),
             Self::Unsupported => "Updates for this package are managed outside SauceFX.".into(),
         }
     }
@@ -31,7 +34,8 @@ impl UpdateStatus {
         match self {
             Self::Checking | Self::Installing(_) => "Working…",
             Self::RestartRequired => "Restart now",
-            Self::Failed(_) => "Try again",
+            Self::Failed(_) | Self::SourceUnusable(_) => "Try again",
+            Self::Unsupported => "Unavailable",
             _ => "Check & update",
         }
     }
@@ -97,5 +101,26 @@ mod tests {
         assert!(!status.message().contains("up to date"));
         assert!(!status.message().contains("installed"));
         assert!(!UpdateStatus::Unsupported.action_enabled());
+        assert_eq!(
+            UpdateStatus::Unsupported.action_label(),
+            "Unavailable",
+            "a disabled action must not promise an update it cannot run"
+        );
+    }
+
+    #[test]
+    fn source_unusable_is_not_up_to_date() {
+        let status = UpdateStatus::SourceUnusable(
+            "This installation is not signed by the official SauceFX update key.".into(),
+        );
+        assert_eq!(status.action_label(), "Try again");
+        assert!(status.action_enabled());
+        assert!(!status.busy());
+        assert_eq!(
+            status.message(),
+            "This installation is not signed by the official SauceFX update key."
+        );
+        assert!(!status.message().contains("up to date"));
+        assert!(!status.message().contains("installed"));
     }
 }

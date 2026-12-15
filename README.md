@@ -60,9 +60,16 @@ If you currently use a release older than the Settings updater, install the
 newer `.flatpakref` or bundle once to gain the feature. Your custom presets and
 settings stay in the same application data directory. The current application ID is `io.github.sauucee.SauceFX`. If you still use the legacy ID `com.saucefx.SauceFX`, export your custom presets before uninstalling the old app.
 
+**Updating from 0.3.7:** the 0.3.8 sandbox adds network access and read-only
+access to the Flatpak installation so the updater can verify its source. A
+0.3.7 install cannot grant those permissions in-app, so install the 0.3.8
+`.flatpakref` or bundle once (your presets and settings stay); in-app updates
+work normally afterwards.
+
 The bundle uses the `org.gnome.Platform//51` runtime; Flatpak offers to install
 it from Flathub if missing. The sandbox has access to PipeWire, your audio
-output, and the Downloads folder for preset import/export. In-app updates use
+output, the Downloads folder for preset import/export, the network for update
+checks, and read-only access to the Flatpak installation. In-app updates use
 the Flatpak portal and do not grant SauceFX host-command access.
 
 ### Fedora / openSUSE (RPM)

@@ -10,7 +10,7 @@ Terminal=false
 Categories=AudioVideo;Audio;Mixer;
 Keywords=audio;equalizer;eq;pipewire;sound;effects;preset;
 StartupNotify=true
-StartupWMClass=SauceFX
+StartupWMClass=io.github.sauucee.SauceFX
 Actions=ShowWindow;Quit;
 
 [Desktop Action ShowWindow]

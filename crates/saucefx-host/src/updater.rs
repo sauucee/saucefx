@@ -6,6 +6,7 @@ use std::future::Future;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -25,6 +26,9 @@ const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(15);
 const METADATA_LIMIT: usize = 64 * 1024;
 const METADATA_ERROR: &str = "Could not verify the installed SauceFX deployment. Try again.";
 const LATEST_VERSION: u32 = 2;
+const PRODUCTION_REPO_URL: &str = "https://sauucee.github.io/saucefx/flatpak/";
+const PRODUCTION_KEY_FINGERPRINT: &str = "3C56D634C5251ED046E9D3915A686710F2D769FA";
+const PRODUCTION_KEY: &[u8] = include_bytes!("../../../packaging/keys/saucefx-flatpak.gpg");
 
 type Info = HashMap<String, OwnedValue>;
 
@@ -39,11 +43,20 @@ pub struct Updater {
     receiver: Option<Receiver<Event>>,
     worker: Option<JoinHandle<()>>,
     pending_terminal: Option<Event>,
+    source_verifier: Option<Arc<SourceVerifier>>,
 }
+
+/// Checks that an otherwise "up to date" update source is really usable.
+pub type SourceVerifier = dyn Fn() -> Result<(), String> + Send + Sync;
 
 impl Updater {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_source_verifier(mut self, source_verifier: Arc<SourceVerifier>) -> Self {
+        self.source_verifier = Some(source_verifier);
+        self
     }
 
     pub fn start(&mut self) -> bool {
@@ -69,6 +82,7 @@ impl Updater {
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.pending_terminal = None;
+        let source_verifier = self.source_verifier.clone();
         self.worker = Some(thread::spawn(move || {
             if !supported() {
                 let _ = sender.send(Event::Status(UpdateStatus::Unsupported));
@@ -88,7 +102,7 @@ impl Updater {
                     Ok(())
                 } else {
                     let running_deployment = read_running_deployment()?;
-                    update(&connection, &sender, &running_deployment).await
+                    update(&connection, &sender, &running_deployment, source_verifier).await
                 }
             });
             if let Err(message) = result {
@@ -194,6 +208,7 @@ async fn update(
     connection: &zbus::Connection,
     sender: &Sender<Event>,
     running: &Deployment,
+    source_verifier: Option<Arc<SourceVerifier>>,
 ) -> Result<(), String> {
     let portal = zbus::Proxy::new(connection, SERVICE, PATH, SERVICE)
         .await
@@ -243,9 +258,277 @@ async fn update(
     let close: Result<(), _> = monitor.call("Close", &()).await;
     let status = result?;
     let _ = close;
+    let status = if status == UpdateStatus::UpToDate {
+        let verification = match source_verifier {
+            Some(check) => check(),
+            None => verify_update_source_blocking(&running.installation, running)
+                .map_err(SourceProblem::message),
+        };
+        finalize_status(status, verification)
+    } else {
+        status
+    };
     sender
         .send(Event::Status(status))
         .map_err(|_| "The update window closed.".to_string())
+}
+
+fn finalize_status(status: UpdateStatus, verification: Result<(), String>) -> UpdateStatus {
+    match (status, verification) {
+        (UpdateStatus::UpToDate, Err(message)) => UpdateStatus::SourceUnusable(message),
+        (status, _) => status,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceProblem {
+    NoRemote,
+    WrongRemote,
+    Untrusted,
+    Unreachable,
+    InvalidSummary,
+    Stale,
+    Unreadable,
+}
+
+impl SourceProblem {
+    fn message(self) -> String {
+        match self {
+            Self::NoRemote => "This installation has no usable update source. Reinstall SauceFX from its .flatpakref to restore updates.".into(),
+            Self::WrongRemote => "This installation updates from a different source. Reinstall SauceFX from its official .flatpakref.".into(),
+            Self::Untrusted => "This installation is not signed by the official SauceFX update key. Reinstall SauceFX from its .flatpakref.".into(),
+            Self::Unreachable => "Could not reach the SauceFX update source. Check your connection and try again.".into(),
+            Self::InvalidSummary => "The SauceFX update source signature is missing or expired. Reinstall SauceFX from its .flatpakref.".into(),
+            Self::Stale => "A newer SauceFX is published, but this installation's update source did not offer it. Reinstall SauceFX from its .flatpakref.".into(),
+            Self::Unreadable => "Could not verify the update source for this installation. Reinstall SauceFX from its .flatpakref.".into(),
+        }
+    }
+}
+
+fn deployment_origin(installation: &Path, running: &Deployment) -> Result<String, SourceProblem> {
+    let path = installation
+        .join("app")
+        .join(&running.app_id)
+        .join(&running.arch)
+        .join(&running.branch)
+        .join(&running.commit)
+        .join("deploy");
+    let bytes = std::fs::read(&path).map_err(|_| SourceProblem::Unreadable)?;
+    let end = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(SourceProblem::Unreadable)?;
+    let origin = std::str::from_utf8(&bytes[..end]).map_err(|_| SourceProblem::Unreadable)?;
+    if origin.is_empty()
+        || origin.len() > 255
+        || origin.bytes().any(|b| b == b'/' || b == b'\\' || b < 0x20)
+    {
+        return Err(SourceProblem::NoRemote);
+    }
+    Ok(origin.to_owned())
+}
+
+#[derive(Debug)]
+struct RemoteConfig {
+    url: String,
+    gpg_verify: bool,
+    gpg_verify_summary: bool,
+}
+
+fn remote_config(installation: &Path, origin: &str) -> Result<RemoteConfig, SourceProblem> {
+    let text = std::fs::read_to_string(installation.join("repo/config"))
+        .map_err(|_| SourceProblem::Unreadable)?;
+    let header = format!("[remote \"{origin}\"]");
+    let mut active = false;
+    let mut url = None;
+    let mut gpg_verify = false;
+    let mut gpg_verify_summary = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            active = line == header;
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("url=") {
+            url = Some(v.to_owned());
+        } else if let Some(v) = line.strip_prefix("gpg-verify=") {
+            gpg_verify = v == "true";
+        } else if let Some(v) = line.strip_prefix("gpg-verify-summary=") {
+            gpg_verify_summary = v == "true";
+        }
+    }
+    let url = url.ok_or(SourceProblem::NoRemote)?;
+    if url.is_empty() {
+        return Err(SourceProblem::NoRemote);
+    }
+    Ok(RemoteConfig {
+        url,
+        gpg_verify,
+        gpg_verify_summary,
+    })
+}
+
+fn normalize_repo_url(url: &str) -> &str {
+    url.trim_end_matches('/')
+}
+
+fn check_remote(remote: &RemoteConfig) -> Result<(), SourceProblem> {
+    if !remote.gpg_verify || !remote.gpg_verify_summary {
+        return Err(SourceProblem::Untrusted);
+    }
+    if normalize_repo_url(&remote.url) != normalize_repo_url(PRODUCTION_REPO_URL) {
+        return Err(SourceProblem::WrongRemote);
+    }
+    Ok(())
+}
+
+fn keyring_has_production_fingerprint(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.starts_with("fpr:") && line.split(':').nth(9) == Some(PRODUCTION_KEY_FINGERPRINT)
+    })
+}
+
+fn trusted_key_contains_production(
+    installation: &Path,
+    origin: &str,
+) -> Result<bool, SourceProblem> {
+    let path = installation
+        .join("repo")
+        .join(format!("{origin}.trustedkeys.gpg"));
+    if std::fs::metadata(&path).is_err() {
+        return Err(SourceProblem::Untrusted);
+    }
+    let output = std::process::Command::new("gpg")
+        .args(["--batch", "--with-colons", "--show-keys"])
+        .arg(&path)
+        .output()
+        .map_err(|_| SourceProblem::Unreadable)?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(keyring_has_production_fingerprint(&text))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishedSource {
+    commit: String,
+    summary_valid: bool,
+}
+
+fn check_published(source: &PublishedSource, running: &Deployment) -> Result<(), SourceProblem> {
+    if !source.summary_valid {
+        return Err(SourceProblem::InvalidSummary);
+    }
+    if source.commit != running.commit {
+        return Err(SourceProblem::Stale);
+    }
+    Ok(())
+}
+
+fn fetch_published_source() -> Result<PublishedSource, SourceProblem> {
+    let dir = tempfile::tempdir().map_err(|_| SourceProblem::Unreachable)?;
+    let summary = dir.path().join("summary");
+    let signature = dir.path().join("summary.sig");
+    let commit_file = dir.path().join("app-commit.txt");
+    let key_file = dir.path().join("production.gpg");
+    std::fs::write(&key_file, PRODUCTION_KEY).map_err(|_| SourceProblem::Unreachable)?;
+    for (name, destination) in [
+        ("summary", &summary),
+        ("summary.sig", &signature),
+        ("app-commit.txt", &commit_file),
+    ] {
+        let url = format!("{PRODUCTION_REPO_URL}{name}");
+        let status = std::process::Command::new("curl")
+            .args([
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "10",
+                "--max-filesize",
+                "2097152",
+                "--output",
+            ])
+            .arg(destination)
+            .arg(&url)
+            .status()
+            .map_err(|_| SourceProblem::Unreachable)?;
+        if !status.success() {
+            return Err(SourceProblem::Unreachable);
+        }
+    }
+    let commit = std::fs::read_to_string(&commit_file).map_err(|_| SourceProblem::Unreachable)?;
+    let commit = commit.trim();
+    if commit.len() != 64 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SourceProblem::Unreachable);
+    }
+    let home = dir.path().join("gnupg");
+    std::fs::create_dir_all(&home).map_err(|_| SourceProblem::Unreachable)?;
+    let import = std::process::Command::new("gpg")
+        .args(["--batch", "--homedir"])
+        .arg(&home)
+        .arg("--import")
+        .arg(&key_file)
+        .status()
+        .map_err(|_| SourceProblem::Unreachable)?;
+    if !import.success() {
+        return Err(SourceProblem::InvalidSummary);
+    }
+    let verify = std::process::Command::new("gpg")
+        .args(["--batch", "--homedir"])
+        .arg(&home)
+        .args(["--status-fd", "1", "--verify"])
+        .arg(&signature)
+        .arg(&summary)
+        .output()
+        .map_err(|_| SourceProblem::Unreachable)?;
+    let status_text = String::from_utf8_lossy(&verify.stdout);
+    let rejected = ["EXPKEYSIG", "EXPSIG", "REVKEYSIG", "BADSIG", "ERRSIG"]
+        .iter()
+        .any(|tag| status_text.contains(tag));
+    let valid = status_text
+        .lines()
+        .any(|line| line.starts_with("[GNUPG:] VALIDSIG "));
+    if !verify.status.success() || rejected || !valid {
+        return Err(SourceProblem::InvalidSummary);
+    }
+    Ok(PublishedSource {
+        commit: commit.to_ascii_lowercase(),
+        summary_valid: true,
+    })
+}
+
+fn verify_update_source_blocking(
+    installation: &Path,
+    running: &Deployment,
+) -> Result<(), SourceProblem> {
+    verify_update_source_with(installation, running, fetch_published_source)
+}
+
+fn verify_update_source_with<F>(
+    installation: &Path,
+    running: &Deployment,
+    fetch: F,
+) -> Result<(), SourceProblem>
+where
+    F: FnOnce() -> Result<PublishedSource, SourceProblem>,
+{
+    let origin = deployment_origin(installation, running)?;
+    let remote = remote_config(installation, &origin)?;
+    check_remote(&remote)?;
+    if !trusted_key_contains_production(installation, &origin)? {
+        return Err(SourceProblem::Untrusted);
+    }
+    let published = fetch()?;
+    check_published(&published, running)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -515,9 +798,47 @@ where
                 .get("error_message")
                 .and_then(|value| <&str>::try_from(value).ok())
                 .unwrap_or("The update could not be installed. Try again.");
-            Ok(UpdateStatus::Failed(service_error(detail)))
+            Ok(classify_failure(detail))
         }
         _ => Err("The update service returned an unknown status.".into()),
+    }
+}
+
+/// Fatal portal errors that name a source problem must not look like a local
+/// failure the user can simply retry.
+fn classify_failure(detail: &str) -> UpdateStatus {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("requires new permissions") || lower.contains("self update not supported") {
+        return UpdateStatus::SourceUnusable(
+            "This SauceFX update needs permissions Flatpak cannot grant in-app. Update SauceFX from your Software application.".into(),
+        );
+    }
+    let source = [
+        "remote not found",
+        "no such remote",
+        "remotenotfound",
+        "no such ref",
+        "unable to load summary",
+        "failed to fetch",
+        "can't pull from",
+        "not trusted",
+        "untrusted",
+        "keyring",
+        "gpg",
+        "signature",
+        "expired",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if source {
+        let problem = if lower.contains("remote") {
+            SourceProblem::NoRemote
+        } else {
+            SourceProblem::InvalidSummary
+        };
+        UpdateStatus::SourceUnusable(problem.message())
+    } else {
+        UpdateStatus::Failed(service_error(detail))
     }
 }
 
@@ -932,22 +1253,28 @@ mod tests {
 
     #[test]
     fn failed_transactions_do_not_query_or_report_a_deployment() {
-        for info in [
-            HashMap::from([("status".into(), 3u32.into())]),
-            HashMap::from([
-                ("status".into(), 3u32.into()),
-                (
-                    "error_message".into(),
-                    OwnedValue::from(zbus::zvariant::Str::from("signature rejected")),
-                ),
-            ]),
+        for (info, source_unusable) in [
+            (HashMap::from([("status".into(), 3u32.into())]), false),
+            (
+                HashMap::from([
+                    ("status".into(), 3u32.into()),
+                    (
+                        "error_message".into(),
+                        OwnedValue::from(zbus::zvariant::Str::from("signature rejected")),
+                    ),
+                ]),
+                true,
+            ),
         ] {
             let result =
                 future::block_on(progress_status(&info, &deployment(RUNNING_COMMIT), async {
                     panic!("failed transactions must not query a deployment")
                 }))
                 .unwrap();
-            assert!(matches!(result, UpdateStatus::Failed(_)));
+            match (result, source_unusable) {
+                (UpdateStatus::Failed(_), false) | (UpdateStatus::SourceUnusable(_), true) => {}
+                (other, _) => panic!("unexpected failure classification: {other:?}"),
+            }
         }
     }
 
@@ -995,5 +1322,332 @@ mod tests {
                 expected
             );
         }
+    }
+
+    fn deployment_in(installation: &Path) -> Deployment {
+        Deployment {
+            app_id: APP_ID.into(),
+            arch: "x86_64".into(),
+            branch: "master".into(),
+            installation: installation.to_path_buf(),
+            commit: RUNNING_COMMIT.into(),
+        }
+    }
+
+    fn deploy_path(installation: &Path) -> PathBuf {
+        installation
+            .join("app")
+            .join(APP_ID)
+            .join("x86_64")
+            .join("master")
+            .join(RUNNING_COMMIT)
+            .join("deploy")
+    }
+
+    fn write_remote_config(installation: &Path, text: &str) {
+        std::fs::create_dir_all(installation.join("repo")).unwrap();
+        std::fs::write(installation.join("repo/config"), text).unwrap();
+    }
+
+    fn colon_line(fields: &[&str]) -> String {
+        format!("{}\n", fields.join(":"))
+    }
+
+    #[test]
+    fn deployment_origin_reads_first_nul_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = deployment_in(dir.path());
+        let path = deploy_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        std::fs::write(&path, format!("prod-remote\0{RUNNING_COMMIT}\0extra\0")).unwrap();
+        assert_eq!(
+            deployment_origin(dir.path(), &running),
+            Ok("prod-remote".into())
+        );
+
+        for invalid in ["", "trailing/", "nested/name", "control\u{1}"] {
+            std::fs::write(&path, format!("{invalid}\0")).unwrap();
+            assert_eq!(
+                deployment_origin(dir.path(), &running),
+                Err(SourceProblem::NoRemote),
+                "accepted origin {invalid:?}"
+            );
+        }
+
+        std::fs::write(&path, b"\xff\xfe\0").unwrap();
+        assert_eq!(
+            deployment_origin(dir.path(), &running),
+            Err(SourceProblem::Unreadable)
+        );
+
+        std::fs::write(&path, b"prod-remote").unwrap();
+        assert_eq!(
+            deployment_origin(dir.path(), &running),
+            Err(SourceProblem::Unreadable)
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            deployment_origin(dir.path(), &running),
+            Err(SourceProblem::Unreadable)
+        );
+    }
+
+    #[test]
+    fn remote_config_requires_production_url_and_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let installation = dir.path();
+        let config = |url_line: &str, verify: &str, verify_summary: &str| {
+            format!(
+                "[core]\nrepo_version=1\n\n[remote \"prod\"]\nurl={url_line}\ngpg-verify={verify}\ngpg-verify-summary={verify_summary}\n\n[remote \"other\"]\nurl=https://example.invalid/repo/\n"
+            )
+        };
+
+        write_remote_config(
+            installation,
+            &config("https://sauucee.github.io/saucefx/flatpak/", "true", "true"),
+        );
+        let remote = remote_config(installation, "prod").unwrap();
+        assert_eq!(remote.url, "https://sauucee.github.io/saucefx/flatpak/");
+        assert!(remote.gpg_verify && remote.gpg_verify_summary);
+        assert_eq!(check_remote(&remote), Ok(()));
+
+        write_remote_config(
+            installation,
+            &config("https://sauucee.github.io/saucefx/flatpak", "true", "true"),
+        );
+        assert_eq!(
+            check_remote(&remote_config(installation, "prod").unwrap()),
+            Ok(()),
+            "a trailing slash must not look like a different remote"
+        );
+
+        assert_eq!(
+            remote_config(installation, "missing").unwrap_err(),
+            SourceProblem::NoRemote,
+            "another remote's URL must not be used"
+        );
+
+        write_remote_config(installation, &config("", "true", "true"));
+        assert_eq!(
+            remote_config(installation, "prod").unwrap_err(),
+            SourceProblem::NoRemote
+        );
+
+        write_remote_config(
+            installation,
+            &config(
+                "https://sauucee.github.io/saucefx/flatpak/",
+                "false",
+                "true",
+            ),
+        );
+        assert_eq!(
+            check_remote(&remote_config(installation, "prod").unwrap()),
+            Err(SourceProblem::Untrusted)
+        );
+
+        write_remote_config(
+            installation,
+            &config(
+                "https://sauucee.github.io/saucefx/flatpak/",
+                "true",
+                "false",
+            ),
+        );
+        assert_eq!(
+            check_remote(&remote_config(installation, "prod").unwrap()),
+            Err(SourceProblem::Untrusted)
+        );
+
+        write_remote_config(
+            installation,
+            &config("https://example.invalid/saucefx/flatpak/", "true", "true"),
+        );
+        assert_eq!(
+            check_remote(&remote_config(installation, "prod").unwrap()),
+            Err(SourceProblem::WrongRemote)
+        );
+
+        std::fs::remove_file(installation.join("repo/config")).unwrap();
+        assert_eq!(
+            remote_config(installation, "prod").unwrap_err(),
+            SourceProblem::Unreadable
+        );
+    }
+
+    #[test]
+    fn published_source_must_be_signed_and_current() {
+        let running = deployment(RUNNING_COMMIT);
+        let published = |commit: &str, summary_valid: bool| PublishedSource {
+            commit: commit.into(),
+            summary_valid,
+        };
+        assert_eq!(
+            check_published(&published(RUNNING_COMMIT, false), &running),
+            Err(SourceProblem::InvalidSummary)
+        );
+        assert_eq!(
+            check_published(&published(UPDATED_COMMIT, true), &running),
+            Err(SourceProblem::Stale)
+        );
+        assert_eq!(
+            check_published(&published(RUNNING_COMMIT, true), &running),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn unverifiable_source_never_reports_up_to_date() {
+        let status = finalize_status(UpdateStatus::UpToDate, Err(SourceProblem::Stale.message()));
+        assert!(matches!(status, UpdateStatus::SourceUnusable(_)));
+        assert_eq!(status.message(), SourceProblem::Stale.message());
+        assert_ne!(status.message(), UpdateStatus::UpToDate.message());
+        assert!(!status.message().contains("up to date"));
+        assert_eq!(status.action_label(), "Try again");
+        assert!(status.action_enabled());
+        assert!(!status.busy());
+    }
+
+    #[test]
+    fn source_verification_is_skipped_for_restart_and_failure() {
+        for status in [
+            UpdateStatus::RestartRequired,
+            UpdateStatus::Failed("disk full".into()),
+        ] {
+            let expected = status.clone();
+            assert_eq!(
+                finalize_status(status, Err(SourceProblem::Stale.message())),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn fatal_source_errors_are_classified_distinctly() {
+        for (detail, source_unusable) in [
+            ("signature rejected", true),
+            ("No such remote \"saucefx\"", true),
+            (
+                "Self update not supported, new version requires new permissions",
+                true,
+            ),
+            ("disk full", false),
+        ] {
+            let info = HashMap::from([
+                ("status".into(), 3u32.into()),
+                (
+                    "error_message".into(),
+                    OwnedValue::from(zbus::zvariant::Str::from(detail)),
+                ),
+            ]);
+            let status =
+                future::block_on(progress_status(&info, &deployment(RUNNING_COMMIT), async {
+                    panic!("failed transactions must not query a deployment")
+                }))
+                .unwrap();
+            assert_eq!(
+                matches!(status, UpdateStatus::SourceUnusable(_)),
+                source_unusable,
+                "{detail}: {status:?}"
+            );
+            assert!(!status.message().contains("up to date"));
+        }
+    }
+
+    #[test]
+    fn trusted_keys_parser() {
+        let production = colon_line(&[
+            "pub",
+            "-",
+            "2048",
+            "1",
+            "5A686710F2D769FA",
+            "1700000000",
+            "::",
+            "-",
+            ":::",
+            "scSC",
+            "::::::",
+            "23",
+            "::",
+            "0",
+        ]) + &colon_line(&[
+            "fpr",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            PRODUCTION_KEY_FINGERPRINT,
+        ]);
+        let ci = colon_line(&[
+            "fpr",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "1111111111111111111111111111111111111111",
+        ]);
+
+        assert!(keyring_has_production_fingerprint(&production));
+        assert!(!keyring_has_production_fingerprint(&ci));
+        assert!(
+            keyring_has_production_fingerprint(&format!("{ci}{production}")),
+            "an expired CI key must not hide the production key"
+        );
+        assert!(!keyring_has_production_fingerprint(""));
+        assert!(!keyring_has_production_fingerprint(&colon_line(&[
+            "fpr",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            &PRODUCTION_KEY_FINGERPRINT.to_ascii_lowercase(),
+        ])));
+    }
+
+    #[test]
+    fn source_verification_checks_provenance_before_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let installation = dir.path();
+        let running = deployment_in(installation);
+        let path = deploy_path(installation);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("prod\0{RUNNING_COMMIT}\0")).unwrap();
+        let no_network = || -> Result<PublishedSource, SourceProblem> {
+            panic!("a broken provenance must not reach the network")
+        };
+
+        write_remote_config(
+            installation,
+            "[remote \"prod\"]\nurl=https://example.invalid/saucefx/flatpak/\ngpg-verify=true\ngpg-verify-summary=true\n",
+        );
+        assert_eq!(
+            verify_update_source_with(installation, &running, no_network),
+            Err(SourceProblem::WrongRemote)
+        );
+
+        write_remote_config(
+            installation,
+            "[remote \"prod\"]\nurl=https://sauucee.github.io/saucefx/flatpak/\ngpg-verify=true\ngpg-verify-summary=true\n",
+        );
+        assert_eq!(
+            verify_update_source_with(installation, &running, no_network),
+            Err(SourceProblem::Untrusted),
+            "a missing trusted-key file must not be trusted"
+        );
     }
 }

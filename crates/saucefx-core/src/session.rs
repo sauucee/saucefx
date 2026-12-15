@@ -97,7 +97,10 @@ pub fn parse_session(text: &str) -> Result<PresetSession, SessionError> {
     let mut gain_seen = [false; SESSION_MAX_BANDS];
 
     for raw in text.lines() {
-        let line = raw.trim();
+        // Trim only the key side: the writer stores the preset path verbatim,
+        // and a file name may legitimately end with a space ("Night Drive .fac").
+        // Trimming the value would lose the selection on the next launch.
+        let line = raw.trim_start();
         if line.is_empty() {
             continue;
         }
@@ -105,9 +108,9 @@ pub fn parse_session(text: &str) -> Result<PresetSession, SessionError> {
         if let Some(value) = line.strip_prefix("version=") {
             version = leading_int(value);
         } else if let Some(value) = line.strip_prefix("preset=") {
-            preset_path = value.trim().to_string();
+            preset_path = value.to_string();
         } else if let Some(value) = line.strip_prefix("factory-preset=") {
-            factory_preset = Some(value.trim().to_string());
+            factory_preset = Some(value.to_string());
         } else if let Some(value) = line.strip_prefix("power=") {
             let v = value.trim();
             power = !v.eq_ignore_ascii_case("off") && v != "0";

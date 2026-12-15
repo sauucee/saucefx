@@ -48,7 +48,16 @@ for ((i=0; i<100; ++i)); do
 done
 test -n "$PROBE"
 env PULSE_PROP=media.category=Manager pactl unload-module "$PROBE"
-cargo test --manifest-path "$ROOT/Cargo.toml" --locked --jobs 2 \
+TEST_OUTPUT=$(cargo test --manifest-path "$ROOT/Cargo.toml" --locked --jobs 2 \
     -p saucefx-host --no-default-features --features renderer-skia \
     fxpw::tests::direct_playback_startup_restores_the_saved_engine_output \
-    -- --exact --ignored --test-threads=1
+    -- --exact --ignored --test-threads=1 2>&1) || {
+    printf '%s\n' "$TEST_OUTPUT" >&2
+    exit 1
+}
+printf '%s\n' "$TEST_OUTPUT"
+# A renamed or removed test makes cargo run 0 tests and still exit 0.
+grep -Eq 'test result: ok\. 1 passed' <<<"$TEST_OUTPUT" || {
+    echo "FAIL: expected exactly 1 test to pass, cargo did not report 'test result: ok. 1 passed'" >&2
+    exit 1
+}

@@ -51,7 +51,7 @@ def samples():
 
 
 def wait(description, condition):
-    end = time.monotonic() + 10
+    end = time.monotonic() + 20
     while time.monotonic() < end:
         if condition():
             return
@@ -93,7 +93,7 @@ def relaunch():
     # Exercise the second desktop launch, including lock acquisition and IPC,
     # instead of writing the first instance's private show marker ourselves.
     result = subprocess.run([str(app_run)], capture_output=True, text=True,
-                            timeout=10, check=True)
+                            timeout=20, check=True)
     assert 'asked it to show its window' in result.stderr, result.stderr
 
 

@@ -14,6 +14,7 @@ enum Expected {
     UpToDate,
     RestartRequired,
     Failed,
+    SourceUnusable,
 }
 
 fn check(updater: &mut updater::Updater, expected: Expected, label: &str) {
@@ -43,6 +44,16 @@ fn check(updater: &mut updater::Updater, expected: Expected, label: &str) {
                             matches!(status, UpdateStatus::Failed(_)),
                             "{label}: a failed update must not report success: {status:?}"
                         ),
+                        Expected::SourceUnusable => {
+                            assert!(
+                                matches!(status, UpdateStatus::SourceUnusable(_)),
+                                "{label}: an unusable source must not report success: {status:?}"
+                            );
+                            assert!(
+                                !status.message().contains("up to date"),
+                                "{label}: an unusable source must not report up to date"
+                            );
+                        }
                     }
                     return;
                 }
@@ -229,25 +240,43 @@ fn main() {
     assert!(single_instance::acquire(&lock, Duration::ZERO).unwrap());
     let expect_current = args.iter().any(|arg| arg == "--expect-up-to-date");
     let expect_error = args.iter().any(|arg| arg == "--expect-error");
-    assert!(!(expect_current && expect_error));
+    let expect_source_unusable = args.iter().any(|arg| arg == "--expect-source-unusable");
+    assert!(
+        usize::from(expect_current)
+            + usize::from(expect_error)
+            + usize::from(expect_source_unusable)
+            <= 1
+    );
     let expected = if expect_error {
         Expected::Failed
+    } else if expect_source_unusable {
+        Expected::SourceUnusable
     } else if expect_current {
         Expected::UpToDate
     } else {
         Expected::RestartRequired
     };
+    // The fixture proves the empty-transaction path without depending on the
+    // real production site; --source-broken simulates an unusable source.
+    let source_broken = args.iter().any(|arg| arg == "--source-broken");
+    let source_verifier: std::sync::Arc<updater::SourceVerifier> = std::sync::Arc::new(move || {
+        if source_broken {
+            Err("A newer SauceFX is published, but this installation's update source did not offer it. Reinstall SauceFX from its .flatpakref.".into())
+        } else {
+            Ok(())
+        }
+    });
     if args.iter().any(|arg| arg == "--wait-for-staged-update") {
         wait_for_staged_update(&state);
     }
-    let mut updater = updater::Updater::new();
+    let mut updater = updater::Updater::new().with_source_verifier(source_verifier.clone());
     check(&mut updater, expected, "initial check");
     if args.iter().any(|arg| arg == "--repeat-check") {
         check(&mut updater, expected, "repeat check");
         // A fresh updater in the old process must detect a pending restart
         // without relying on a latch left by the first successful transaction.
         check(
-            &mut updater::Updater::new(),
+            &mut updater::Updater::new().with_source_verifier(source_verifier),
             expected,
             "fresh updater check",
         );

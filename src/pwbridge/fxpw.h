@@ -35,6 +35,17 @@ FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 		 int make_default, int bypass, int stats, int quiet,
 		 char *err, size_t errsz);
 
+typedef int (*fxpw_cancel_fn)(void *ctx);
+
+/* Like fxpw_start, but polls cancel(ctx) about every 100 ms while waiting
+ * for the pipeline; a non-zero return aborts startup with "startup
+ * cancelled" and cleans up before returning NULL. */
+FXPW *fxpw_start_cancellable(const char *sink_name, const wchar_t *preset_path,
+			     const char *out_name,
+			     int make_default, int bypass, int stats, int quiet,
+			     char *err, size_t errsz,
+			     fxpw_cancel_fn cancel, void *ctx);
+
 /* Clean shutdown: joins the worker, unloads the sink module, restores
  * the default sink if it was switched. */
 void fxpw_stop(FXPW *h);
@@ -64,6 +75,10 @@ int fxpw_save_preset(FXPW *h, const wchar_t *name, const wchar_t *dir);
  * the selected available physical output (on=0). Returns 0 ok. */
 int fxpw_route_default(FXPW *h, int on);
 int fxpw_is_routed_default(FXPW *h);
+
+/* 1 while the capture stream is attached to the virtual sink. Drops to 0
+ * while the worker reconnects after an audio-server restart. */
+int fxpw_is_connected(FXPW *h);
 
 /* Live physical outputs. Analog jacks are ports of one sink; USB/Bluetooth
  * devices usually have their own sink. Names, not transient numeric IDs, are
@@ -106,6 +121,7 @@ void fxpw_get_stats(FXPW *h, long long *frames, long long *dropped,
 #define FXPW_STATE_CONNECT  2
 #define FXPW_STATE_PREFILL  3
 #define FXPW_STATE_RUN      4
+#define FXPW_STATE_RECONNECT 5 /* audio server connection lost; recovering */
 
 #ifdef __cplusplus
 }

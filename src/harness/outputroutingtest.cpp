@@ -107,6 +107,8 @@ static void policyTests()
 	snapshot.devices[0].ports.clear();
 	require(saucefx::chooseOutput(snapshot, "built-in") != nullptr,
 		"portless USB/Bluetooth sinks must be usable");
+	require(saucefx::chooseOutput(snapshot, "built-in", "stale-jack") != nullptr,
+		"a portless sink stays selectable with a stale remembered port");
 	snapshot.connected = false;
 	require(saucefx::chooseOutput(snapshot, "built-in") == nullptr,
 		"disconnected monitor must not expose a render target");

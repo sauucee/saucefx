@@ -101,6 +101,71 @@ pub fn apply_autostart(enabled: bool, file: &Path, entry: &str) -> bool {
     std::fs::write(file, entry).is_ok()
 }
 
+/// Whether an existing desktop entry is enabled. The desktop's own Startup
+/// Applications dialog edits this same file and turns an entry off by writing
+/// `Hidden=true` and `X-GNOME-Autostart-enabled=false`; per the XDG desktop
+/// entry spec an entry without `Hidden=true` is enabled. Returns `None` when
+/// the text has no `[Desktop Entry]` group, so a damaged file keeps the saved
+/// preference instead of guessing.
+pub fn entry_enabled(text: &str) -> Option<bool> {
+    let mut in_entry = false;
+    let mut saw_entry = false;
+    let mut hidden = None;
+    let mut gnome_enabled = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            saw_entry |= in_entry;
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "Hidden" => hidden = parse_bool(value.trim()),
+            "X-GNOME-Autostart-enabled" => gnome_enabled = parse_bool(value.trim()),
+            _ => {}
+        }
+    }
+    if !saw_entry {
+        return None;
+    }
+    // Hidden=true overrides the GNOME key (XDG spec), and GNOME writes
+    // X-GNOME-Autostart-enabled=false alongside it; either one disables.
+    Some(!(hidden == Some(true) || gnome_enabled == Some(false)))
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    if value.eq_ignore_ascii_case("true") || value == "1" {
+        Some(true)
+    } else if value.eq_ignore_ascii_case("false") || value == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The autostart state a launch should apply and whether the entry file needs
+/// writing, as `(enabled, write)`. When the file exists its state wins,
+/// because the desktop's Startup Applications dialog may have changed it
+/// since SauceFX last ran; a disabled entry is left untouched so the user's
+/// desktop choice sticks. Without a usable file the saved preference stands,
+/// and an enabled preference (re)writes the entry so a moved executable's
+/// Exec path heals.
+pub fn startup_plan(saved: bool, entry: Option<&str>) -> (bool, bool) {
+    match entry.and_then(entry_enabled) {
+        Some(enabled) => (enabled, enabled),
+        None => (saved, saved),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +248,65 @@ mod tests {
             dir.join("app-icon.png").display()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_entry_state_follows_hidden_and_the_gnome_key() {
+        // Our own writer produces an enabled entry.
+        assert_eq!(
+            entry_enabled(&autostart_entry(
+                "\"/opt/bin/SauceFX\" --autostart",
+                "saucefx"
+            )),
+            Some(true)
+        );
+        // GNOME Startup Applications turns an entry off with both keys.
+        let off = autostart_entry("\"/opt/bin/SauceFX\" --autostart", "saucefx").replace(
+            "X-GNOME-Autostart-enabled=true",
+            "X-GNOME-Autostart-enabled=false",
+        ) + "Hidden=true\n";
+        assert_eq!(entry_enabled(&off), Some(false));
+        // Either key alone marks it disabled.
+        assert_eq!(entry_enabled("[Desktop Entry]\nHidden=true\n"), Some(false));
+        assert_eq!(
+            entry_enabled("[Desktop Entry]\nX-GNOME-Autostart-enabled=false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            entry_enabled("[Desktop Entry]\nX-GNOME-Autostart-enabled=true\n"),
+            Some(true)
+        );
+        // Hidden=true wins even if the GNOME key still says true (XDG spec).
+        assert_eq!(
+            entry_enabled("[Desktop Entry]\nHidden=true\nX-GNOME-Autostart-enabled=true\n"),
+            Some(false)
+        );
+        // Keys outside [Desktop Entry] do not count, and a file without the
+        // group is unreadable; an entry with no state keys is enabled.
+        assert_eq!(entry_enabled("[Desktop Action other]\nHidden=true\n"), None);
+        assert_eq!(entry_enabled("not a desktop entry\n"), None);
+        assert_eq!(entry_enabled("[Desktop Entry]\nName=SauceFX\n"), Some(true));
+    }
+
+    #[test]
+    fn startup_plan_adopts_the_desktop_state_and_only_writes_when_enabled() {
+        let disabled = "[Desktop Entry]\nHidden=true\nX-GNOME-Autostart-enabled=false\n";
+        let enabled = "[Desktop Entry]\nX-GNOME-Autostart-enabled=true\n";
+        // The desktop turned the entry off while SauceFX's saved preference
+        // is on: adopt off and leave the desktop's file alone.
+        assert_eq!(startup_plan(true, Some(disabled)), (false, false));
+        // The desktop re-enabled it while the saved preference is off:
+        // adopt on and refresh the entry.
+        assert_eq!(startup_plan(false, Some(enabled)), (true, true));
+        // A normal enabled entry is refreshed so a moved executable's Exec
+        // path heals.
+        assert_eq!(startup_plan(true, Some(enabled)), (true, true));
+        // Missing or damaged files keep the saved preference.
+        assert_eq!(startup_plan(true, None), (true, true));
+        assert_eq!(startup_plan(false, None), (false, false));
+        assert_eq!(startup_plan(true, Some("garbage")), (true, true));
+        assert_eq!(startup_plan(false, Some("garbage")), (false, false));
+        assert_eq!(startup_plan(false, Some(disabled)), (false, false));
     }
 
     #[test]

@@ -47,6 +47,8 @@ export component AppWindow inherits Window {
     in property <string> eq-curve: "";
     in property <string> eq-curve-fill: "";
     in property <[string]> eq-labels: ["20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "16k", "20k"];
+    in property <[string]> eq-band-labels;
+    in property <[string]> eq-band-value-texts;
     in property <string> eq-readout: "";
     out property <string> focus-report:
         root.save-open ? save-dialog.report()
@@ -63,6 +65,14 @@ export component AppWindow inherits Window {
         if (root.settings-open) {
             root.settings-refocus = root.settings-refocus + 1;
         }
+    }
+
+    // Read the exact accessible name/value the EQ band FocusScopes expose.
+    public pure function eq-band-label(index: int) -> string {
+        return eq-panel.band-accessible-label(index);
+    }
+    public pure function eq-band-value-text(index: int) -> string {
+        return eq-panel.band-accessible-value(index);
     }
 
     changed settings-open => {
@@ -124,14 +134,20 @@ export component AppWindow inherits Window {
     out property <bool> preset-selector-focused: preset-selector.keyboard-focused;
     out property <bool> output-selector-focused: output-selector.keyboard-focused;
     out property <bool> power-focused: app-header.power-focused;
+    out property <bool> settings-focus-visible: app-header.settings-focus-visible;
+    out property <bool> eq-reset-focus-visible: eq-panel.reset-focus-visible;
+    out property <string> autostart-switch-label: settings-dialog.autostart-switch-label;
+    out property <bool> autostart-switch-checked: settings-dialog.autostart-switch-checked;
+    out property <bool> toast-polite-live: toast.polite-live;
     out property <float> settings-save-action-y: settings-dialog.save-action-y;
+    out property <float> eq-reset-x: eq-panel.reset-x;
+    out property <float> eq-reset-y: eq-panel.reset-y;
     out property <float> settings-update-action-y: settings-dialog.update-action-y;
 
     callback power-toggled();
     callback effect-changed(int, float);
     callback eq-band-changed(int, float);
     callback eq-reset();
-    callback reset-all();
     callback eq-band-reset(int);
     callback eq-band-stepped(int, int);
     callback eq-band-hovered(int);
@@ -266,7 +282,7 @@ export component AppWindow inherits Window {
                         border-width: 1px;
                         border-color: Palette.border;
 
-                        EqualizerPanel {
+                        eq-panel := EqualizerPanel {
                             // styles.css uses box-sizing: border-box, so the
                             // 1px panel border eats into the content box: the
                             // child starts at 1,1 and is 2px smaller. Without
@@ -286,8 +302,10 @@ export component AppWindow inherits Window {
                             enabled: root.power;
                             band-stepped(i, d) => { root.eq-band-stepped(i, d); }
                             band-reset(i) => { root.eq-band-reset(i); }
-                            reset-all => { root.reset-all(); }
+                            eq-reset => { root.eq-reset(); }
                             labels: root.eq-labels;
+                            band-labels: root.eq-band-labels;
+                            band-value-texts: root.eq-band-value-texts;
                             label-positions: root.eq-label-positions;
                             band-changed(i, g) => { root.eq-band-changed(i, g); }
                         }
@@ -570,7 +588,8 @@ export component AppWindow inherits Window {
             }
         }
 
-        if root.toast-visible : Toast {
+        toast := Toast {
+            visible: root.toast-visible;
             message: root.toast-message;
             y: parent.height - 54px;
             x: (parent.width - self.width) / 2;
@@ -640,7 +659,10 @@ export component AppWindow inherits Window {
 
             // Fixed action row pinned above the bottom edge: a deterministic
             // target for pointer users and the startup regression tests.
-            if root.boot-failed : Rectangle {
+            // Quit is offered while the retry budget is still running, so a
+            // deliberate Open is never stuck on the waiting card for ~58 s;
+            // Try again only appears once the budget is spent.
+            if root.boot-waiting || root.boot-failed : Rectangle {
                 y: parent.height - 84px;
                 height: 28px;
                 width: parent.width;
@@ -649,7 +671,7 @@ export component AppWindow inherits Window {
                     alignment: center;
                     spacing: 10px;
 
-                    Rectangle {
+                    if root.boot-failed : Rectangle {
                         width: 108px;
                         height: 28px;
                         border-radius: 6px;

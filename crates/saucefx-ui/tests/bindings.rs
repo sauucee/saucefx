@@ -7,8 +7,8 @@ use std::rc::Rc;
 use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT};
 use saucefx_ui::binding::{
     ACCENT_ROSE, EditOutcome, FACTORY_PRESET_COUNT, PresetFixture, SPECTRUM_BANDS,
-    SPECTRUM_HISTORY, SPECTRUM_SLOTS, SpectrumHistory, UiBinding, argb_to_color, color_to_argb,
-    eq_curve_commands, eq_curve_fill_commands, factory_fixtures, format_gain,
+    SPECTRUM_HISTORY, SPECTRUM_SLOTS, SpectrumHistory, TOAST_DURATION_MS, UiBinding, argb_to_color,
+    color_to_argb, eq_curve_commands, eq_curve_fill_commands, factory_fixtures, format_gain,
 };
 
 const BLUE: u32 = 0xff3b82f6;
@@ -89,7 +89,7 @@ fn power_off_blocks_preset_effect_eq_and_reset_but_not_output_or_settings() {
     assert_eq!(
         binding.effects()[1],
         5.0,
-        "Reset All cannot rewrite a paused rack"
+        "the resets cannot rewrite a paused rack"
     );
     assert_eq!(binding.eq_gains()[2], 6.0);
 
@@ -614,6 +614,66 @@ fn save_dialog_validates_names_and_suggests_the_reference_title() {
 }
 
 #[test]
+fn save_dialog_refreshes_the_suggestion_from_both_entry_points() {
+    let mut binding = UiBinding::default();
+    // Settings → Save preset opens with the reference suggestion.
+    binding.open_save();
+    assert_eq!(binding.save_name(), "Default Custom");
+
+    // Cancelling drops the unfinished name instead of keeping it for the
+    // next open: the reference resets `name` to `suggestion` on every open.
+    binding.set_save_name("oldname");
+    binding.close_save();
+    assert_eq!(binding.save_name(), "", "cancel drops the unfinished name");
+
+    // Switch to General, then open the preset menu's "Save current…" row.
+    assert!(binding.choose_preset(2));
+    assert_eq!(binding.preset_name(), "General");
+    let last = binding.preset_rows().len() - 1;
+    assert!(binding.choose_preset(last));
+    assert!(binding.save_open());
+    assert_eq!(
+        binding.save_name(),
+        "General Custom",
+        "the menu path suggests the selected preset, not the cancelled name"
+    );
+    assert!(binding.save_valid(), "a suggestion is always a valid name");
+    assert!(
+        !binding.preset_menu_open(),
+        "picking the action row closes the preset menu"
+    );
+}
+
+#[test]
+fn catalog_groups_by_fixture_flag_when_handed_a_combined_scan_list() {
+    let mut binding = UiBinding::default();
+    let factory = PresetFixture::flat("Default", true);
+    let mut user = PresetFixture::flat("Evening listen", false);
+    user.path = "/home/u/.local/share/saucefx/presets/Evening listen.fac".into();
+
+    // The host scans factory and user directories into one list with a flag
+    // per fixture; the catalog must group by that flag, not by argument.
+    binding.install_catalog(vec![factory, user], Vec::new(), Vec::new(), 1);
+
+    let rows = binding.preset_rows();
+    let factory_i = rows.iter().position(|row| row.label == "Default").unwrap();
+    let custom_i = rows
+        .iter()
+        .position(|row| row.is_group && row.label == "CUSTOM")
+        .unwrap();
+    let user_i = rows
+        .iter()
+        .position(|row| row.label == "Evening listen")
+        .unwrap();
+    assert!(factory_i < custom_i && custom_i < user_i);
+    assert_eq!(rows[factory_i].detail, "");
+    assert_eq!(rows[user_i].detail, "Custom");
+    assert!(rows.last().unwrap().label.starts_with("Save current"));
+    assert!(binding.choose_preset(user_i));
+    assert_eq!(binding.preset_name(), "Evening listen");
+}
+
+#[test]
 fn apply_saved_preset_installs_selects_and_closes_the_layers() {
     let mut binding = UiBinding::default();
     binding.open_save();
@@ -811,13 +871,33 @@ fn choosing_a_factory_preset_applies_its_values_and_moves_the_baseline() {
         "the baseline was captured"
     );
 
-    binding.set_effect(0, 9.5);
+    binding.set_effect(0, 9.5); // the view's 1.0 step rounds to 10
+    binding.set_eq_gain(4, 7.0);
+    let edited_rack = binding.effects();
+    assert_ne!(edited_rack[0], chosen.effects[0]);
     assert!(binding.edited());
-    binding.reset_all();
+    // The Equalizer panel's reset icon ("Reset equalizer" in the reference)
+    // restores the bands only; the effect rack keeps its edit.
+    binding.reset_eq();
+    assert_eq!(
+        binding.eq_gains(),
+        chosen.eq,
+        "Reset equalizer restores the preset's bands"
+    );
+    assert_eq!(
+        binding.effects(),
+        edited_rack,
+        "the effect rack is not part of Reset equalizer"
+    );
+    assert!(
+        binding.edited(),
+        "the effect edit still marks the sound edited"
+    );
+    assert_eq!(binding.reset_effect(0), EditOutcome::Applied);
     assert_eq!(
         binding.effects(),
         chosen.effects,
-        "Reset All restores that preset"
+        "resetting the effect restores the rack"
     );
     assert!(!binding.edited(), "and it is not called Flat");
 }
@@ -874,17 +954,27 @@ fn power_off_blocks_the_preset_menu_and_flat_reset_visibly() {
     let mut binding = UiBinding::default();
     binding.choose_preset(4);
     let baseline = binding.effects();
+    let eq_baseline = binding.eq_gains();
     binding.set_effect(1, 8.0);
+    binding.set_eq_gain(1, 6.0);
     binding.toggle_power();
-    binding.reset_all();
+    binding.reset_effects();
+    binding.reset_eq();
     assert_eq!(
         binding.effects()[1],
         8.0,
-        "Reset All is disabled while processing is off, so the edit stays"
+        "effect reset is disabled while processing is off, so the edit stays"
+    );
+    assert_eq!(
+        binding.eq_gains()[1],
+        6.0,
+        "the Equalizer reset icon is disabled while processing is off too"
     );
     binding.toggle_power();
-    binding.reset_all();
+    binding.reset_effects();
+    binding.reset_eq();
     assert_eq!(binding.effects(), baseline);
+    assert_eq!(binding.eq_gains(), eq_baseline);
 }
 
 #[test]
@@ -1137,6 +1227,47 @@ fn engine_sink_forwards_applied_changes_and_real_preset_paths() {
 }
 
 #[test]
+fn equalizer_reset_forwards_bands_only_and_the_rack_keeps_its_own_reset() {
+    let engine = Rc::new(RefCell::new(MockEngine::default()));
+    let mut binding = UiBinding::default();
+    binding.set_engine(Rc::clone(&engine) as Rc<RefCell<dyn saucefx_ui::binding::Engine>>);
+    assert_eq!(binding.set_effect(0, 9.0), EditOutcome::Applied);
+    assert_eq!(binding.set_eq_gain(2, 7.0), EditOutcome::Applied);
+    engine.borrow_mut().effects.clear();
+    engine.borrow_mut().eq.clear();
+
+    // The Equalizer panel's reset icon reaches the engine as the 31 gains and
+    // never as effect changes (reference App.tsx handleEqResetAll -> eq-reset).
+    binding.reset_eq();
+    assert!(
+        engine.borrow().effects.is_empty(),
+        "Reset equalizer must not touch the effect rack"
+    );
+    let batch = engine.borrow().eq.clone();
+    assert_eq!(batch.len(), BAND_COUNT);
+    assert_eq!(
+        batch[2],
+        (2, 0.0),
+        "the edited band returns to its baseline"
+    );
+    assert_eq!(batch[0], (0, 0.0), "every band is sent, in index order");
+    assert_eq!(binding.effects()[0], 9.0, "the rack keeps its edit");
+    assert_eq!(binding.eq_gains()[2], 0.0);
+
+    // The rack reset is its own path and never sends band values.
+    engine.borrow_mut().effects.clear();
+    engine.borrow_mut().eq.clear();
+    binding.reset_effects();
+    assert!(
+        engine.borrow().eq.is_empty(),
+        "the rack reset must not send band changes"
+    );
+    assert_eq!(engine.borrow().effects.len(), EFFECT_COUNT);
+    assert_eq!(engine.borrow().effects[0], (0, 0.0));
+    assert_eq!(binding.effects()[0], 0.0);
+}
+
+#[test]
 fn output_refresh_tracks_devices_without_reapplying_audio() {
     use saucefx_ui::binding::MenuRow;
 
@@ -1362,7 +1493,7 @@ fn captured_eq_gains_keep_fractional_decibels_before_becoming_baseline() {
         assert!(!binding.edited(), "reset restores the exact baseline");
     }
 
-    // Full Reset All restores the same fractional values.
+    // Reset equalizer restores the same fractional values.
     binding.set_eq_gain(0, 9.0);
     binding.set_eq_gain(30, -9.0);
     assert!(binding.edited());
@@ -1424,9 +1555,9 @@ fn choosing_a_preset_with_fractional_gains_does_not_snap_them() {
     assert_eq!(binding.eq_gains()[2], 1.2);
     assert!(!binding.edited());
 
-    // Reset All keeps the fractional preset as the baseline.
+    // Reset equalizer keeps the fractional preset as the baseline.
     binding.set_eq_gain(3, 5.0);
-    binding.reset_all();
+    binding.reset_eq();
     assert_eq!(binding.eq_gains(), expected);
     assert!(!binding.edited());
 }
@@ -1497,4 +1628,148 @@ fn first_launch_loads_the_selected_preset_into_the_engine() {
     binding.toggle_power();
     assert!(!binding.load_selected_preset());
     assert_eq!(engine.borrow().loaded.len(), 1, "no second engine load");
+}
+
+#[test]
+fn toast_disappears_after_the_reference_2800ms_window() {
+    // App.tsx clears a toast 2800 ms after it appears. The native UI used to
+    // keep it forever, so an old "Saved preset" pill sat on screen until the
+    // next action replaced it.
+    let mut binding = UiBinding::default();
+    binding.show_toast_at("Saved preset \"Evening listen\".", 1_000);
+    assert_eq!(
+        binding.toast(),
+        Some("Saved preset \"Evening listen\"."),
+        "the toast shows immediately"
+    );
+
+    // Still up just before the window ends.
+    assert!(
+        !binding.expire_toast(1_000 + TOAST_DURATION_MS - 1),
+        "the toast is still showing before 2800 ms"
+    );
+    assert!(binding.toast().is_some());
+
+    // Gone exactly at the boundary, and the second check is a no-op.
+    assert!(
+        binding.expire_toast(1_000 + TOAST_DURATION_MS),
+        "the toast expires at 2800 ms"
+    );
+    assert_eq!(binding.toast(), None);
+    assert!(
+        !binding.expire_toast(1_000 + TOAST_DURATION_MS + 5_000),
+        "an expired toast reports nothing to redraw"
+    );
+}
+
+#[test]
+fn a_newer_toast_restarts_the_window_instead_of_inheriting_the_old_deadline() {
+    let mut binding = UiBinding::default();
+    binding.show_toast_at("Could not update the login item.", 1_000);
+    // A later action posts a new message 2 s in.
+    binding.show_toast_at("Imported 2 presets", 3_000);
+    assert!(
+        !binding.expire_toast(1_000 + TOAST_DURATION_MS),
+        "the new toast outlives the old deadline"
+    );
+    assert_eq!(binding.toast(), Some("Imported 2 presets"));
+    assert!(binding.expire_toast(3_000 + TOAST_DURATION_MS));
+    assert_eq!(binding.toast(), None);
+}
+
+#[test]
+fn every_preview_toast_gets_a_deadline() {
+    // The placeholder actions used to assign the field directly, which would
+    // leave a toast with no timestamp and never expire it.
+    let cases: [fn(&mut UiBinding); 3] = [
+        UiBinding::import_presets,
+        UiBinding::export_presets,
+        UiBinding::quit_requested,
+    ];
+    for action in cases {
+        let mut binding = UiBinding::default();
+        action(&mut binding);
+        let message = binding.toast().map(str::to_owned).expect("a toast");
+        assert!(
+            binding.expire_toast(u64::MAX),
+            "the toast from {message:?} must be expirable"
+        );
+        assert_eq!(binding.toast(), None);
+    }
+}
+
+#[test]
+fn clearing_a_toast_leaves_no_stale_deadline() {
+    let mut binding = UiBinding::default();
+    binding.show_toast_at("Could not save preset \"X\".", 500);
+    binding.clear_toast();
+    assert!(!binding.expire_toast(u64::MAX), "nothing left to expire");
+    assert_eq!(binding.toast(), None);
+
+    // A toast posted after a clear starts a fresh window.
+    binding.show_toast_at("Saved preset \"Y\".", 10_000);
+    assert!(!binding.expire_toast(10_000 + TOAST_DURATION_MS - 1));
+    assert_eq!(binding.toast(), Some("Saved preset \"Y\"."));
+}
+
+#[test]
+fn audio_connected_false_shows_reconnecting_detail() {
+    let mut binding = UiBinding::default();
+    assert!(binding.audio_connected());
+    assert_eq!(
+        binding.output_detail(),
+        "Chooses a connected headset or speakers",
+        "the caption shows the selected row's own detail like the reference"
+    );
+
+    binding.set_audio_connected(false);
+    assert!(!binding.audio_connected());
+    assert_eq!(
+        binding.output_detail(),
+        "Reconnecting to audio…",
+        "an audio-server restart is a visible state, not a silent gap"
+    );
+
+    binding.set_audio_connected(true);
+    assert_eq!(
+        binding.output_detail(),
+        "Chooses a connected headset or speakers"
+    );
+
+    assert!(binding.choose_output(5));
+    assert_eq!(binding.output_name(), "Direct playback");
+    assert_eq!(
+        binding.output_detail(),
+        "Use system output without SauceFX",
+        "direct playback uses the reference copy, not a hardcoded hint"
+    );
+    binding.set_audio_connected(false);
+    assert_eq!(
+        binding.output_detail(),
+        "Reconnecting to audio…",
+        "the reconnect note outranks the direct-playback detail"
+    );
+}
+
+#[test]
+fn refresh_with_no_outputs_keeps_preferred_choice() {
+    // While the audio server is away the host reports no available outputs.
+    // The user's chosen device must survive as a disabled row instead of
+    // collapsing the menu back to a placeholder.
+    let mut binding = UiBinding::default();
+    binding.restore_output("bluez_output.x", "headset-port", true);
+    assert!(binding.refresh_outputs(Vec::new()));
+
+    let selected = binding.selected_output();
+    let row = &binding.output_rows()[selected];
+    assert_eq!(binding.output_name(), "bluez_output.x");
+    assert_eq!(row.output_name, "bluez_output.x");
+    assert_eq!(row.output_port, "headset-port");
+    assert!(row.disabled, "the unreachable device is shown disabled");
+    assert_eq!(row.detail, "Disconnected");
+    assert_eq!(
+        binding.state().output().preferred_name,
+        "bluez_output.x",
+        "the preference itself is untouched"
+    );
 }

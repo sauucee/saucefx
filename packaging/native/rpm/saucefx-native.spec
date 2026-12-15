@@ -1,5 +1,5 @@
 Name:           saucefx
-Version:        0.3.7
+Version:        0.3.8
 Release:        1%{?dist}
 Summary:        Sound EQ and audio enhancement for Linux (native Rust/Slint UI)
 License:        AGPL-3.0-or-later
@@ -53,6 +53,12 @@ appstreamcli validate --no-net \
 %license LICENSE assets/Fonts/OFL.txt
 
 %changelog
+* Wed Dec 16 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.8-1
+- Recover audio automatically after a sound-service restart, honour Quit while
+  the engine starts, keep a desktop-disabled login item disabled, fix preset
+  save/grouping and path handling, verify the update source before saying up
+  to date, and complete the accessibility and keyboard navigation round.
+
 * Sun Nov 30 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.7-1
 - Complete the 0.3.6 audit fixes: safe preset save/export/import, first-listen
   routing guide, accessibility bridge, compact-screen layout, startup audio

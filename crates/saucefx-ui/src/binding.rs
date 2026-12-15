@@ -137,6 +137,14 @@ pub const SPECTRUM_IDLE_ALPHA: f32 = 0.78;
 /// Activity window in milliseconds (`Spectrum.tsx` live check).
 pub const SPECTRUM_ACTIVE_MS: u64 = 1200;
 
+/// How long a toast stays up. `App.tsx` clears it after 2800 ms; the same
+/// window here keeps the native UI's messages from outliving their action.
+pub const TOAST_DURATION_MS: u64 = 2800;
+
+/// How often the toast's window is checked. Short enough that the pill leaves
+/// on time, long enough to stay idle between messages.
+pub const TOAST_CHECK_INTERVAL_MS: u64 = 100;
+
 /// The Rose accent App.tsx falls back to when custom accents are off/invalid.
 pub const ACCENT_ROSE: u32 = 0xffff_2e57;
 
@@ -341,18 +349,27 @@ pub struct SceneCatalog {
 
 impl SceneCatalog {
     fn build(factory: &[PresetFixture], saved: &[PresetFixture]) -> Self {
+        // The per-fixture flag is authoritative: the host scans factory and
+        // user directories into one list, and preview saves carry
+        // `factory: false`. Grouping by the flag keeps the CUSTOM group
+        // correct no matter which argument a fixture arrived in.
+        let (factory_items, custom_items): (Vec<_>, Vec<_>) = factory
+            .iter()
+            .chain(saved.iter())
+            .cloned()
+            .partition(|fixture| fixture.factory);
         let mut presets = vec![MenuRow::group("FACTORY")];
         let mut preset_values: Vec<Option<PresetFixture>> = vec![None];
-        for fixture in factory {
+        for fixture in factory_items {
             presets.push(MenuRow::entry(&fixture.label, ""));
-            preset_values.push(Some(fixture.clone()));
+            preset_values.push(Some(fixture));
         }
-        if !saved.is_empty() {
+        if !custom_items.is_empty() {
             presets.push(MenuRow::group("CUSTOM"));
             preset_values.push(None);
-            for fixture in saved {
+            for fixture in custom_items {
                 presets.push(MenuRow::entry(&fixture.label, "Custom"));
-                preset_values.push(Some(fixture.clone()));
+                preset_values.push(Some(fixture));
             }
         }
         presets.push(MenuRow::entry("Save current\u{2026}", ""));
@@ -506,7 +523,16 @@ pub struct UiBinding {
     save_open: bool,
     save_name: String,
     active_eq_band: Option<usize>,
+    /// Host-reported audio link state: false while the engine rebuilds its
+    /// session after an audio-server restart (fxpw_is_connected).
+    audio_connected: bool,
     toast: Option<String>,
+    /// When the showing toast was posted (0 = nothing showing). Used to expire
+    /// it after [`TOAST_DURATION_MS`], like the reference's 2800 ms timer.
+    toast_since_ms: u64,
+    /// The repeating timer that expires the toast. Held here because Slint
+    /// stops a timer whose handle is dropped. `Rc` keeps `UiBinding: Clone`.
+    toast_timer: RefCell<Option<Rc<slint::Timer>>>,
     /// Real engine sink, when the host installed one.
     engine: Option<Rc<RefCell<dyn Engine>>>,
     /// Last (rows, selection) pushed into each menu model, so sync() does
@@ -518,19 +544,7 @@ pub struct UiBinding {
 }
 
 /// The host's rescans return factory and user files in one list with a
-/// `factory` flag per fixture. Split it for the catalog — user presets also
-/// include the preview's in-memory saves — so the CUSTOM group survives the
-/// Save and Import rebuilds instead of relisting everything under FACTORY.
-fn split_by_factory(
-    fixtures: Vec<PresetFixture>,
-    saved_presets: &[PresetFixture],
-) -> (Vec<PresetFixture>, Vec<PresetFixture>) {
-    let (factory, mut saved): (Vec<_>, Vec<_>) =
-        fixtures.into_iter().partition(|fixture| fixture.factory);
-    saved.extend(saved_presets.iter().cloned());
-    (factory, saved)
-}
-
+/// `factory` flag per fixture; `SceneCatalog::build` groups by that flag.
 impl Default for UiBinding {
     fn default() -> Self {
         Self::new()
@@ -560,7 +574,10 @@ impl UiBinding {
             save_open: false,
             save_name: String::new(),
             active_eq_band: None,
+            audio_connected: true,
             toast: None,
+            toast_since_ms: 0,
+            toast_timer: RefCell::new(None),
             engine: None,
             menu_cache_preset: RefCell::new((Vec::new(), 0)),
             menu_cache_output: RefCell::new((Vec::new(), 0)),
@@ -573,17 +590,17 @@ impl UiBinding {
         self.engine = Some(engine);
     }
 
-    /// Replace the synthetic catalog with real preset/output rows. `factory`
-    /// carries the .fac library fixtures (real paths, zeroed values — the
-    /// engine loads them on selection); `outputs` are engine-provided rows.
+    /// Replace the synthetic catalog with real preset/output rows. `fixtures`
+    /// carries every scanned .fac fixture; each fixture's `factory` flag picks
+    /// FACTORY vs CUSTOM. `saved` carries preview-only in-memory saves.
     pub fn install_catalog(
         &mut self,
-        factory: Vec<PresetFixture>,
+        fixtures: Vec<PresetFixture>,
         saved: Vec<PresetFixture>,
         outputs: Vec<MenuRow>,
         selected_output: usize,
     ) {
-        self.catalog = SceneCatalog::build(&factory, &saved);
+        self.catalog = SceneCatalog::build(&fixtures, &saved);
         self.catalog.outputs = outputs;
         self.selected_preset = 1;
         self.selected_output = selected_output;
@@ -881,7 +898,9 @@ impl UiBinding {
         }
     }
 
-    /// Restore every EQ band to the applied baseline.
+    /// Restore every EQ band to the applied baseline. This is the Equalizer
+    /// panel's reset icon ("Reset equalizer" in the reference); the effect
+    /// rack is a separate control and keeps its edits.
     pub fn reset_eq(&mut self) {
         if !self.state.power() {
             return;
@@ -949,21 +968,39 @@ impl UiBinding {
         }
     }
 
-    /// Reset All: every effect and band returns to the applied baseline.
-    pub fn reset_all(&mut self) {
-        if !self.state.power() {
-            return;
-        }
-        self.reset_effects();
-        self.reset_eq();
-    }
-
     /// Currently selected output caption.
     pub fn output_name(&self) -> &str {
         self.catalog
             .outputs
             .get(self.selected_output)
             .map_or("Test speakers", |row| row.label.as_str())
+    }
+
+    /// Host-reported link state: false while the engine reconnects after an
+    /// audio-server restart. The chosen device is never dropped; only the
+    /// caption changes until the engine is back.
+    pub fn set_audio_connected(&mut self, connected: bool) {
+        self.audio_connected = connected;
+    }
+
+    /// True while the engine is attached to its virtual sink.
+    pub fn audio_connected(&self) -> bool {
+        self.audio_connected
+    }
+
+    /// Detail line under the output caption: the selected row's own detail
+    /// (reference `outputDisplay`), or the reconnect notice while the engine
+    /// rebuilds its session after an audio-server restart.
+    pub fn output_detail(&self) -> String {
+        if !self.audio_connected {
+            return "Reconnecting to audio…".to_string();
+        }
+        self.catalog
+            .outputs
+            .get(self.selected_output)
+            .map(|row| row.detail.clone())
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or_else(|| "Audio output".to_string())
     }
 
     /// Open a dropdown, closing the other one.
@@ -1011,9 +1048,13 @@ impl UiBinding {
         }
         // Group and disabled rows are already rejected. The sole action row
         // has no fixture; neither its caption nor a user's label is an ID.
+        // The action row opens the save layer through the same path as the
+        // Settings button: `open_save` refreshes the suggested name from the
+        // currently selected preset, so a name typed and cancelled earlier
+        // cannot leak back in.
         if matches!(self.catalog.preset_values.get(index), Some(None)) {
-            self.save_open = true;
             self.preset_open = false;
+            self.open_save();
             return true;
         }
         let Some(Some(fixture)) = self.catalog.preset_values.get(index) else {
@@ -1030,6 +1071,7 @@ impl UiBinding {
             }
             self.selected_preset = index;
             self.preset_open = false;
+            self.refresh_save_name_if_open();
             return true;
         }
         let effects = fixture.effects;
@@ -1039,6 +1081,7 @@ impl UiBinding {
         }
         self.selected_preset = index;
         self.preset_open = false;
+        self.refresh_save_name_if_open();
         true
     }
 
@@ -1184,7 +1227,12 @@ impl UiBinding {
 
     /// The name `SavePresetDialog` suggests when it opens.
     pub fn save_suggestion(&self) -> String {
-        let base = format!("{} Custom", self.preset_name());
+        let preset = self.preset_name().trim();
+        let base = if preset.is_empty() {
+            "Custom".to_string()
+        } else {
+            format!("{preset} Custom")
+        };
         let names = self.existing_preset_names();
         if !names.iter().any(|name| name == &base) {
             return base;
@@ -1197,6 +1245,14 @@ impl UiBinding {
             counter += 1;
         }
         format!("{base} {counter}")
+    }
+
+    /// Keep an open Save dialog in step with the selected preset, like the
+    /// reference's `useEffect([open, suggestion])`.
+    fn refresh_save_name_if_open(&mut self) {
+        if self.save_open {
+            self.save_name = self.save_suggestion();
+        }
     }
 
     /// Every preset name the save dialog treats as taken.
@@ -1223,6 +1279,10 @@ impl UiBinding {
     /// Close the save dialog without saving.
     pub fn close_save(&mut self) {
         self.save_open = false;
+        // Drop the unfinished name: both entry points re-derive it on open
+        // (`SavePresetDialog`'s `useEffect(() => setName(suggestion), [open,
+        // suggestion])`), so a cancelled edit must not resurface later.
+        self.save_name.clear();
     }
 
     /// Current save-dialog name.
@@ -1269,9 +1329,10 @@ impl UiBinding {
             self.selected_preset = index;
         }
         self.save_open = false;
+        self.save_name.clear();
         // Opened from settings, a successful save closes both layers.
         self.settings_open = false;
-        self.toast = Some(format!(
+        self.show_toast(&format!(
             "Preset \u{201c}{name}\u{201d} saved (preview only)"
         ));
         true
@@ -1282,10 +1343,10 @@ impl UiBinding {
     /// path still exists.
     pub fn install_presets(&mut self, fixtures: Vec<PresetFixture>) {
         let selected = self.selected_preset_path().to_string();
-        let (factory, saved) = split_by_factory(fixtures, &self.saved_presets);
-        self.catalog = SceneCatalog::build(&factory, &saved);
+        self.catalog = SceneCatalog::build(&fixtures, &self.saved_presets);
         if let Some(index) = self.find_preset_by_path(&selected) {
             self.selected_preset = index;
+            self.refresh_save_name_if_open();
         }
     }
 
@@ -1326,20 +1387,44 @@ impl UiBinding {
     /// is selected, both layers close and the reference toast shows —
     /// without re-loading the file (the engine state IS the saved state).
     pub fn apply_saved_preset(&mut self, name: &str, path: &str, fixtures: Vec<PresetFixture>) {
-        let (factory, saved) = split_by_factory(fixtures, &self.saved_presets);
         self.state.mark_applied();
-        self.catalog = SceneCatalog::build(&factory, &saved);
+        self.catalog = SceneCatalog::build(&fixtures, &self.saved_presets);
         if let Some(index) = self.find_preset_by_path(path) {
             self.selected_preset = index;
         }
+        self.refresh_save_name_if_open();
         self.save_open = false;
+        self.save_name.clear();
         self.settings_open = false;
-        self.toast = Some(format!("Saved preset \"{name}\"."));
+        self.show_toast(&format!("Saved preset \"{name}\"."));
     }
 
     /// Push a toast from the host (save errors, status messages).
     pub fn show_toast(&mut self, message: &str) {
+        self.show_toast_at(message, now_ms());
+    }
+
+    /// Post a toast as if the clock read `now`. `show_toast` is the real entry
+    /// point; this exists so tests can drive expiry without sleeping.
+    pub fn show_toast_at(&mut self, message: &str, now: u64) {
         self.toast = Some(message.to_string());
+        self.toast_since_ms = now;
+    }
+
+    /// Drop the toast once its display window has elapsed, mirroring the
+    /// reference's 2800 ms timer (`App.tsx`: `setTimeout(() => setToast(null),
+    /// 2800)`). The host calls this from its UI timer; without it a toast from
+    /// an old action would sit on screen forever. Returns true when the toast
+    /// was dropped, so the caller knows to re-sync the window.
+    pub fn expire_toast(&mut self, now: u64) -> bool {
+        if self.toast.is_none() {
+            return false;
+        }
+        if now.saturating_sub(self.toast_since_ms) < TOAST_DURATION_MS {
+            return false;
+        }
+        self.clear_toast();
+        true
     }
 
     /// The current toast message, when one is showing.
@@ -1349,12 +1434,12 @@ impl UiBinding {
 
     /// Import is not wired in the preview: it explains itself in a toast.
     pub fn import_presets(&mut self) {
-        self.toast = Some("Preview only: preset import is not wired.".into());
+        self.show_toast("Preview only: preset import is not wired.");
     }
 
     /// Export is not wired in the preview: it explains itself in a toast.
     pub fn export_presets(&mut self) {
-        self.toast = Some("Preview only: preset export is not wired.".into());
+        self.show_toast("Preview only: preset export is not wired.");
     }
 
     /// The reference quits the app. The preview shows an explanatory toast and
@@ -1362,7 +1447,7 @@ impl UiBinding {
     /// `slint::quit_event_loop()` instead.
     pub fn quit_requested(&mut self) {
         self.settings_open = false;
-        self.toast = Some("Preview only: the real app quits from here.".into());
+        self.show_toast("Preview only: the real app quits from here.");
     }
 
     /// Index of the drawn accent in `ACCENTS`, or -1 for a custom colour.
@@ -1426,6 +1511,7 @@ impl UiBinding {
     /// Dismiss the toast.
     pub fn clear_toast(&mut self) {
         self.toast = None;
+        self.toast_since_ms = 0;
     }
 
     /// Current toast text, if any.
@@ -1596,6 +1682,29 @@ impl UiBinding {
         );
         let gains: [f32; BAND_COUNT] =
             std::array::from_fn(|index| self.state.eq_gain(index).unwrap_or(0.0));
+        // Equalizer.tsx exposes each band as `${formatFrequency(...)} band`
+        // with aria-value-text `${next} decibels`; Slint 1.18's accessible-value
+        // is a string, so the value text rides there.
+        window.set_eq_band_labels(
+            EQ_FREQUENCY_CAPTIONS
+                .iter()
+                .map(|label| (*label).into())
+                .collect::<Vec<slint::SharedString>>()
+                .as_slice()
+                .into(),
+        );
+        window.set_eq_band_value_texts(
+            gains
+                .iter()
+                .map(|gain| {
+                    // JS template `${-0}` renders "0", unlike Rust's "-0".
+                    let gain = if *gain == 0.0 { 0.0 } else { *gain };
+                    format!("{gain} decibels").into()
+                })
+                .collect::<Vec<slint::SharedString>>()
+                .as_slice()
+                .into(),
+        );
         window.set_eq_curve(
             eq_curve_commands(&gains, geometry::EQ_VIEW_WIDTH, geometry::EQ_VIEW_HEIGHT).into(),
         );
@@ -1633,14 +1742,7 @@ impl UiBinding {
             },
         );
         window.set_output_name(self.output_name().into());
-        window.set_output_detail(
-            if self.output_name() == "Direct playback" {
-                "For effects, choose Automatic"
-            } else {
-                "Audio output"
-            }
-            .into(),
-        );
+        window.set_output_detail(self.output_detail().into());
         // Menu models are pushed only when their content or selection
         // changed: the sync runs on every spectrum tick, and replacing the
         // model instance resets every open dropdown's repeater rows.
@@ -1742,7 +1844,6 @@ impl UiBinding {
         wire!(on_power_toggled, |s: &mut Self| s.toggle_power());
         wire!(on_settings_clicked, |s: &mut Self| s.open_settings());
         wire!(on_settings_closed, |s: &mut Self| s.close_settings());
-        wire!(on_reset_all, |s: &mut Self| s.reset_all());
         wire!(on_eq_reset, |s: &mut Self| s.reset_eq());
         wire!(on_preset_toggle, |s: &mut Self| s.toggle_preset_menu());
         wire!(on_output_toggle, |s: &mut Self| s.toggle_output_menu());
@@ -1997,6 +2098,36 @@ impl UiBinding {
                     state.sync(&window);
                 }
             });
+        }
+
+        // The toast is a transient acknowledgement: it must leave the screen
+        // on its own after TOAST_DURATION_MS, like the reference's
+        // `setTimeout(() => setToast(null), 2800)`. Owned here so every window
+        // (host session, preview, capture) shares the one behaviour. The timer
+        // lives in the binding (not a local) because Slint stops a timer whose
+        // handle drops at the end of this function.
+        {
+            // Weak on purpose: the binding *owns* the timer, so a strong Rc
+            // captured here would form a cycle that never frees.
+            let cell = Rc::downgrade(&binding);
+            let weak = window.as_weak();
+            let timer = slint::Timer::default();
+            timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(TOAST_CHECK_INTERVAL_MS),
+                move || {
+                    let Some(window) = weak.upgrade() else {
+                        return;
+                    };
+                    let Some(cell) = cell.upgrade() else {
+                        return;
+                    };
+                    if cell.borrow_mut().expire_toast(now_ms()) {
+                        cell.borrow().sync(&window);
+                    }
+                },
+            );
+            *binding.borrow().toast_timer.borrow_mut() = Some(Rc::new(timer));
         }
 
         binding.borrow().sync(window);

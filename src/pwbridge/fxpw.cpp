@@ -34,6 +34,7 @@
 #include <signal.h>
 #include <sys/types.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <atomic>
 #include <memory>
@@ -140,6 +141,13 @@ struct FXPW {
 	std::atomic<bool> failed{false};
 	char err_buf[128];
 
+	std::atomic<bool> connected{false};          /* capture attached to sink */
+	std::atomic<bool> stop_requested{false};     /* fxpw_stop() asked to exit */
+	std::atomic<bool> reconnect_requested{false};
+	struct spa_hook core_listener;
+	bool core_listener_added;
+	int reconnect_backoff_ms;                    /* loop thread only */
+
 	struct pw_stream *capture;
 	struct spa_hook capture_listener;
 	struct pw_stream *render;
@@ -214,19 +222,11 @@ static void log_info(FXPW *a, const char *fmt, ...)
 	va_end(ap);
 }
 
-/* pw_main_loop_quit is usable from any thread (the start timeout and
- * fxpw_stop run outside the worker), but the loop pointer is destroyed on
- * the worker after run() returns. Route every quit through the state mutex
- * so a quit can never observe the freed loop in the destroy-to-NULL window. */
-static void quit_loop(FXPW *a)
-{
-	std::lock_guard<std::mutex> lk(a->mtx);
-	if (a->loop != nullptr)
-		pw_main_loop_quit(a->loop);
-}
-
 static void set_error(FXPW *a, const char *msg)
 {
+	/* The loop pointer is destroyed on the worker after run() returns;
+	 * every quit takes the state mutex so it can never observe the freed
+	 * loop in the destroy-to-NULL window. */
 	{
 		std::lock_guard<std::mutex> lk(a->mtx);
 		a->failed = true;
@@ -238,6 +238,43 @@ static void set_error(FXPW *a, const char *msg)
 	}
 	log_info(a, "FATAL: %s", msg);
 	a->cv.notify_all();
+}
+
+/* A runtime loss: take the session down and let bridge_thread_main rebuild
+ * it. Never queried by the GUI thread; state/connected are what it reads. */
+static void request_reconnect(FXPW *a, const char *why)
+{
+	{
+		std::lock_guard<std::mutex> lk(a->mtx);
+		if (a->state == FXPW_STATE_RECONNECT)
+			return;
+		a->state = FXPW_STATE_RECONNECT;
+		a->connected.store(false, std::memory_order_release);
+		a->reconnect_requested.store(true, std::memory_order_release);
+		if (a->loop != nullptr)
+			pw_main_loop_quit(a->loop);
+	}
+	log_info(a, "audio connection lost (%s); reconnecting", why);
+}
+
+/* Before the pipeline ever ran this is a startup failure (fxpw_start
+ * returns NULL and the Rust side retries); afterwards it is transient. */
+static void bridge_failure(FXPW *a, const char *why)
+{
+	if (a->ready.load(std::memory_order_acquire))
+		request_reconnect(a, why);
+	else
+		set_error(a, why);
+}
+
+/* Waits up to ms unless fxpw_stop() is called. Returns false on stop. */
+static bool wait_unless_stopped(FXPW *a, double ms)
+{
+	std::unique_lock<std::mutex> lk(a->mtx);
+	a->cv.wait_for(lk, std::chrono::milliseconds((long)ms), [&] {
+		return a->stop_requested.load(std::memory_order_acquire);
+	});
+	return !a->stop_requested.load(std::memory_order_acquire);
 }
 
 /* ------------------------------------------------------------------ */
@@ -398,15 +435,19 @@ static void capture_state_changed(void *data, enum pw_stream_state,
 
 	/* A daemon restart kills the socket before any registry removal can
 	 * arrive, so the sink-lost guard never fires and the streams are the
-	 * only witness. Fail loudly like the sink-lost path: silently riding
-	 * the dead core would leave a running engine that captures nothing.
-	 * UNCONNECTED after startup covers the disconnect variants some
-	 * PipeWire versions report instead of ERROR. */
+	 * only witness. Take the session down and let the worker rebuild it:
+	 * silently riding the dead core would leave a running engine that
+	 * captures nothing. UNCONNECTED after startup covers the disconnect
+	 * variants some PipeWire versions report instead of ERROR. */
 	if (state == PW_STREAM_STATE_ERROR) {
-		set_error(a, error != nullptr ? error : "capture stream failed");
+		bridge_failure(a, error != nullptr ? error : "capture stream failed");
 	} else if (a->ready.load(std::memory_order_acquire) &&
 		   state == PW_STREAM_STATE_UNCONNECTED) {
-		set_error(a, "capture stream disconnected");
+		bridge_failure(a, "capture stream disconnected");
+	} else if (a->ready.load(std::memory_order_acquire) &&
+		   (state == PW_STREAM_STATE_PAUSED ||
+		    state == PW_STREAM_STATE_STREAMING)) {
+		a->connected.store(true, std::memory_order_release);
 	}
 }
 
@@ -443,7 +484,7 @@ static void capture_param_changed(void *data, uint32_t id, const struct spa_pod 
 	 * channel count. Fail loudly on anything the engine would process to
 	 * nothing instead of playing unprocessed audio. */
 	if (a->rate < 16000 || a->rate > 192000 || a->ch != 2) {
-		set_error(a, "unsupported capture format from the audio server");
+		bridge_failure(a, "unsupported capture format from the audio server");
 		return;
 	}
 	log_info(a, "capture negotiated: %d ch @ %d Hz, float32", a->ch, a->rate);
@@ -621,16 +662,32 @@ static void on_global_remove(void *data, uint32_t id)
 	FXPW *a = (FXPW *)data;
 
 	/* If our virtual sink dies out from under us (killed module, daemon
-	 * restart), bail loudly: silently riding the default-node capture
-	 * would turn into a self-feedback loop through the ALSA monitor. */
+	 * restart), rebuild the session: silently riding the default-node
+	 * capture would turn into a self-feedback loop through the ALSA
+	 * monitor. Alongside the sink, unload our own module first so the
+	 * respawn cannot stack a second one. */
 	if (a->sink_node_id != 0 && id == a->sink_node_id &&
-	    a->state != FXPW_STATE_ERROR) {
+	    a->state != FXPW_STATE_ERROR &&
+	    a->state != FXPW_STATE_RECONNECT) {
 		a->sink_node_id = 0;
-		set_error(a, "virtual sink disappeared (module killed?)");
+		bridge_failure(a, "virtual sink disappeared");
 		return;
 	}
 	a->output_nodes.erase(id);
 }
+
+/* A PipeWire (not just pipewire-pulse) restart can kill the core without
+ * any global_remove arriving; the core error is the only witness then. */
+static void core_error(void *data, uint32_t, int, int, const char *message)
+{
+	bridge_failure(static_cast<FXPW *>(data),
+		       message != nullptr ? message : "audio server error");
+}
+
+static const struct pw_core_events core_events = {
+	PW_VERSION_CORE_EVENTS,
+	.error = core_error,
+};
 
 static const struct pw_registry_events registry_events = {
 	PW_VERSION_REGISTRY_EVENTS,
@@ -809,8 +866,38 @@ static long unload_stale_sinks(const char *sink_name, const char *our_tag_unused
 	return reaped;
 }
 
+/* Remove a module carrying THIS instance's tag. unload_stale_sinks() skips
+ * rows whose owning process is alive, so it never removes our own module
+ * during a reconnect; without this a failed retry stacks a second sink. */
+static void unload_own_sink(FXPW *a)
+{
+	if (a->instance_tag[0] == '\0')
+		return;
+	FILE *p = popen("pactl list short modules", "r");
+	if (p == NULL)
+		return;
+	char line[1024];
+	while (fgets(line, sizeof(line), p)) {
+		if (strstr(line, "module-null-sink") == NULL ||
+		    strstr(line, a->instance_tag) == NULL)
+			continue;
+		long idx = strtol(line, NULL, 10);
+		if (idx <= 0)
+			continue;
+		char cmd[96];
+		snprintf(cmd, sizeof(cmd), "pactl unload-module %ld", idx);
+		if (system(cmd) == 0) {
+			log_info(a, "unloaded own sink module %ld", idx);
+			if (a->module_index == idx)
+				a->module_index = 0;
+		}
+	}
+	pclose(p);
+}
+
 static int spawn_null_sink(FXPW *a)
 {
+	unload_own_sink(a);
 	unload_stale_sinks(a->sink_name, a->instance_tag);
 
 	char cmd[512];
@@ -999,7 +1086,9 @@ static void connect_streams(FXPW *a)
 	a->capture = pw_stream_new(a->core, "SauceFX - capture", pc);
 
 	if (a->capture == NULL) {
-		set_error(a, "pw_stream_new failed");
+		/* Fatal at startup; during a reconnect the server may still be
+		 * coming up, so let the supervisor retry with backoff. */
+		bridge_failure(a, "pw_stream_new failed");
 		return;
 	}
 
@@ -1011,7 +1100,7 @@ static void connect_streams(FXPW *a)
 						     PW_STREAM_FLAG_MAP_BUFFERS |
 						     PW_STREAM_FLAG_RT_PROCESS),
 			      params, 1) < 0) {
-		set_error(a, "capture pw_stream_connect failed");
+		bridge_failure(a, "capture pw_stream_connect failed");
 		return;
 	}
 
@@ -1030,7 +1119,10 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 			a->state = FXPW_STATE_CONNECT;
 			connect_streams(a);
 		} else if (a->clock_ms > 5000.0) {
-			set_error(a, "virtual sink node never appeared");
+			/* Fatal before the pipeline ever ran; during a reconnect the
+			 * respawned node can lose the race with a still-starting
+			 * audio server, so that case retries with backoff instead. */
+			bridge_failure(a, "virtual sink node never appeared");
 		}
 		break;
 
@@ -1040,6 +1132,18 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 		if (a->rate > 0 || a->clock_ms > 2000.0) {
 			a->state = FXPW_STATE_RUN;
 			a->stats_ms = a->clock_ms;
+			/* A session that reaches RUN clears the reconnect backoff:
+			 * the next loss should recover quickly, not at the cap. */
+			a->reconnect_backoff_ms = 500;
+			/* The stream may already have gone PAUSED/STREAMING before
+			 * `ready` was raised (state_changed is gated on ready), and
+			 * no further state change would ever report it. */
+			if (a->capture != nullptr) {
+				enum pw_stream_state st = pw_stream_get_state(a->capture, NULL);
+				if (st == PW_STREAM_STATE_PAUSED ||
+				    st == PW_STREAM_STATE_STREAMING)
+					a->connected.store(true, std::memory_order_release);
+			}
 			{
 				std::lock_guard<std::mutex> lk(a->mtx);
 				a->ready = true;
@@ -1073,47 +1177,8 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 
 	/* ------------------------------------------------------------------ */
 
-static void bridge_thread_main(FXPW *a)
+static void session_teardown(FXPW *a)
 {
-	pw_init(NULL, NULL);
-
-	a->loop = pw_main_loop_new(NULL);
-	a->ctx = pw_context_new(pw_main_loop_get_loop(a->loop), NULL, 0);
-	if (a->ctx == NULL) {
-		set_error(a, "pw_context_new failed");
-		pw_deinit();
-		return;
-	}
-
-	a->core = pw_context_connect(a->ctx, NULL, 0);
-	if (a->core == NULL) {
-		set_error(a, "cannot connect to PipeWire core");
-		goto out;
-	}
-
-	a->registry = pw_core_get_registry(a->core, PW_VERSION_REGISTRY, 0);
-	spa_zero(a->registry_listener);
-	pw_registry_add_listener(a->registry, &a->registry_listener, &registry_events, a);
-
-	/* registry global events only dispatch inside the loop, so the whole
-	 * bring-up runs as a state machine on this timer (100 ms ticks). */
-	a->timer = pw_loop_add_timer(pw_main_loop_get_loop(a->loop),
-				     [](void *data, uint64_t expirations) {
-					     timer_tick((FXPW *)data, expirations);
-				     }, a);
-	struct timespec iv;
-	iv.tv_sec = 0;
-	iv.tv_nsec = 100 * 1000 * 1000;
-	pw_loop_update_timer(pw_main_loop_get_loop(a->loop), a->timer, &iv, &iv, false);
-
-	log_info(a, "waiting for the '%s' node...", a->sink_name);
-
-	pw_main_loop_run(a->loop);
-
-	if (!a->failed && !a->ready)
-		set_error(a, "pipeline stopped before running");
-
-out:
 	disconnect_render(a);
 	if (a->capture) {
 		pw_stream_set_active(a->capture, false);
@@ -1126,6 +1191,10 @@ out:
 		a->registry = NULL;
 	}
 	if (a->core) {
+		if (a->core_listener_added) {
+			spa_hook_remove(&a->core_listener);
+			a->core_listener_added = false;
+		}
 		pw_core_disconnect(a->core);
 		a->core = NULL;
 	}
@@ -1138,6 +1207,91 @@ out:
 		pw_main_loop_destroy(a->loop);
 		a->loop = NULL;
 	}
+	/* Per-session graph state; preferences, DSP and power stay intact. */
+	a->sink_node_id = 0;
+	a->render_node_id = 0;
+	a->render_failed = false;
+	a->output_nodes.clear();
+	a->rate = 0;
+	a->ch = 0;
+	a->has_render.store(false, std::memory_order_release);
+	a->render_rate_match.store(nullptr, std::memory_order_release);
+	a->render_position.store(nullptr, std::memory_order_release);
+	a->route_retry_ms = 0.0;
+	a->port_retry_ms = 0.0;
+	a->render_retry_ms = 0.0;
+	a->clock_ms = 0.0;
+	a->timer = NULL; /* destroyed with the loop */
+	a->connected.store(false, std::memory_order_release);
+}
+
+static void bridge_thread_main(FXPW *a)
+{
+	pw_init(NULL, NULL);
+	a->reconnect_backoff_ms = 500;
+
+	for (;;) {
+		a->reconnect_requested.store(false, std::memory_order_release);
+		if (a->state != FXPW_STATE_ERROR)
+			a->state = FXPW_STATE_WAIT;
+
+		a->loop = pw_main_loop_new(NULL);
+		a->ctx = pw_context_new(pw_main_loop_get_loop(a->loop), NULL, 0);
+		if (a->ctx == NULL) {
+			bridge_failure(a, "pw_context_new failed");
+		} else if ((a->core = pw_context_connect(a->ctx, NULL, 0)) == NULL) {
+			bridge_failure(a, "cannot connect to PipeWire core");
+		} else {
+			a->registry = pw_core_get_registry(a->core, PW_VERSION_REGISTRY, 0);
+			spa_zero(a->registry_listener);
+			pw_registry_add_listener(a->registry, &a->registry_listener,
+						 &registry_events, a);
+			spa_zero(a->core_listener);
+			pw_core_add_listener(a->core, &a->core_listener, &core_events, a);
+			a->core_listener_added = true;
+
+			/* registry global events only dispatch inside the loop, so
+			 * the whole bring-up runs as a state machine on this timer
+			 * (100 ms ticks). */
+			a->timer = pw_loop_add_timer(pw_main_loop_get_loop(a->loop),
+						     [](void *data, uint64_t expirations) {
+							     timer_tick((FXPW *)data, expirations);
+						     }, a);
+			struct timespec iv;
+			iv.tv_sec = 0;
+			iv.tv_nsec = 100 * 1000 * 1000;
+			pw_loop_update_timer(pw_main_loop_get_loop(a->loop), a->timer,
+					     &iv, &iv, false);
+
+			log_info(a, "waiting for the '%s' node...", a->sink_name);
+
+			pw_main_loop_run(a->loop);
+		}
+
+		if (!a->failed && !a->ready)
+			set_error(a, "pipeline stopped before running");
+
+		session_teardown(a);
+
+		if (a->failed ||
+		    a->stop_requested.load(std::memory_order_acquire) ||
+		    !a->reconnect_requested.load(std::memory_order_acquire))
+			break;
+
+		/* Reconnect: wait out the backoff, then make sure exactly one
+		 * sink of ours exists before the next session looks for it. */
+		for (;;) {
+			if (!wait_unless_stopped(a, a->reconnect_backoff_ms))
+				break;
+			if (spawn_null_sink(a) == 0)
+				break;
+			log_info(a, "virtual sink respawn failed; retrying");
+			if (a->reconnect_backoff_ms < 4000)
+				a->reconnect_backoff_ms *= 2;
+		}
+		if (a->stop_requested.load(std::memory_order_acquire))
+			break;
+	}
 
 	pw_deinit();
 
@@ -1148,10 +1302,11 @@ out:
 	a->cv.notify_all();
 }
 
-extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
-			    const char *out_name, int make_default,
-			    int bypass, int stats, int quiet,
-			    char *err, size_t errsz)
+static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
+			     const char *out_name, int make_default,
+			     int bypass, int stats, int quiet,
+			     char *err, size_t errsz,
+			     fxpw_cancel_fn cancel, void *ctx)
 {
 	FXPW *a;
 
@@ -1203,20 +1358,33 @@ extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 
 	a->worker = std::thread(bridge_thread_main, a);
 
-	/* Wait for the pipeline to reach the running state (or fail). */
+	/* Wait for the pipeline to reach the running state (or fail), polling
+	 * the optional cancel hook so a desktop Quit is honoured while this
+	 * call blocks (a half-alive audio server can hold it for ~15 s). */
 	{
+		auto deadline =
+			std::chrono::steady_clock::now() + std::chrono::seconds(15);
 		std::unique_lock<std::mutex> lk(a->mtx);
-		if (!a->cv.wait_for(lk, std::chrono::seconds(15), [&] {
-				return a->ready || a->failed;
-			}) && !a->ready) {
-			/* The engine may reach RUN right at the timeout boundary;
-			 * re-check after the unlock too, so a late PREFILL tick is
-			 * not torn down by a "timed out" failure. set_error locks
-			 * the state mutex itself. */
-			lk.unlock();
-			if (!a->ready.load(std::memory_order_acquire)) {
-				set_error(a, "timed out starting the pipeline");
+		bool cancelled = false;
+		while (!a->ready && !a->failed &&
+		       std::chrono::steady_clock::now() < deadline) {
+			if (cancel != NULL && cancel(ctx)) {
+				cancelled = true;
+				break;
 			}
+			a->cv.wait_for(lk, std::chrono::milliseconds(100),
+				[&] { return a->ready || a->failed; });
+		}
+		lk.unlock();
+		/* The engine may reach RUN right at the timeout boundary;
+		 * re-check after the unlock too, so a late PREFILL tick is
+		 * not torn down by a "timed out" failure. set_error locks
+		 * the state mutex itself. */
+		if (cancelled && !a->ready.load(std::memory_order_acquire)) {
+			set_error(a, "startup cancelled");
+		} else if (!a->ready.load(std::memory_order_acquire) && !a->failed &&
+			   std::chrono::steady_clock::now() >= deadline) {
+			set_error(a, "timed out starting the pipeline");
 		}
 	}
 
@@ -1237,12 +1405,38 @@ extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 	return a;
 }
 
+extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
+			    const char *out_name, int make_default,
+			    int bypass, int stats, int quiet,
+			    char *err, size_t errsz)
+{
+	return fxpw_start_impl(sink_name, preset_path, out_name, make_default,
+			       bypass, stats, quiet, err, errsz, NULL, NULL);
+}
+
+extern "C" FXPW *fxpw_start_cancellable(const char *sink_name,
+					const wchar_t *preset_path,
+					const char *out_name, int make_default,
+					int bypass, int stats, int quiet,
+					char *err, size_t errsz,
+					fxpw_cancel_fn cancel, void *ctx)
+{
+	return fxpw_start_impl(sink_name, preset_path, out_name, make_default,
+			       bypass, stats, quiet, err, errsz, cancel, ctx);
+}
+
 extern "C" void fxpw_stop(FXPW *h)
 {
 	if (h == NULL)
 		return;
 
-	quit_loop(h);
+	{
+		std::lock_guard<std::mutex> lk(h->mtx);
+		h->stop_requested.store(true, std::memory_order_release);
+		if (h->loop != nullptr)
+			pw_main_loop_quit(h->loop);
+	}
+	h->cv.notify_all();
 	if (h->worker.joinable())
 		h->worker.join();
 	/* Restore a still-connected device, not a stale Bluetooth sink name.
@@ -1447,20 +1641,21 @@ extern "C" int fxpw_route_default(FXPW *h, int on)
 	std::lock_guard<std::mutex> lock(h->output_mutex);
 	auto snapshot = h->outputs->snapshot();
 	if (on != 0) {
-		if (snapshot.defaultSink != h->sink_name && !h->outputs->setDefault(h->sink_name))
-			return -1;
+		bool ok = snapshot.defaultSink == h->sink_name ||
+			  h->outputs->setDefault(h->sink_name);
+		/* Remember the intent even when setDefault fails during an
+		 * outage: the reconnect re-asserts the default from this flag. */
 		h->output_state.routed = 1;
 		h->restore_pending = false;
-	} else {
-		const auto *target = saucefx::chooseOutput(snapshot,
-			h->output_state.preferred_name, h->output_state.preferred_port);
-		if (target != nullptr && snapshot.defaultSink != target->name &&
-		    !h->outputs->setDefault(target->name))
-			return -1;
-		h->output_state.routed = 0;
-		h->restore_pending = target == nullptr;
+		return ok ? 0 : -1;
 	}
-	return 0;
+	const auto *target = saucefx::chooseOutput(snapshot,
+		h->output_state.preferred_name, h->output_state.preferred_port);
+	bool ok = target == nullptr || snapshot.defaultSink == target->name ||
+		  h->outputs->setDefault(target->name);
+	h->output_state.routed = 0;
+	h->restore_pending = target == nullptr;
+	return ok ? 0 : -1;
 }
 
 extern "C" int fxpw_is_routed_default(FXPW *h)
@@ -1469,6 +1664,11 @@ extern "C" int fxpw_is_routed_default(FXPW *h)
 		return 0;
 	std::lock_guard<std::mutex> lock(h->output_mutex);
 	return h->output_state.routed;
+}
+
+extern "C" int fxpw_is_connected(FXPW *h)
+{
+	return h != NULL && h->connected.load(std::memory_order_acquire);
 }
 
 extern "C" size_t fxpw_get_outputs(FXPW *h, FXPWOutput *outputs, size_t capacity)

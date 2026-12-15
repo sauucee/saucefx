@@ -114,6 +114,19 @@ unsafe extern "C" {
         err: *mut c_char,
         errsz: usize,
     ) -> *mut c_void;
+    fn fxpw_start_cancellable(
+        sink_name: *const c_char,
+        preset_path: *const c_wchar_t,
+        out_name: *const c_char,
+        make_default: c_int,
+        bypass: c_int,
+        stats: c_int,
+        quiet: c_int,
+        err: *mut c_char,
+        errsz: usize,
+        cancel: Option<extern "C" fn(*mut c_void) -> c_int>,
+        ctx: *mut c_void,
+    ) -> *mut c_void;
     fn fxpw_stop(handle: *mut c_void);
     fn fxpw_load_preset(handle: *mut c_void, path: *const c_wchar_t) -> c_int;
     fn fxpw_set_power(handle: *mut c_void, on: c_int);
@@ -137,6 +150,7 @@ unsafe extern "C" {
     fn fxpw_set_output(handle: *mut c_void, name: *const c_char, port: *const c_char) -> c_int;
     fn fxpw_route_default(handle: *mut c_void, on: c_int) -> c_int;
     fn fxpw_is_routed_default(handle: *mut c_void) -> c_int;
+    fn fxpw_is_connected(handle: *mut c_void) -> c_int;
     fn fxpw_get_outputs(handle: *mut c_void, outputs: *mut FxpwOutputRaw, capacity: usize)
     -> usize;
     fn fxpw_get_output_state(handle: *mut c_void, state: *mut FxpwOutputStateRaw);
@@ -180,14 +194,47 @@ pub struct FxpwEngine {
     band_freqs: Vec<f32>,
 }
 
+/// Cancel hook for `fxpw_start_cancellable`: true while the desktop Quit
+/// request file exists. Only stats the path; the poll sites still consume
+/// the marker and decide the outcome.
+extern "C" fn quit_request_pending(ctx: *mut c_void) -> c_int {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(path) = (unsafe { (ctx as *const CString).as_ref() }) else {
+        return 0;
+    };
+    let os = std::ffi::OsStr::from_bytes(path.as_bytes());
+    std::path::Path::new(os).exists() as c_int
+}
+
 impl FxpwEngine {
     /// Bring up the "SauceFX" virtual sink and the capture/render streams.
     /// Blocks until the pipeline started or failed (fxpw contract).
     pub fn start() -> Result<Rc<RefCell<FxpwEngine>>, String> {
+        Self::start_inner(None, std::ptr::null_mut())
+    }
+
+    /// Like `start`, but aborts the blocking wait when a desktop Quit
+    /// request file appears in `state_dir` (a half-alive audio server can
+    /// hold the start call for up to ~15 s).
+    pub fn start_cancellable(state_dir: &Path) -> Result<Rc<RefCell<FxpwEngine>>, String> {
+        let quit = crate::single_instance::quit_request_file(state_dir);
+        let quit_c = CString::new(quit.to_string_lossy().as_bytes())
+            .map_err(|_| "invalid quit request path".to_string())?;
+        // The callback reads the CString object itself, not its byte pointer.
+        Self::start_inner(
+            Some(quit_request_pending),
+            &quit_c as *const CString as *mut c_void,
+        )
+    }
+
+    fn start_inner(
+        cancel: Option<extern "C" fn(*mut c_void) -> c_int>,
+        ctx: *mut c_void,
+    ) -> Result<Rc<RefCell<FxpwEngine>>, String> {
         let mut err = vec![0 as c_char; START_ERROR_LEN];
         let sink = CString::new("SauceFX").expect("fixed sink name");
         let handle = unsafe {
-            fxpw_start(
+            fxpw_start_cancellable(
                 sink.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
@@ -197,6 +244,8 @@ impl FxpwEngine {
                 1,
                 err.as_mut_ptr(),
                 err.len(),
+                cancel,
+                ctx,
             )
         };
         if handle.is_null() {
@@ -316,6 +365,12 @@ impl FxpwEngine {
         &self.band_freqs
     }
 
+    /// True while the capture stream is attached to the virtual sink.
+    /// False while the worker is rebuilding after an audio-server restart.
+    pub fn connected(&self) -> bool {
+        !self.handle.is_null() && unsafe { fxpw_is_connected(self.handle) != 0 }
+    }
+
     /// Pipeline state for diagnostics: (running, frames, underruns, rate).
     #[allow(dead_code)]
     pub fn stats(&self) -> (bool, i64, i64, i32) {
@@ -354,6 +409,18 @@ impl FxpwEngine {
 mod tests {
     use super::*;
     use saucefx_ui::binding::UiBinding;
+
+    #[test]
+    fn quit_request_callback_tracks_file_presence_without_consuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::single_instance::quit_request_file(dir.path());
+        let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let ctx = &c as *const CString as *mut c_void;
+        assert_eq!(quit_request_pending(ctx), 0);
+        std::fs::write(&path, b"quit\n").unwrap();
+        assert_eq!(quit_request_pending(ctx), 1);
+        assert!(path.exists(), "the callback must not delete the request");
+    }
 
     #[test]
     fn engine_start_retries_until_the_audio_stack_is_ready() {
@@ -544,6 +611,67 @@ mod tests {
         assert_eq!(
             default_output, "RestoreSavedOutput",
             "direct playback must restore the saved physical device"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the private PipeWire session in test-pulse-restart.sh"]
+    fn engine_reconnects_after_pulse_restart() {
+        assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
+        let _saved = TestSink::create("RestartPhysicalOutput", "3000");
+        let engine = FxpwEngine::start().expect("start engine");
+        // Route the default through SauceFX (the same call the UI makes).
+        engine.borrow_mut().apply_output("", "");
+        assert_eq!(pactl(&["get-default-sink"]), "SauceFX");
+
+        // Restart only the pulse server (helper written by the harness).
+        let restart = std::env::var("SAUCEFX_TEST_RESTART_PULSE")
+            .expect("harness sets SAUCEFX_TEST_RESTART_PULSE");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&restart)
+            .status()
+            .expect("restart pipewire-pulse");
+        assert!(status.success());
+
+        // The restart drops every pulse module, including the test's own
+        // physical sink; recreate it so the engine has a real output to list
+        // again (the SauceFX sink is the engine's own to respawn).
+        let _saved = TestSink::create("RestartPhysicalOutput", "3000");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let connected = engine.borrow().connected();
+            let modules = pactl(&["list", "short", "modules"]);
+            let sinks = modules
+                .lines()
+                .filter(|l| l.contains("module-null-sink") && l.contains("sink_name=SauceFX "))
+                .count();
+            let default_sink = pactl(&["get-default-sink"]);
+            let outputs = engine.borrow().outputs();
+            if connected
+                && sinks == 1
+                && default_sink == "SauceFX"
+                && outputs.iter().any(|o| o.device == "RestartPhysicalOutput")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no recovery after pulse restart: connected={connected} sinks={sinks} default={default_sink} routed={:?} outputs={:?}",
+                engine.borrow().output_state().2,
+                outputs
+                    .iter()
+                    .map(|o| (o.device.clone(), o.available))
+                    .collect::<Vec<_>>()
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+        engine.borrow_mut().stop();
+        assert_eq!(
+            pactl(&["get-default-sink"]),
+            "RestartPhysicalOutput",
+            "stop restores the saved physical device"
         );
     }
 }
