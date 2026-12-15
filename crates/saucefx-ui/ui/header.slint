@@ -134,7 +134,7 @@ export component PowerPill inherits Rectangle {
     border-color: pill-focus.has-focus ? Palette.accent : transparent;
 
     pill-focus := FocusScope {
-        accessible-role: switch;
+        accessible-role: AccessibleRole.switch;
         accessible-label: "Audio effects";
         accessible-checkable: true;
         accessible-checked: root.on;

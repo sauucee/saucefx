@@ -13,7 +13,7 @@ export component Toast inherits Rectangle {
     border-color: Palette.border;
 
     text := Text {
-        accessible-role: text;
+        accessible-role: AccessibleRole.text;
         accessible-label: root.message;
         accessible-live-region: AccessibleLiveness.polite;
         text: root.message;
