@@ -988,16 +988,19 @@ impl UiBinding {
         self.audio_connected
     }
 
-    /// Detail line under the output caption. A reconnect is a persistent
-    /// visible state, not a toast: it stays until the engine is back.
-    pub fn output_detail(&self) -> &'static str {
+    /// Detail line under the output caption: the selected row's own detail
+    /// (reference `outputDisplay`), or the reconnect notice while the engine
+    /// rebuilds its session after an audio-server restart.
+    pub fn output_detail(&self) -> String {
         if !self.audio_connected {
-            "Reconnecting to audio…"
-        } else if self.output_name() == "Direct playback" {
-            "For effects, choose Automatic"
-        } else {
-            "Audio output"
+            return "Reconnecting to audio…".to_string();
         }
+        self.catalog
+            .outputs
+            .get(self.selected_output)
+            .map(|row| row.detail.clone())
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or_else(|| "Audio output".to_string())
     }
 
     /// Open a dropdown, closing the other one.

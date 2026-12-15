@@ -130,7 +130,7 @@ fn output_rows(entries: Vec<fxpw::OutputEntry>) -> Vec<MenuRow> {
     rows.push(MenuRow::group("WITHOUT EFFECTS"));
     rows.push(MenuRow::output(
         "Direct playback",
-        "No effects. Choose Automatic to enable.",
+        "Use system output without SauceFX",
         "direct",
         "",
         true,

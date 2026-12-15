@@ -1716,7 +1716,11 @@ fn clearing_a_toast_leaves_no_stale_deadline() {
 fn audio_connected_false_shows_reconnecting_detail() {
     let mut binding = UiBinding::default();
     assert!(binding.audio_connected());
-    assert_eq!(binding.output_detail(), "Audio output");
+    assert_eq!(
+        binding.output_detail(),
+        "Chooses a connected headset or speakers",
+        "the caption shows the selected row's own detail like the reference"
+    );
 
     binding.set_audio_connected(false);
     assert!(!binding.audio_connected());
@@ -1727,16 +1731,23 @@ fn audio_connected_false_shows_reconnecting_detail() {
     );
 
     binding.set_audio_connected(true);
-    assert_eq!(binding.output_detail(), "Audio output");
+    assert_eq!(
+        binding.output_detail(),
+        "Chooses a connected headset or speakers"
+    );
 
     assert!(binding.choose_output(5));
     assert_eq!(binding.output_name(), "Direct playback");
-    assert_eq!(binding.output_detail(), "For effects, choose Automatic");
+    assert_eq!(
+        binding.output_detail(),
+        "Use system output without SauceFX",
+        "direct playback uses the reference copy, not a hardcoded hint"
+    );
     binding.set_audio_connected(false);
     assert_eq!(
         binding.output_detail(),
         "Reconnecting to audio…",
-        "the reconnect note outranks the direct-playback hint"
+        "the reconnect note outranks the direct-playback detail"
     );
 }
 
