@@ -65,6 +65,10 @@ int fxpw_save_preset(FXPW *h, const wchar_t *name, const wchar_t *dir);
 int fxpw_route_default(FXPW *h, int on);
 int fxpw_is_routed_default(FXPW *h);
 
+/* 1 while the capture stream is attached to the virtual sink. Drops to 0
+ * while the worker reconnects after an audio-server restart. */
+int fxpw_is_connected(FXPW *h);
+
 /* Live physical outputs. Analog jacks are ports of one sink; USB/Bluetooth
  * devices usually have their own sink. Names, not transient numeric IDs, are
  * used for saved selections. Entries with available=0 may be shown disabled. */
@@ -106,6 +110,7 @@ void fxpw_get_stats(FXPW *h, long long *frames, long long *dropped,
 #define FXPW_STATE_CONNECT  2
 #define FXPW_STATE_PREFILL  3
 #define FXPW_STATE_RUN      4
+#define FXPW_STATE_RECONNECT 5 /* audio server connection lost; recovering */
 
 #ifdef __cplusplus
 }

@@ -1711,3 +1711,54 @@ fn clearing_a_toast_leaves_no_stale_deadline() {
     assert!(!binding.expire_toast(10_000 + TOAST_DURATION_MS - 1));
     assert_eq!(binding.toast(), Some("Saved preset \"Y\"."));
 }
+
+#[test]
+fn audio_connected_false_shows_reconnecting_detail() {
+    let mut binding = UiBinding::default();
+    assert!(binding.audio_connected());
+    assert_eq!(binding.output_detail(), "Audio output");
+
+    binding.set_audio_connected(false);
+    assert!(!binding.audio_connected());
+    assert_eq!(
+        binding.output_detail(),
+        "Reconnecting to audio…",
+        "an audio-server restart is a visible state, not a silent gap"
+    );
+
+    binding.set_audio_connected(true);
+    assert_eq!(binding.output_detail(), "Audio output");
+
+    assert!(binding.choose_output(5));
+    assert_eq!(binding.output_name(), "Direct playback");
+    assert_eq!(binding.output_detail(), "For effects, choose Automatic");
+    binding.set_audio_connected(false);
+    assert_eq!(
+        binding.output_detail(),
+        "Reconnecting to audio…",
+        "the reconnect note outranks the direct-playback hint"
+    );
+}
+
+#[test]
+fn refresh_with_no_outputs_keeps_preferred_choice() {
+    // While the audio server is away the host reports no available outputs.
+    // The user's chosen device must survive as a disabled row instead of
+    // collapsing the menu back to a placeholder.
+    let mut binding = UiBinding::default();
+    binding.restore_output("bluez_output.x", "headset-port", true);
+    assert!(binding.refresh_outputs(Vec::new()));
+
+    let selected = binding.selected_output();
+    let row = &binding.output_rows()[selected];
+    assert_eq!(binding.output_name(), "bluez_output.x");
+    assert_eq!(row.output_name, "bluez_output.x");
+    assert_eq!(row.output_port, "headset-port");
+    assert!(row.disabled, "the unreachable device is shown disabled");
+    assert_eq!(row.detail, "Disconnected");
+    assert_eq!(
+        binding.state().output().preferred_name,
+        "bluez_output.x",
+        "the preference itself is untouched"
+    );
+}

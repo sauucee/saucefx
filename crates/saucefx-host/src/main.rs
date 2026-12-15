@@ -938,14 +938,28 @@ fn run_ui(
 
     // Keep the device menu current without applying routing again.
     let output_timer = Timer::default();
+    // Last host-reported link state, so only a change repaints the window.
+    let link_up = Rc::new(Cell::new(true));
     {
         let binding = Rc::clone(&binding);
         let engine = Rc::clone(&engine);
         let window = window.as_weak();
+        let link_up = Rc::clone(&link_up);
         output_timer.start(
             TimerMode::Repeated,
             Duration::from_millis(OUTPUT_INTERVAL_MS),
             move || {
+                // The worker rebuilds its PipeWire session after an audio
+                // server restart; mirror that into the binding so the output
+                // caption says it is reconnecting instead of going quiet.
+                let connected = engine.borrow().connected();
+                if link_up.get() != connected {
+                    link_up.set(connected);
+                    binding.borrow_mut().set_audio_connected(connected);
+                    if let Some(window) = window.upgrade() {
+                        binding.borrow().sync(&window);
+                    }
+                }
                 let rows = output_rows(engine.borrow().outputs());
                 let changed = binding.borrow_mut().refresh_outputs(rows);
                 if changed && let Some(window) = window.upgrade() {

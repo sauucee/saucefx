@@ -137,6 +137,7 @@ unsafe extern "C" {
     fn fxpw_set_output(handle: *mut c_void, name: *const c_char, port: *const c_char) -> c_int;
     fn fxpw_route_default(handle: *mut c_void, on: c_int) -> c_int;
     fn fxpw_is_routed_default(handle: *mut c_void) -> c_int;
+    fn fxpw_is_connected(handle: *mut c_void) -> c_int;
     fn fxpw_get_outputs(handle: *mut c_void, outputs: *mut FxpwOutputRaw, capacity: usize)
     -> usize;
     fn fxpw_get_output_state(handle: *mut c_void, state: *mut FxpwOutputStateRaw);
@@ -314,6 +315,12 @@ impl FxpwEngine {
     /// The engine's fixed EQ band frequencies (one per band, hertz).
     pub fn band_freqs(&self) -> &[f32] {
         &self.band_freqs
+    }
+
+    /// True while the capture stream is attached to the virtual sink.
+    /// False while the worker is rebuilding after an audio-server restart.
+    pub fn connected(&self) -> bool {
+        !self.handle.is_null() && unsafe { fxpw_is_connected(self.handle) != 0 }
     }
 
     /// Pipeline state for diagnostics: (running, frames, underruns, rate).
@@ -544,6 +551,59 @@ mod tests {
         assert_eq!(
             default_output, "RestoreSavedOutput",
             "direct playback must restore the saved physical device"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the private PipeWire session in test-pulse-restart.sh"]
+    fn engine_reconnects_after_pulse_restart() {
+        assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
+        let _saved = TestSink::create("RestartPhysicalOutput", "3000");
+        let engine = FxpwEngine::start().expect("start engine");
+        // Route the default through SauceFX (the same call the UI makes).
+        engine.borrow_mut().apply_output("", "");
+        assert_eq!(pactl(&["get-default-sink"]), "SauceFX");
+
+        // Restart only the pulse server (helper written by the harness).
+        let restart = std::env::var("SAUCEFX_TEST_RESTART_PULSE")
+            .expect("harness sets SAUCEFX_TEST_RESTART_PULSE");
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&restart)
+            .status()
+            .expect("restart pipewire-pulse");
+        assert!(status.success());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let connected = engine.borrow().connected();
+            let modules = pactl(&["list", "short", "modules"]);
+            let sinks = modules
+                .lines()
+                .filter(|l| l.contains("module-null-sink") && l.contains("sink_name=SauceFX "))
+                .count();
+            if connected
+                && sinks == 1
+                && pactl(&["get-default-sink"]) == "SauceFX"
+                && engine
+                    .borrow()
+                    .outputs()
+                    .iter()
+                    .any(|o| o.device == "RestartPhysicalOutput")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no recovery after pulse restart: connected={connected} sinks={sinks}"
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+        engine.borrow_mut().stop();
+        assert_eq!(
+            pactl(&["get-default-sink"]),
+            "RestartPhysicalOutput",
+            "stop restores the saved physical device"
         );
     }
 }

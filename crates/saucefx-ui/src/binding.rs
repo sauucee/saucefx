@@ -523,6 +523,9 @@ pub struct UiBinding {
     save_open: bool,
     save_name: String,
     active_eq_band: Option<usize>,
+    /// Host-reported audio link state: false while the engine rebuilds its
+    /// session after an audio-server restart (fxpw_is_connected).
+    audio_connected: bool,
     toast: Option<String>,
     /// When the showing toast was posted (0 = nothing showing). Used to expire
     /// it after [`TOAST_DURATION_MS`], like the reference's 2800 ms timer.
@@ -571,6 +574,7 @@ impl UiBinding {
             save_open: false,
             save_name: String::new(),
             active_eq_band: None,
+            audio_connected: true,
             toast: None,
             toast_since_ms: 0,
             toast_timer: RefCell::new(None),
@@ -970,6 +974,30 @@ impl UiBinding {
             .outputs
             .get(self.selected_output)
             .map_or("Test speakers", |row| row.label.as_str())
+    }
+
+    /// Host-reported link state: false while the engine reconnects after an
+    /// audio-server restart. The chosen device is never dropped; only the
+    /// caption changes until the engine is back.
+    pub fn set_audio_connected(&mut self, connected: bool) {
+        self.audio_connected = connected;
+    }
+
+    /// True while the engine is attached to its virtual sink.
+    pub fn audio_connected(&self) -> bool {
+        self.audio_connected
+    }
+
+    /// Detail line under the output caption. A reconnect is a persistent
+    /// visible state, not a toast: it stays until the engine is back.
+    pub fn output_detail(&self) -> &'static str {
+        if !self.audio_connected {
+            "Reconnecting to audio…"
+        } else if self.output_name() == "Direct playback" {
+            "For effects, choose Automatic"
+        } else {
+            "Audio output"
+        }
     }
 
     /// Open a dropdown, closing the other one.
@@ -1688,14 +1716,7 @@ impl UiBinding {
             },
         );
         window.set_output_name(self.output_name().into());
-        window.set_output_detail(
-            if self.output_name() == "Direct playback" {
-                "For effects, choose Automatic"
-            } else {
-                "Audio output"
-            }
-            .into(),
-        );
+        window.set_output_detail(self.output_detail().into());
         // Menu models are pushed only when their content or selection
         // changed: the sync runs on every spectrum tick, and replacing the
         // model instance resets every open dropdown's repeater rows.

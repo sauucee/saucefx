@@ -76,6 +76,13 @@ jobs:
           LIBCLANG_PATH: /usr/lib/llvm-18/lib
         run: bash packaging/native/test-direct-output.sh
 
+      - name: Test recovery after a pipewire-pulse restart
+        env:
+          CC: clang-18
+          CXX: clang++-18
+          LIBCLANG_PATH: /usr/lib/llvm-18/lib
+        run: bash packaging/native/test-pulse-restart.sh
+
       - name: Test native updater inside a signed Flatpak fixture
         env:
           CC: clang-18

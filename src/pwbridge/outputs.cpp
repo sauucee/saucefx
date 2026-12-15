@@ -63,6 +63,12 @@ const OutputDevice *chooseOutput(const OutputSnapshot &snapshot,
 struct OutputMonitor::Impl {
 	pa_threaded_mainloop *loop = nullptr;
 	pa_context *context = nullptr;
+	/* Kept for the process lifetime: the reconnect rebuilds the context
+	 * from it, so it must outlive every context generation. */
+	pa_proplist *props = nullptr;
+	pa_mainloop_api *api = nullptr;
+	/* Pending "replace the context" timer after a server restart. */
+	pa_time_event *reconnectEvent = nullptr;
 	bool running = false;
 	bool listing = false;
 	bool refreshPending = false;
@@ -81,12 +87,20 @@ struct OutputMonitor::Impl {
 	{
 		if (running)
 			pa_threaded_mainloop_stop(loop);
+		/* After the thread stopped nothing can fire it any more; the api is
+		 * still valid until the loop is freed. */
+		if (reconnectEvent != nullptr && api != nullptr) {
+			api->time_free(reconnectEvent);
+			reconnectEvent = nullptr;
+		}
 		if (context != nullptr) {
 			pa_context_disconnect(context);
 			pa_context_unref(context);
 		}
 		if (loop != nullptr)
 			pa_threaded_mainloop_free(loop);
+		if (props != nullptr)
+			pa_proplist_free(props);
 	}
 
 	static std::string property(pa_proplist *props, const char *key)
@@ -221,8 +235,60 @@ struct OutputMonitor::Impl {
 				pa_operation_unref(op);
 			self.refresh();
 		}
+		/* A libpulse context never recovers by itself: after
+		 * pipewire-pulse restarts it stays FAILED, which used to leave
+		 * `connected` false for the rest of the session and with it
+		 * every default/port re-assertion and the output list dead. */
+		if (state == PA_CONTEXT_FAILED || state == PA_CONTEXT_TERMINATED)
+			self.scheduleReconnect();
 		self.ready.notify_all();
 		pa_threaded_mainloop_signal(self.loop, 0);
+	}
+
+	/* Replace the dead context with a fresh one. Runs from a mainloop time
+	 * event (mainloop lock held), never from inside stateChanged for the
+	 * same context, so the old one is never freed under its own callback. */
+	static void reconnectNow(pa_mainloop_api *, pa_time_event *,
+				 const struct timeval *, void *userdata)
+	{
+		auto &self = *static_cast<Impl *>(userdata);
+		self.reconnectEvent = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(self.mutex);
+			self.data.connected = false;
+			self.gotDevices = false;
+			self.gotServer = false;
+			self.listing = false;
+			self.refreshPending = false;
+		}
+		if (self.context != nullptr) {
+			pa_context_set_state_callback(self.context, nullptr, nullptr);
+			pa_context_disconnect(self.context);
+			pa_context_unref(self.context);
+			self.context = nullptr;
+		}
+		self.context = pa_context_new_with_proplist(self.api,
+			"SauceFX outputs", self.props);
+		if (self.context == nullptr) {
+			self.scheduleReconnect();
+			return;
+		}
+		pa_context_set_state_callback(self.context, stateChanged, &self);
+		if (pa_context_connect(self.context, nullptr,
+				       PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0)
+			self.scheduleReconnect();
+	}
+
+	/* One retry per second, coalesced: a burst of failure callbacks must
+	 * not queue a pile of contexts. */
+	void scheduleReconnect()
+	{
+		if (reconnectEvent != nullptr || api == nullptr)
+			return;
+		struct timeval tv;
+		pa_timeval_rtstore(&tv, pa_rtclock_now() + 1000 * PA_USEC_PER_SEC,
+				   true);
+		reconnectEvent = api->time_new(api, &tv, reconnectNow, this);
 	}
 
 	struct Command {
@@ -253,7 +319,9 @@ struct OutputMonitor::Impl {
 		pa_threaded_mainloop_lock(loop);
 		Command command{this};
 		pa_operation *op = nullptr;
-		if (pa_context_get_state(context) == PA_CONTEXT_READY)
+		/* context is null for a moment while a reconnect builds a new one. */
+		if (context != nullptr &&
+		    pa_context_get_state(context) == PA_CONTEXT_READY)
 			op = operation(&command);
 		if (op != nullptr) {
 			auto *timer = pa_context_rttime_new(context,
@@ -298,9 +366,12 @@ bool OutputMonitor::start(std::string &error)
 		return false;
 	}
 	pa_proplist_sets(properties, "media.category", "Manager");
-	s.context = pa_context_new_with_proplist(pa_threaded_mainloop_get_api(s.loop),
+	/* Owned by the monitor, not by the context: a reconnect builds a new
+	 * context from the same properties, so they must outlive it. */
+	s.props = properties;
+	s.api = pa_threaded_mainloop_get_api(s.loop);
+	s.context = pa_context_new_with_proplist(s.api,
 		"SauceFX outputs", properties);
-	pa_proplist_free(properties);
 	if (s.context == nullptr) {
 		error = "cannot create PulseAudio client";
 		return false;
@@ -347,7 +418,8 @@ bool OutputMonitor::setPort(const std::string &name, const std::string &port)
 void OutputMonitor::requestDefault(const std::string &name)
 {
 	pa_threaded_mainloop_lock(impl->loop);
-	if (pa_context_get_state(impl->context) == PA_CONTEXT_READY)
+	if (impl->context != nullptr &&
+	    pa_context_get_state(impl->context) == PA_CONTEXT_READY)
 		if (auto *op = pa_context_set_default_sink(impl->context, name.c_str(),
 				Impl::requestDone, impl.get()))
 			pa_operation_unref(op);
@@ -357,7 +429,8 @@ void OutputMonitor::requestDefault(const std::string &name)
 void OutputMonitor::requestPort(const std::string &name, const std::string &port)
 {
 	pa_threaded_mainloop_lock(impl->loop);
-	if (pa_context_get_state(impl->context) == PA_CONTEXT_READY)
+	if (impl->context != nullptr &&
+	    pa_context_get_state(impl->context) == PA_CONTEXT_READY)
 		if (auto *op = pa_context_set_sink_port_by_name(impl->context, name.c_str(),
 				port.c_str(), Impl::requestDone, impl.get()))
 			pa_operation_unref(op);
