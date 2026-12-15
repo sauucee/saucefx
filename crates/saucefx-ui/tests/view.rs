@@ -1057,6 +1057,47 @@ fn scenario_update_settings(
         1usize,
     );
 
+    let unusable_message = "A newer SauceFX is published, but this installation's update source did not offer it. Reinstall SauceFX from its .flatpakref.";
+    binding
+        .borrow_mut()
+        .set_update_status(UpdateStatus::SourceUnusable(unusable_message.into()));
+    sync(window, binding);
+    checks.eq(
+        "unusable source status shows the diagnostic",
+        window.get_update_status().to_string(),
+        unusable_message.to_string(),
+    );
+    checks.is(
+        "unusable source never reports up to date",
+        !window
+            .get_update_status()
+            .to_string()
+            .contains("up to date"),
+        "unusable source is presented as up to date",
+    );
+    checks.eq(
+        "unusable source action label",
+        window.get_update_action_label().to_string(),
+        "Try again".to_string(),
+    );
+    checks.is(
+        "unusable source action is enabled",
+        window.get_update_action_enabled(),
+        "unusable source action is disabled",
+    );
+    checks.is(
+        "unusable source busy state",
+        !window.get_update_busy(),
+        "unusable source is reported as busy",
+    );
+    click(window, 750.0, window.get_settings_update_action_y());
+    settle();
+    checks.eq(
+        "unusable source action emits callback",
+        *update_clicks.borrow(),
+        2usize,
+    );
+
     binding.borrow_mut().set_update_status(UpdateStatus::Ready);
     binding.borrow_mut().close_settings();
     sync(window, binding);
@@ -1073,7 +1114,7 @@ fn scenario_update_settings(
     checks.eq(
         "Enter activates enabled Update",
         *update_clicks.borrow(),
-        2usize,
+        3usize,
     );
 }
 

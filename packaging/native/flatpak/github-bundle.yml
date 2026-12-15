@@ -22,6 +22,11 @@ finish-args:
   - --filesystem=xdg-run/pipewire-0
   - --filesystem=xdg-download
   - --filesystem=xdg-config/autostart:create
+  # Verify the installed Flatpak origin/trusted key and reach the official
+  # signed update source before reporting "up to date".
+  - --share=network
+  - --filesystem=xdg-data/flatpak:ro
+  - --filesystem=/var/lib/flatpak:ro
 
 modules:
   # The host's import/export choosers call zenity; build it so the sandbox
