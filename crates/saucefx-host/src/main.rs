@@ -589,9 +589,13 @@ fn run_ui(
     );
     // Re-apply the login item at startup (the saved state, or on by default
     // for new users) — registering it must not depend on the user toggling
-    // the switch, matching the reference's startup behaviour.
+    // the switch, matching the reference's startup behaviour. The desktop's
+    // own Startup Applications dialog edits the same file (GNOME writes
+    // Hidden=true and X-GNOME-Autostart-enabled=false to turn it off), so a
+    // desktop-disabled entry is adopted and left alone instead of being
+    // overwritten on the next launch.
     {
-        let enabled = binding.borrow().autostart();
+        let saved = binding.borrow().autostart();
         let launch = autostart::resolve_launch(
             &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saucefx")),
             std::env::var("FLATPAK_ID").ok().as_deref(),
@@ -600,7 +604,12 @@ fn run_ui(
         );
         let entry = autostart::autostart_entry(&launch.0, &launch.1);
         let file = autostart::autostart_file(&config_dir());
-        if !autostart::apply_autostart(enabled, &file, &entry) {
+        let existing = std::fs::read_to_string(&file).ok();
+        let (enabled, write) = autostart::startup_plan(saved, existing.as_deref());
+        if enabled != saved {
+            binding.borrow_mut().set_autostart(enabled);
+        }
+        if write && !autostart::apply_autostart(enabled, &file, &entry) {
             // A transient write failure must not rewrite the saved
             // preference into settings.txt: the switch keeps the user's
             // choice and the next start retries the registration. The
