@@ -3,6 +3,8 @@ import { Palette, Typography } from "palette.slint";
 
 export component Toast inherits Rectangle {
     in property <string> message: "";
+    // The message is a polite live region (Toast.tsx aria-live="polite").
+    out property <bool> polite-live: text.accessible-live-region == AccessibleLiveness.polite;
     width: text.width + 28px;
     height: 30px;
     border-radius: 999px;
@@ -11,6 +13,9 @@ export component Toast inherits Rectangle {
     border-color: Palette.border;
 
     text := Text {
+        accessible-role: text;
+        accessible-label: root.message;
+        accessible-live-region: AccessibleLiveness.polite;
         text: root.message;
         color: Palette.text-soft;
         font-family: Typography.family;

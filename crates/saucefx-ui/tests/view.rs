@@ -1873,6 +1873,237 @@ fn scenario_settings_close_opener(
     );
 }
 
+/// Reset equalizer icon: keyboard focus paints the :focus-visible ring, while
+/// a click focuses programmatically and must not show it.
+fn scenario_reset_focus_ring(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    let mut reached = window.get_eq_reset_focus_visible();
+    for _ in 0..80 {
+        if reached {
+            break;
+        }
+        press(window, "\t");
+        settle();
+        reached = window.get_eq_reset_focus_visible();
+    }
+    checks.is(
+        "Tab reaches the Reset equalizer button",
+        reached,
+        "eq_reset_focus_visible stayed false after 80 Tabs",
+    );
+    if reached {
+        press(window, "\t");
+        settle();
+        checks.is(
+            "Tab away clears the reset focus ring",
+            !window.get_eq_reset_focus_visible(),
+            "eq_reset_focus_visible is still true after leaving",
+        );
+    }
+    click(window, window.get_eq_reset_x(), window.get_eq_reset_y());
+    settle();
+    checks.is(
+        "Clicking Reset does not show the keyboard focus ring",
+        !window.get_eq_reset_focus_visible(),
+        "eq_reset_focus_visible is true after a click",
+    );
+}
+
+/// Header settings opener: Tab focus shows the :focus-visible ring, leaving
+/// clears it.
+fn scenario_header_focus_ring(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    let mut reached = window.get_settings_focus_visible();
+    for _ in 0..80 {
+        if reached {
+            break;
+        }
+        press(window, "\t");
+        settle();
+        reached = window.get_settings_focus_visible();
+    }
+    checks.is(
+        "Tab reaches the Settings opener",
+        reached,
+        "settings_focus_visible stayed false after 80 Tabs",
+    );
+    if reached {
+        press(window, "\t");
+        settle();
+        checks.is(
+            "Tab away clears the settings focus ring",
+            !window.get_settings_focus_visible(),
+            "settings_focus_visible is still true after leaving",
+        );
+    }
+}
+
+/// Start at login is a labelled, checkable switch whose checked state follows
+/// the bound autostart flag.
+fn scenario_autostart_switch_semantics(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    open_settings(window, binding);
+    checks.eq(
+        "Start at login switch exposes its accessible label",
+        window.get_autostart_switch_label().to_string(),
+        "Start at login".to_string(),
+    );
+    let initial = binding.borrow().autostart();
+    checks.eq(
+        "Start at login switch checked follows autostart",
+        window.get_autostart_switch_checked(),
+        initial,
+    );
+    // Tab from Close reaches Start at login at focus index 10 (8 Tabs).
+    for _ in 0..8 {
+        press(window, "\t");
+    }
+    checks.eq(
+        "Tab 8 reaches Start at login",
+        report(window),
+        "settings:10".to_string(),
+    );
+    press(window, "\u{000a}"); // Return
+    settle();
+    checks.eq(
+        "Enter toggles autostart from the switch",
+        binding.borrow().autostart(),
+        !initial,
+    );
+    checks.eq(
+        "Start at login switch checked follows the toggle",
+        window.get_autostart_switch_checked(),
+        !initial,
+    );
+    checks.eq(
+        "Start at login switch keeps its label after toggling",
+        window.get_autostart_switch_label().to_string(),
+        "Start at login".to_string(),
+    );
+    binding.borrow_mut().set_autostart(initial);
+    sync(window, binding);
+}
+
+/// EQ band sliders expose the reference accessible name (`20 Hz band`) and
+/// value text (`7 decibels`) rather than a positional "EQ band N (dB)".
+fn scenario_eq_band_accessible_text(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    checks.eq(
+        "EQ band 0 accessible label",
+        window.invoke_eq_band_label(0).to_string(),
+        "20 Hz band".to_string(),
+    );
+    checks.eq(
+        "EQ band 20 accessible label",
+        window.invoke_eq_band_label(20).to_string(),
+        "2 kHz band".to_string(),
+    );
+    checks.eq(
+        "EQ band 30 accessible label",
+        window.invoke_eq_band_label(30).to_string(),
+        "20 kHz band".to_string(),
+    );
+    checks.eq(
+        "EQ band 0 accessible value text at 0 dB",
+        window.invoke_eq_band_value_text(0).to_string(),
+        "0 decibels".to_string(),
+    );
+    {
+        let mut state = binding.borrow_mut();
+        state.set_eq_gain(2, 7.0);
+        state.set_eq_gain(5, -3.0);
+    }
+    sync(window, binding);
+    checks.eq(
+        "EQ band 2 accessible value text follows the gain",
+        window.invoke_eq_band_value_text(2).to_string(),
+        "7 decibels".to_string(),
+    );
+    checks.eq(
+        "EQ band 5 accessible value text keeps the sign",
+        window.invoke_eq_band_value_text(5).to_string(),
+        "-3 decibels".to_string(),
+    );
+    checks.eq(
+        "EQ band label model has 31 entries",
+        window.get_eq_band_labels().row_count(),
+        BAND_COUNT,
+    );
+    checks.eq(
+        "EQ band value model has 31 entries",
+        window.get_eq_band_value_texts().row_count(),
+        BAND_COUNT,
+    );
+    checks.eq(
+        "EQ band label model row 0 matches the caption",
+        window
+            .get_eq_band_labels()
+            .row_data(0)
+            .map(|v| v.to_string()),
+        Some("20 Hz".to_string()),
+    );
+    checks.eq(
+        "EQ band value model row 2 matches the gain",
+        window
+            .get_eq_band_value_texts()
+            .row_data(2)
+            .map(|v| v.to_string()),
+        Some("7 decibels".to_string()),
+    );
+    reset(window, binding);
+}
+
+/// Toast messages are announced through a polite live region.
+fn scenario_toast_live_region(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    reset(window, binding);
+    checks.is(
+        "Toast message is a polite live region",
+        window.get_toast_polite_live(),
+        "toast_polite_live is false",
+    );
+    binding
+        .borrow_mut()
+        .show_toast("Saved preset \"Evening listen\".");
+    sync(window, binding);
+    checks.is(
+        "Toast becomes visible",
+        window.get_toast_visible(),
+        "toast_visible is false",
+    );
+    checks.eq(
+        "Toast message is bound",
+        window.get_toast_message().to_string(),
+        "Saved preset \"Evening listen\".".to_string(),
+    );
+    checks.is(
+        "Visible toast keeps the polite live region",
+        window.get_toast_polite_live(),
+        "toast_polite_live is false while showing",
+    );
+    binding.borrow_mut().clear_toast();
+    sync(window, binding);
+}
+
 #[test]
 fn bound_view_modal_and_eq_regressions() {
     let window = AppWindow::new().expect("create the Slint window");
@@ -1903,5 +2134,10 @@ fn bound_view_modal_and_eq_regressions() {
     scenario_preset_menu_keyboard(&window, &binding, &mut checks);
     scenario_power_keyboard(&window, &binding, &mut checks);
     scenario_eq_range_keys(&window, &binding, &mut checks);
+    scenario_reset_focus_ring(&window, &binding, &mut checks);
+    scenario_header_focus_ring(&window, &binding, &mut checks);
+    scenario_autostart_switch_semantics(&window, &binding, &mut checks);
+    scenario_eq_band_accessible_text(&window, &binding, &mut checks);
+    scenario_toast_live_region(&window, &binding, &mut checks);
     checks.finish();
 }

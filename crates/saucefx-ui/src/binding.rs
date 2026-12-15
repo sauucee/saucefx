@@ -1682,6 +1682,29 @@ impl UiBinding {
         );
         let gains: [f32; BAND_COUNT] =
             std::array::from_fn(|index| self.state.eq_gain(index).unwrap_or(0.0));
+        // Equalizer.tsx exposes each band as `${formatFrequency(...)} band`
+        // with aria-value-text `${next} decibels`; Slint 1.18's accessible-value
+        // is a string, so the value text rides there.
+        window.set_eq_band_labels(
+            EQ_FREQUENCY_CAPTIONS
+                .iter()
+                .map(|label| (*label).into())
+                .collect::<Vec<slint::SharedString>>()
+                .as_slice()
+                .into(),
+        );
+        window.set_eq_band_value_texts(
+            gains
+                .iter()
+                .map(|gain| {
+                    // JS template `${-0}` renders "0", unlike Rust's "-0".
+                    let gain = if *gain == 0.0 { 0.0 } else { *gain };
+                    format!("{gain} decibels").into()
+                })
+                .collect::<Vec<slint::SharedString>>()
+                .as_slice()
+                .into(),
+        );
         window.set_eq_curve(
             eq_curve_commands(&gains, geometry::EQ_VIEW_WIDTH, geometry::EQ_VIEW_HEIGHT).into(),
         );

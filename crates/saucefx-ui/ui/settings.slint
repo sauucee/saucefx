@@ -118,6 +118,10 @@ export component SettingsDialog inherits Rectangle {
     in property <int> refocus-count: 0;
 
     out property <bool> modal-focused: fs.has-focus;
+    // The switch's accessibility contract, read back through the TouchArea so
+    // the view test asserts what assistive tech actually sees.
+    out property <string> autostart-switch-label: autostart-switch-ta.accessible-label;
+    out property <bool> autostart-switch-checked: autostart-switch-ta.accessible-checked;
     out property <float> save-action-y: (preset-actions.absolute-position.y + preset-actions.height / 2) / 1px;
     out property <float> update-action-y: (update-button.absolute-position.y + update-button.height / 2) / 1px;
     private property <int> focus-index: 0;
@@ -782,7 +786,12 @@ export component SettingsDialog inherits Rectangle {
                             border-radius: 7px;
                             background: Palette.muted-2;
                         }
-                        TouchArea {
+                        autostart-switch-ta := TouchArea {
+                            accessible-role: switch;
+                            accessible-label: "Start at login";
+                            accessible-checkable: true;
+                            accessible-checked: root.autostart;
+                            accessible-action-default => { root.select(10); root.autostart-changed(!root.autostart); }
                             mouse-cursor: pointer;
                             clicked => { root.select(10); root.autostart-changed(!root.autostart); }
                         }
