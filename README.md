@@ -66,6 +66,10 @@ access to the Flatpak installation so the updater can verify its source. A
 `.flatpakref` or bundle once (your presets and settings stay); in-app updates
 work normally afterwards.
 
+**Updating from 0.3.8:** 0.3.8's new update check could report the update
+source as unusable and ask for a reinstall even though updates worked. 0.3.9
+fixes the check; updating from 0.3.8 in-app works normally.
+
 The bundle uses the `org.gnome.Platform//51` runtime; Flatpak offers to install
 it from Flathub if missing. The sandbox has access to PipeWire, your audio
 output, the Downloads folder for preset import/export, the network for update
