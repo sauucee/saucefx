@@ -33,7 +33,7 @@ def deploy(archive):
     request_id = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     expected = {}
     with tarfile.open(archive) as bundle:
-        for name in ("summary", "summary.sig", "SauceFX.flatpakref", "app-commit.txt"):
+        for name in ("summary", "summary.sig", "SauceFX.flatpakref", "app-commit.txt", "app-commit.txt.sig"):
             member = next((item for item in bundle.getmembers() if item.name.removeprefix("./") == name), None)
             if member is None or not member.isfile():
                 raise SystemExit(f"The signed update artifact has no {name}.")

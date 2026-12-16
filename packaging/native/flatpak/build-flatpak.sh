@@ -79,6 +79,10 @@ flatpak build-bundle --arch="$ARCH" --repo-url="$UPDATE_REPO_URL" \
     "$REPO_DIR" "$BUNDLE" "$APP_ID" "$BRANCH"
 python3 -I "$SCRIPT_DIR/repository-metadata.py" "$REPO_DIR" \
     "$SAUCEFX_PUBLIC_KEY" "$RELEASE_DIR/SauceFX.flatpakref"
+# The in-app updater verifies this signature with plain gpg; ostree's
+# summary.sig is a GVariant container that plain gpg cannot read.
+gpg --batch --yes --no-tty --homedir "$GNUPGHOME" --local-user "$SAUCEFX_SIGNING_KEY" \
+    --detach-sign --output "$REPO_DIR/app-commit.txt.sig" "$REPO_DIR/app-commit.txt"
 python3 -I "$SCRIPT_DIR/verify-repository.py" "$REPO_DIR" "$SAUCEFX_PUBLIC_KEY"
 tar -C "$REPO_DIR" -czf "$RELEASE_DIR/flatpak-repository.tar.gz" .
 echo "Flatpak bundle: $BUNDLE"

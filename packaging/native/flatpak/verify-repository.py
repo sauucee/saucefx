@@ -14,12 +14,43 @@ REPO_URL = "https://sauucee.github.io/saucefx/flatpak/"
 ARCH = os.uname().machine
 
 
+def verify_commit_signature(repository, public_key):
+    """The in-app updater verifies app-commit.txt with plain gpg, so the
+    published signature must be a plain detached OpenPGP signature. ostree's
+    summary.sig is a GVariant container that plain gpg cannot read."""
+    payload = repository / "app-commit.txt"
+    signature = repository / "app-commit.txt.sig"
+    if not signature.is_file() or signature.stat().st_size == 0:
+        raise SystemExit("The published app-commit.txt signature is missing or empty.")
+    with tempfile.TemporaryDirectory(prefix="saucefx-commit-signature-") as temp:
+        home = Path(temp)
+        imported = subprocess.run(
+            ["gpg", "--batch", "--homedir", str(home), "--import", str(public_key)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if imported.returncode != 0:
+            raise SystemExit(f"Could not import the public key for signature checking: {imported.stderr.strip()}")
+        checked = subprocess.run(
+            ["gpg", "--batch", "--homedir", str(home), "--status-fd", "1", "--verify",
+             str(signature), str(payload)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    status = [line[len("[GNUPG:] "):] for line in checked.stdout.splitlines() if line.startswith("[GNUPG:] ")]
+    if checked.returncode != 0 or not any(line.startswith("VALIDSIG ") for line in status):
+        reason = checked.stderr.strip() or "gpg reported no VALIDSIG status"
+        raise SystemExit(f"The published app-commit.txt signature is not verifiable with plain gpg: {reason}")
+    for tag in ("EXPKEYSIG", "EXPSIG", "REVKEYSIG", "BADSIG", "ERRSIG"):
+        if any(line.startswith(f"{tag} ") for line in status):
+            raise SystemExit(f"The published app-commit.txt signature is not usable: gpg reported {tag}.")
+    print("Verified the plain detached app-commit.txt signature the in-app updater checks.")
+
+
 def verify(repository, public_key):
     repository = Path(repository).resolve()
     public_key = Path(public_key).resolve()
-    for name in ("config", "summary", "summary.sig", "SauceFX.flatpakref", "SauceFX.flatpakrepo"):
+    for name in ("config", "summary", "summary.sig", "SauceFX.flatpakref", "SauceFX.flatpakrepo",
+                 "app-commit.txt", "app-commit.txt.sig"):
         if not (repository / name).is_file():
             raise SystemExit(f"Signed update source is incomplete: {name}")
+    verify_commit_signature(repository, public_key)
     branch = None
     for filename, section in (("SauceFX.flatpakref", "Flatpak Ref"), ("SauceFX.flatpakrepo", "Flatpak Repo")):
         descriptor = configparser.ConfigParser(interpolation=None)
