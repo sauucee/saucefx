@@ -76,6 +76,7 @@ jobs:
           if [ -n "$EXPECTED_COMMIT" ]; then
             test "$(< site/dist/flatpak/app-commit.txt)" = "$EXPECTED_COMMIT"
             test -s site/dist/flatpak/summary.sig
+            test -s site/dist/flatpak/app-commit.txt.sig
           fi
 
       - name: Upload Pages artifact

@@ -298,7 +298,7 @@ impl SourceProblem {
             Self::WrongRemote => "This installation updates from a different source. Reinstall SauceFX from its official .flatpakref.".into(),
             Self::Untrusted => "This installation is not signed by the official SauceFX update key. Reinstall SauceFX from its .flatpakref.".into(),
             Self::Unreachable => "Could not reach the SauceFX update source. Check your connection and try again.".into(),
-            Self::InvalidSummary => "The SauceFX update source signature is missing or expired. Reinstall SauceFX from its .flatpakref.".into(),
+            Self::InvalidSummary => "The SauceFX update source signature is missing or invalid. Reinstall SauceFX from its .flatpakref.".into(),
             Self::Stale => "A newer SauceFX is published, but this installation's update source did not offer it. Reinstall SauceFX from its .flatpakref.".into(),
             Self::Unreadable => "Could not verify the update source for this installation. Reinstall SauceFX from its .flatpakref.".into(),
         }
@@ -415,11 +415,11 @@ fn trusted_key_contains_production(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PublishedSource {
     commit: String,
-    summary_valid: bool,
+    signature_valid: bool,
 }
 
 fn check_published(source: &PublishedSource, running: &Deployment) -> Result<(), SourceProblem> {
-    if !source.summary_valid {
+    if !source.signature_valid {
         return Err(SourceProblem::InvalidSummary);
     }
     if source.commit != running.commit {
@@ -428,17 +428,24 @@ fn check_published(source: &PublishedSource, running: &Deployment) -> Result<(),
     Ok(())
 }
 
+/// The signed payload is one ostree commit id; anything else is unusable.
+fn parse_published_commit(text: &str) -> Result<String, SourceProblem> {
+    let commit = text.trim();
+    if commit.len() != 64 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SourceProblem::Unreachable);
+    }
+    Ok(commit.to_ascii_lowercase())
+}
+
 fn fetch_published_source() -> Result<PublishedSource, SourceProblem> {
     let dir = tempfile::tempdir().map_err(|_| SourceProblem::Unreachable)?;
-    let summary = dir.path().join("summary");
-    let signature = dir.path().join("summary.sig");
+    let signature = dir.path().join("app-commit.txt.sig");
     let commit_file = dir.path().join("app-commit.txt");
     let key_file = dir.path().join("production.gpg");
     std::fs::write(&key_file, PRODUCTION_KEY).map_err(|_| SourceProblem::Unreachable)?;
     for (name, destination) in [
-        ("summary", &summary),
-        ("summary.sig", &signature),
         ("app-commit.txt", &commit_file),
+        ("app-commit.txt.sig", &signature),
     ] {
         let url = format!("{PRODUCTION_REPO_URL}{name}");
         let status = std::process::Command::new("curl")
@@ -466,10 +473,7 @@ fn fetch_published_source() -> Result<PublishedSource, SourceProblem> {
         }
     }
     let commit = std::fs::read_to_string(&commit_file).map_err(|_| SourceProblem::Unreachable)?;
-    let commit = commit.trim();
-    if commit.len() != 64 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(SourceProblem::Unreachable);
-    }
+    let commit = parse_published_commit(&commit)?;
     let home = dir.path().join("gnupg");
     std::fs::create_dir_all(&home).map_err(|_| SourceProblem::Unreachable)?;
     let import = std::process::Command::new("gpg")
@@ -487,7 +491,7 @@ fn fetch_published_source() -> Result<PublishedSource, SourceProblem> {
         .arg(&home)
         .args(["--status-fd", "1", "--verify"])
         .arg(&signature)
-        .arg(&summary)
+        .arg(&commit_file)
         .output()
         .map_err(|_| SourceProblem::Unreachable)?;
     let status_text = String::from_utf8_lossy(&verify.stdout);
@@ -501,8 +505,8 @@ fn fetch_published_source() -> Result<PublishedSource, SourceProblem> {
         return Err(SourceProblem::InvalidSummary);
     }
     Ok(PublishedSource {
-        commit: commit.to_ascii_lowercase(),
-        summary_valid: true,
+        commit,
+        signature_valid: true,
     })
 }
 
@@ -1478,24 +1482,66 @@ mod tests {
     }
 
     #[test]
-    fn published_source_must_be_signed_and_current() {
+    fn unsigned_published_source_is_invalid() {
+        // An unsigned source is unusable no matter which commit it names.
+        for commit in [RUNNING_COMMIT, UPDATED_COMMIT] {
+            assert_eq!(
+                check_published(
+                    &PublishedSource {
+                        commit: commit.into(),
+                        signature_valid: false,
+                    },
+                    &deployment(RUNNING_COMMIT)
+                ),
+                Err(SourceProblem::InvalidSummary)
+            );
+        }
+    }
+
+    #[test]
+    fn signed_published_commit_must_match_the_running_deployment() {
         let running = deployment(RUNNING_COMMIT);
-        let published = |commit: &str, summary_valid: bool| PublishedSource {
+        let published = |commit: &str| PublishedSource {
             commit: commit.into(),
-            summary_valid,
+            signature_valid: true,
         };
         assert_eq!(
-            check_published(&published(RUNNING_COMMIT, false), &running),
-            Err(SourceProblem::InvalidSummary)
-        );
-        assert_eq!(
-            check_published(&published(UPDATED_COMMIT, true), &running),
+            check_published(&published(UPDATED_COMMIT), &running),
             Err(SourceProblem::Stale)
         );
         assert_eq!(
-            check_published(&published(RUNNING_COMMIT, true), &running),
+            check_published(&published(RUNNING_COMMIT), &running),
             Ok(())
         );
+    }
+
+    #[test]
+    fn published_commit_payload_must_be_one_full_commit_id() {
+        assert_eq!(
+            parse_published_commit(&format!("\n{RUNNING_COMMIT}\n")),
+            Ok(RUNNING_COMMIT.into())
+        );
+        assert_eq!(
+            parse_published_commit(&RUNNING_COMMIT.to_ascii_uppercase()),
+            Ok(RUNNING_COMMIT.into())
+        );
+        let short = &RUNNING_COMMIT[..63];
+        let long = format!("{RUNNING_COMMIT}0");
+        let non_hex = format!("{}z", &RUNNING_COMMIT[..63]);
+        for payload in ["", "not-a-commit", short, long.as_str(), non_hex.as_str()] {
+            assert_eq!(
+                parse_published_commit(payload),
+                Err(SourceProblem::Unreachable),
+                "accepted payload {payload:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_summary_message_points_at_the_signature() {
+        let message = SourceProblem::InvalidSummary.message();
+        assert!(message.contains("signature is missing or invalid"));
+        assert!(!message.contains("expired"));
     }
 
     #[test]
