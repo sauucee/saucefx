@@ -1,5 +1,9 @@
 //! User-visible state for an explicitly requested application update.
 
+/// Shown when the update source cannot be reached because the running process
+/// was restarted by the Flatpak portal from an older version without network.
+pub const RESTART_WITHOUT_NETWORK: &str = "SauceFX restarted from an older version without network access. Quit SauceFX and open it again to finish updating.";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UpdateStatus {
     #[default]
@@ -122,5 +126,18 @@ mod tests {
         );
         assert!(!status.message().contains("up to date"));
         assert!(!status.message().contains("installed"));
+    }
+
+    #[test]
+    fn restart_without_network_asks_the_user_to_reopen() {
+        assert_eq!(
+            RESTART_WITHOUT_NETWORK,
+            "SauceFX restarted from an older version without network access. Quit SauceFX and open it again to finish updating."
+        );
+        let status = UpdateStatus::SourceUnusable(RESTART_WITHOUT_NETWORK.into());
+        assert_eq!(status.message(), RESTART_WITHOUT_NETWORK);
+        assert_eq!(status.action_label(), "Try again");
+        assert!(!status.message().contains("up to date"));
+        assert!(!status.message().contains("Check your connection"));
     }
 }
