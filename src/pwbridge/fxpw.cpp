@@ -1302,6 +1302,27 @@ static void bridge_thread_main(FXPW *a)
 	a->cv.notify_all();
 }
 
+/* Virtual sink names accepted at the fxpw_start() boundary: 1..cap-1
+ * characters from [A-Za-z0-9_.-]. spawn_null_sink() interpolates the
+ * name unquoted into the pactl command line it hands to popen(), so
+ * anything that could split the shell word or start a second argument
+ * is rejected here, before the name is copied or a shell is spawned. */
+static bool sink_name_is_safe(const char *s, size_t cap)
+{
+	size_t len = strlen(s);
+
+	if (len == 0 || len >= cap)
+		return false;
+	for (size_t i = 0; i < len; i++) {
+		char c = s[i];
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')
+			continue;
+		return false;
+	}
+	return true;
+}
+
 static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 			     const char *out_name, int make_default,
 			     int bypass, int stats, int quiet,
@@ -1315,6 +1336,18 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	a = new (std::nothrow) FXPW{};
 	if (a == NULL) {
 		if (err) snprintf(err, errsz, "out of memory");
+		return NULL;
+	}
+	/* sink_name reaches the popen()'d pactl command line in
+	 * spawn_null_sink() unquoted; reject anything that is not a
+	 * single safe shell word before it is copied into the struct. */
+	if (sink_name != NULL && !sink_name_is_safe(sink_name, sizeof(a->sink_name))) {
+		if (err && errsz > 0)
+			snprintf(err, errsz,
+				 "invalid sink name: use 1-%zu characters "
+				 "from A-Z, a-z, 0-9, '_', '.' or '-'",
+				 sizeof(a->sink_name) - 1);
+		delete a;
 		return NULL;
 	}
 	snprintf(a->instance_tag, sizeof(a->instance_tag),
