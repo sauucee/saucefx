@@ -183,7 +183,14 @@ jobs:
         run: |
           python3 -m venv /tmp/cargo-gen
           /tmp/cargo-gen/bin/pip install -q tomlkit aiohttp
-          git clone --depth 1 https://github.com/flatpak/flatpak-builder-tools /tmp/fbt
+          # Pin the generator to an immutable revision: flatpak-builder-tools
+          # publishes no tags, so a branch clone would silently track whatever
+          # master happens to be at build time.
+          git init -q /tmp/fbt
+          git -C /tmp/fbt fetch -q --depth 1 \
+            https://github.com/flatpak/flatpak-builder-tools \
+            9d86d336a39b9af38b86f114b6ce5820fe260f91
+          git -C /tmp/fbt checkout -q --detach FETCH_HEAD
           /tmp/cargo-gen/bin/python /tmp/fbt/cargo/flatpak-cargo-generator.py \
             Cargo.lock -o packaging/native/flatpak/cargo-sources.json
 
