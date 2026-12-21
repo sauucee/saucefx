@@ -67,6 +67,17 @@
     <display_length compare="ge">768</display_length>
   </requires>
   <releases>
+    <release version="0.3.10" date="2026-12-22">
+      <description>
+        <p>Complete the 0.3.9 audit round: switching presets while audio is
+        running no longer risks a crash, and the audio engine is more thread
+        safe. Settings (theme, accent and autostart) now save reliably, and
+        the accent choice survives restarts. The settings theme controls gain
+        accessibility support. The build supply chain is pinned — the LLVM
+        installer is vendored and the generator pinned — and the packaging
+        metadata is refreshed for 0.3.10.</p>
+      </description>
+    </release>
     <release version="0.3.9" date="2026-12-16">
       <description>
         <p>Fix the update check added in 0.3.8, which could report the update

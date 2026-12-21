@@ -1,5 +1,5 @@
 Name:           saucefx
-Version:        0.3.9
+Version:        0.3.10
 Release:        1%{?dist}
 Summary:        Sound EQ and audio enhancement for Linux (native Rust/Slint UI)
 License:        AGPL-3.0-or-later
@@ -53,6 +53,13 @@ appstreamcli validate --no-net \
 %license LICENSE assets/Fonts/OFL.txt
 
 %changelog
+* Tue Dec 22 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.10-1
+- Complete the 0.3.9 audit round: fix the preset-switch crash risk while
+  audio is running, harden audio-engine thread safety, make settings
+  (theme, accent, autostart) save reliably with the accent surviving
+  restarts, improve settings theme-control accessibility, pin the build
+  supply chain, and refresh the packaging metadata.
+
 * Wed Dec 16 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.9-1
 - Verify the published update commit with a plain detached signature instead
   of ostree's summary signature, so the update check no longer reports the
