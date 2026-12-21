@@ -15,6 +15,7 @@ OBJDIR     := $(BUILD)/obj
 BIN        := $(BUILD)/bin
 LIB        := $(BUILD)/libdfxdsp_linux.a
 HARNESS    := $(BIN)/fxdspharness
+PWBRIDGE_LIB := $(BUILD)/libfxpw.a
 EQ_REGISTRY_TEST := $(BIN)/eqregistrytest
 EQ_RACE_ITERS ?= 250
 
@@ -53,7 +54,10 @@ SRCDEPS := $(addprefix $(ROOT)/,$(SRCS))
 
 .PHONY: all run test test-eq-registry test-audio-latency test-silence-gate test-output-routing rt clean
 
-all: $(HARNESS)
+# make -C src must produce both archives the Rust host links
+# (crates/saucefx-host/build.rs); the bridge half needs
+# pipewire-devel and pulseaudio-libs-devel (see below).
+all: $(HARNESS) $(PWBRIDGE_LIB)
 
 $(OBJDIR)/%.o: $(ROOT)/%.c $(SRC_DIR)/sources.txt | $(OBJDIR)
 	@mkdir -p $(dir $@)
@@ -97,7 +101,6 @@ PW_CFLAGS := $(shell pkg-config --cflags libpipewire-0.3 libpulse 2>/dev/null)
 PW_LIBS   := $(shell pkg-config --libs libpipewire-0.3 libpulse 2>/dev/null)
 RT        := $(BIN)/saucefxrt
 PWDIR     := $(SRC_DIR)/pwbridge
-PWBRIDGE_LIB := $(BUILD)/libfxpw.a
 OUTPUT_ROUTING_TEST := $(BIN)/outputroutingtest
 AUDIO_LATENCY_TEST := $(BIN)/audiolatencytest
 PW_DFLAGS := -I$(PWDIR) -I$(DSP)/include -I$(DSP)/ptutil/include -I$(DSP) -I$(SRC_DIR)/include
