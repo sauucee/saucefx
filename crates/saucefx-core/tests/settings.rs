@@ -14,6 +14,9 @@ fn blank_input_yields_the_startup_defaults() {
         output_port: String::new(),
         // The first-listen guide has not been offered to a fresh profile.
         first_listen_hinted: false,
+        // No accent swatch has been picked; the file format has no key for
+        // it yet, so a fresh profile draws the first shipped accent.
+        selected_accent: None,
     };
 
     assert_eq!(saucefx_core::settings::parse_settings(""), expected);
@@ -131,6 +134,7 @@ fn encode_writes_the_exact_key_text() {
         theme: ThemeMode::Light,
         custom_accent: true,
         accent: 0xff1a_2b3c,
+        selected_accent: None,
         autostart: true,
         output_routed: true,
         output_device: "alsa_output.pci-0000_00_1f.3.analog-stereo".to_string(),
@@ -247,6 +251,81 @@ fn the_first_listen_hint_marker_round_trips() {
     let text = encode_settings(&settings).expect("representable");
     assert!(text.contains("hinted=on\n"));
     assert_eq!(parse_settings(&text), settings);
+}
+
+#[test]
+fn the_accent_swatch_round_trips_and_is_dropped_in_custom_mode() {
+    use saucefx_core::settings::{GuiSettings, encode_settings, parse_settings};
+
+    let swatched = GuiSettings {
+        selected_accent: Some(3),
+        ..GuiSettings::default()
+    };
+    let text = encode_settings(&swatched).expect("representable");
+    assert!(text.contains("accent-swatch=3\n"));
+    assert_eq!(
+        parse_settings(&text),
+        swatched,
+        "the pick survives a restart"
+    );
+
+    // Index zero is a real selection, not the absence of one.
+    let first = GuiSettings {
+        selected_accent: Some(0),
+        ..GuiSettings::default()
+    };
+    let text = encode_settings(&first).expect("representable");
+    assert!(text.contains("accent-swatch=0\n"));
+    assert_eq!(parse_settings(&text), first);
+
+    // A custom hex replaces the swatch: the key is not written, and a stale
+    // swatch value held in memory is dropped by the next encode.
+    let custom = GuiSettings {
+        custom_accent: true,
+        accent: 0xff1a_2b3c,
+        selected_accent: Some(2),
+        ..GuiSettings::default()
+    };
+    let text = encode_settings(&custom).expect("representable");
+    assert!(text.contains("accent=#1a2b3c\n"));
+    assert!(
+        !text.contains("accent-swatch"),
+        "custom mode must not write the swatch key"
+    );
+    assert_eq!(parse_settings(&text).selected_accent, None);
+}
+
+#[test]
+fn a_missing_or_unusable_accent_swatch_decodes_to_none() {
+    use saucefx_core::settings::{encode_settings, parse_settings};
+
+    assert_eq!(
+        parse_settings("theme=dark\naccent=default\n").selected_accent,
+        None,
+        "a legacy file without the key decodes exactly as before"
+    );
+    for garbage in [
+        "accent-swatch=\n",
+        "accent-swatch=abc\n",
+        "accent-swatch=-1\n",
+        "accent-swatch=3.5\n",
+        "accent-swatch=99999999999999999999999999\n",
+    ] {
+        assert_eq!(
+            parse_settings(garbage).selected_accent,
+            None,
+            "{garbage:?} is not a usable index"
+        );
+    }
+    assert_eq!(parse_settings("accent-swatch=2\n").selected_accent, Some(2));
+
+    // A file carrying both keys keeps the custom accent (custom mode wins);
+    // the swatch decodes for the record, but the next encode drops it.
+    let both = parse_settings("accent=#1a2b3c\naccent-swatch=2\n");
+    assert!(both.custom_accent);
+    assert_eq!(both.accent, 0xff1a_2b3c);
+    let reencoded = encode_settings(&both).expect("representable");
+    assert!(!reencoded.contains("accent-swatch"));
 }
 
 #[test]

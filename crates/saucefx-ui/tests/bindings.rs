@@ -850,6 +850,30 @@ fn accent_swatches_select_shipped_colours_and_custom_mode_is_separate() {
 }
 
 #[test]
+fn the_selected_swatch_index_is_readable_and_stale_picks_are_rejected() {
+    let mut binding = UiBinding::default();
+    assert_eq!(binding.selected_accent(), 0, "Rose is the default swatch");
+
+    binding.choose_accent(3);
+    assert_eq!(binding.selected_accent(), 3);
+    assert!(
+        !binding.custom_accent(),
+        "a swatch pick turns custom mode off"
+    );
+
+    // The host restore replays the persisted index through choose_accent;
+    // an index beyond the shipped table must not move the selection.
+    binding.choose_accent(99);
+    assert_eq!(binding.selected_accent(), 3);
+    assert_eq!(binding.display_accent(), 0xff12a8a0);
+
+    // Custom mode does not move the swatch index; the host restores it only
+    // when the saved state is a default accent.
+    binding.choose_custom_accent();
+    assert_eq!(binding.selected_accent(), 3);
+}
+
+#[test]
 fn choosing_a_factory_preset_applies_its_values_and_moves_the_baseline() {
     let mut binding = UiBinding::default();
     let factory = factory_fixtures();

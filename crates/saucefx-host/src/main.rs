@@ -203,6 +203,13 @@ fn save_state(
         theme: binding.theme(),
         custom_accent: binding.custom_accent(),
         accent: binding.display_accent(),
+        // The swatch belongs to the default accent: in custom mode the hex
+        // is the whole story and the key is left out (settings.rs).
+        selected_accent: if binding.custom_accent() {
+            None
+        } else {
+            Some(binding.selected_accent())
+        },
         autostart: binding.autostart(),
         output_routed: output.routed,
         output_device: output.preferred_name.clone(),
@@ -557,6 +564,14 @@ fn run_ui(
             binding.set_accent(settings.accent);
         }
         binding.set_custom_accent(settings.custom_accent);
+        // Repopulate the swatch selection the dialog shows. choose_accent
+        // validates against the shipped accent table, so a stale index from
+        // an older build is a no-op; custom mode keeps its hex instead.
+        if !settings.custom_accent {
+            if let Some(index) = settings.selected_accent {
+                binding.choose_accent(index);
+            }
+        }
         binding.set_autostart(settings.autostart);
         binding.set_first_listen_hinted(settings.first_listen_hinted);
         let scanned = presets::scan(&factory_dir, &user_preset_dir());
