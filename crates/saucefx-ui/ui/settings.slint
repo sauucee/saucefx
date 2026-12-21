@@ -472,6 +472,13 @@ export component SettingsDialog inherits Rectangle {
                             x: 2px;
                             y: 2px;
                             spacing: 2px;
+                            // The theme row is a radio group, the same shape
+                            // as the accent swatch group below: the group
+                            // carries the role, the segments the
+                            // radio-button semantics. Additive a11y metadata
+                            // only; nothing here paints or activates.
+                            accessible-role: radio-group;
+                            accessible-label: "Theme";
                             for segment[i] in [false, true] : Rectangle {
                                 width: 55px;
                                 height: 25px;
@@ -492,6 +499,17 @@ export component SettingsDialog inherits Rectangle {
                                     vertical-alignment: center;
                                 }
                                 TouchArea {
+                                    // Radio-button semantics mirroring the
+                                    // accent swatches (SwatchButton): the
+                                    // visible segment text is the name, the
+                                    // row selection is the checked state, and
+                                    // the default action replays the click
+                                    // path unchanged. Additive a11y metadata.
+                                    accessible-role: radio-button;
+                                    accessible-label: segment ? "Light" : "Dark";
+                                    accessible-checkable: true;
+                                    accessible-checked: root.light == segment;
+                                    accessible-action-default => { self.clicked(); }
                                     mouse-cursor: pointer;
                                     clicked => { root.select(segment ? 2 : 1); root.theme-changed(segment); }
                                 }

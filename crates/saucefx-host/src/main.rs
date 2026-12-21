@@ -203,15 +203,33 @@ fn save_state(
         theme: binding.theme(),
         custom_accent: binding.custom_accent(),
         accent: binding.display_accent(),
+        // The swatch belongs to the default accent: in custom mode the hex
+        // is the whole story and the key is left out (settings.rs).
+        selected_accent: if binding.custom_accent() {
+            None
+        } else {
+            Some(binding.selected_accent())
+        },
         autostart: binding.autostart(),
         output_routed: output.routed,
         output_device: output.preferred_name.clone(),
         output_port: output.preferred_port.clone(),
         first_listen_hinted: binding.first_listen_hinted(),
     };
-    let Ok(settings_text) = encode_settings(&gui) else {
-        return;
-    };
+    // settings.txt and preset-session.txt are independent state: a failure to
+    // encode one must not block the other's write. encode_session fails on a
+    // preset path containing a line break (the scanner admits such file names)
+    // or an engine reporting no EQ bands; bailing out of the whole save there
+    // used to drop every settings write — theme, accent, autostart, output
+    // preference — for as long as the unencodable selection persisted.
+    if let Ok(settings_text) = encode_settings(&gui) {
+        let mut last = last_written.borrow_mut();
+        if last.0 != settings_text
+            && write_state_file(&state_dir.join("settings.txt"), &settings_text)
+        {
+            last.0 = settings_text;
+        }
+    }
 
     let path = binding.selected_preset_path().to_string();
     let factory_preset = if !path.is_empty() && Path::new(&path).parent() == Some(factory_dir) {
@@ -236,19 +254,13 @@ fn save_state(
         eq_freqs,
         eq_gains,
     };
-    let Ok(session_text) = encode_session(&session) else {
-        return;
-    };
-
-    let mut last = last_written.borrow_mut();
-    if last.0 != settings_text && write_state_file(&state_dir.join("settings.txt"), &settings_text)
-    {
-        last.0 = settings_text;
-    }
-    if last.1 != session_text
-        && write_state_file(&state_dir.join("preset-session.txt"), &session_text)
-    {
-        last.1 = session_text;
+    if let Ok(session_text) = encode_session(&session) {
+        let mut last = last_written.borrow_mut();
+        if last.1 != session_text
+            && write_state_file(&state_dir.join("preset-session.txt"), &session_text)
+        {
+            last.1 = session_text;
+        }
     }
 }
 
@@ -552,6 +564,14 @@ fn run_ui(
             binding.set_accent(settings.accent);
         }
         binding.set_custom_accent(settings.custom_accent);
+        // Repopulate the swatch selection the dialog shows. choose_accent
+        // validates against the shipped accent table, so a stale index from
+        // an older build is a no-op; custom mode keeps its hex instead.
+        if !settings.custom_accent {
+            if let Some(index) = settings.selected_accent {
+                binding.choose_accent(index);
+            }
+        }
         binding.set_autostart(settings.autostart);
         binding.set_first_listen_hinted(settings.first_listen_hinted);
         let scanned = presets::scan(&factory_dir, &user_preset_dir());

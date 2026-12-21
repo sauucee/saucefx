@@ -98,7 +98,22 @@ pub fn apply_autostart(enabled: bool, file: &Path, entry: &str) -> bool {
     if std::fs::create_dir_all(parent).is_err() {
         return false;
     }
-    std::fs::write(file, entry).is_ok()
+    // Same durability rule as the state files in main.rs: write a sibling
+    // temp file and rename it over the target, so a crash or power loss
+    // mid-write leaves the old complete entry instead of a truncated one
+    // the desktop would silently ignore.
+    let written = tempfile::NamedTempFile::new_in(parent).and_then(|tmp| {
+        use std::io::Write as _;
+        tmp.as_file().write_all(entry.as_bytes())?;
+        tmp.persist(file).map(|_| ()).map_err(|e| e.error)
+    });
+    match written {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("saucefx: could not write {}: {e}", file.display());
+            false
+        }
+    }
 }
 
 /// Whether an existing desktop entry is enabled. The desktop's own Startup
@@ -322,6 +337,35 @@ mod tests {
         assert!(file.is_file(), "the entry is written");
         assert!(apply_autostart(false, &file, ""));
         assert!(!file.exists(), "the entry is removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_writes_atomically_leaving_no_stray_files() {
+        // The entry is written through a sibling temp file and renamed over
+        // the target, so a reader never sees a half-written file. After a
+        // successful write the directory must hold exactly the entry and
+        // nothing else — no leaked temp file from the rename.
+        let dir = std::env::temp_dir().join("saucefx-autostart-atomic");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = autostart_file(&dir);
+        let entry = "[Desktop Entry]\nName=SauceFX\nX-GNOME-Autostart-enabled=true\n";
+        assert!(apply_autostart(true, &file, entry));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            entry,
+            "the entry is written verbatim"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![std::ffi::OsString::from("saucefx.desktop")],
+            "the atomic rename leaves no stray temp file behind"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

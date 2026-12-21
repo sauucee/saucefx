@@ -1,11 +1,11 @@
 //! `settings.txt` codec.
 //!
 //! Mirrors `loadGuiSettings` / `saveGuiSettings` in `src/gui/Main.cpp:537-605`:
-//! their six keys, plus the app's own `hinted=` marker, LF-terminated, split
-//! at the first `=`. Keys are matched case-sensitively as prefixes
-//! (`"theme="`), values are trimmed for theme/accent/autostart/output but
-//! kept verbatim for the device and port names so a sink identity is never
-//! replaced by its description.
+//! their six keys, plus the app's own `hinted=` and `accent-swatch=` markers,
+//! LF-terminated, split at the first `=`. Keys are matched case-sensitively as
+//! prefixes (`"theme="`), values are trimmed for theme/accent/autostart/
+//! output/swatch but kept verbatim for the device and port names so a sink
+//! identity is never replaced by its description.
 
 /// Dark/light theme, stored as `dark` / `light`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,8 +18,8 @@ pub enum ThemeMode {
 }
 
 /// The six persisted GUI settings, plus the app's own first-listen marker
-/// (the legacy file format has no counterpart for it; unknown keys are
-/// ignored by both readers).
+/// and accent swatch (the legacy file format has no counterpart for either;
+/// unknown keys are ignored by both readers).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuiSettings {
     /// Saved theme.
@@ -29,6 +29,12 @@ pub struct GuiSettings {
     /// Accent colour as ARGB with alpha forced to `0xff`, exactly like the
     /// source's `0xff000000u | rgb`.
     pub accent: u32,
+    /// Index of the selected accent swatch (`accent-swatch=`), written only
+    /// while `custom_accent` is false — a custom hex replaces the swatch.
+    /// Missing, non-numeric or too-large values decode to `None`; an index
+    /// beyond the shipped accent table is rejected by the UI when it is
+    /// re-applied, so it never moves the selection.
+    pub selected_accent: Option<usize>,
     /// Login autostart preference (`autostart=on|off`).
     pub autostart: bool,
     /// Whether the system default output is routed through SauceFX
@@ -48,6 +54,7 @@ impl Default for GuiSettings {
             theme: ThemeMode::Dark,
             custom_accent: false,
             accent: 0xffe6_3462,
+            selected_accent: None,
             autostart: true,
             output_routed: false,
             output_device: String::new(),
@@ -76,6 +83,11 @@ pub fn parse_settings(text: &str) -> GuiSettings {
             };
         } else if let Some(value) = line.strip_prefix("accent=") {
             apply_accent(&mut settings, value.trim());
+        } else if let Some(value) = line.strip_prefix("accent-swatch=") {
+            // A missing, non-numeric or out-of-`usize`-range value leaves the
+            // field at its `None` default; the last valid line wins, like
+            // every other key here.
+            settings.selected_accent = value.trim().parse().ok();
         } else if let Some(value) = line.strip_prefix("autostart=") {
             settings.autostart = !value.trim().eq_ignore_ascii_case("off");
         } else if let Some(value) = line.strip_prefix("output=") {
@@ -159,9 +171,17 @@ pub fn encode_settings(settings: &GuiSettings) -> Result<String, SettingsError> 
     } else {
         "default".to_string()
     };
+    // The swatch belongs to the default accent only: a custom hex replaces
+    // it, so the key is written when and only when custom mode is off. An
+    // empty swatch line keeps the legacy six-key byte layout untouched.
+    let swatch = match settings.selected_accent {
+        Some(index) if !settings.custom_accent => format!("accent-swatch={index}\n"),
+        _ => String::new(),
+    };
     Ok(format!(
         "theme={theme}\n\
          accent={accent}\n\
+         {swatch}\
          autostart={}\n\
          output={}\n\
          output-device={}\n\

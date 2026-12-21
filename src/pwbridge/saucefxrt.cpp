@@ -7,6 +7,7 @@
  */
 #include "fxpw.h"
 
+#include <locale.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,11 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
+	/* mbstowcs() for --preset is locale-dependent: under the
+	 * default C locale, non-ASCII paths fail to convert. Adopt
+	 * the user's locale, exactly like the Rust GUI host does. */
+	setlocale(LC_CTYPE, "");
+
 	const char *sink_name = NULL;
 	const char *out_name = NULL;
 	wchar_t preset_path[1024];
@@ -43,7 +49,13 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "--preset") && i + 1 < argc) {
 			size_t n = mbstowcs(preset_path, argv[++i],
 					    sizeof(preset_path) / sizeof(preset_path[0]) - 1);
-			have_preset = n != (size_t)-1;
+			if (n == (size_t)-1) {
+				fprintf(stderr,
+					"saucefxrt: --preset: cannot convert the path "
+					"in the current locale\n");
+				return 2;
+			}
+			have_preset = 1;
 		} else if (!strcmp(argv[i], "--out") && i + 1 < argc) {
 			out_name = argv[++i];
 		} else if (!strcmp(argv[i], "--sink-name") && i + 1 < argc) {

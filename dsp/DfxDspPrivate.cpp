@@ -26,6 +26,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "File.h"
 #include "qnt.h"
 #include <string>
+#include <mutex>
 
 #include "BinauralSyn.h"
 #include "ptutil/dfxp/u_dfxp.h"
@@ -209,6 +210,8 @@ int DfxDspPrivate::setSignalFormat(int i_bps, int i_nch, int i_srate, int i_vali
 
 void DfxDspPrivate::powerOn(bool on)
 {
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+
 	if (on)
 	{
 		if (dfxpSetButtonValue(dfxp_handle_, DFX_UI_BUTTON_BYPASS, 0) != OKAY)
@@ -225,6 +228,8 @@ void DfxDspPrivate::powerOn(bool on)
 
 bool DfxDspPrivate::isPowerOn()
 {
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+
 	int value;
 	
 	dfxpGetButtonValue(dfxp_handle_, DFX_UI_BUTTON_BYPASS, &value);
@@ -263,6 +268,8 @@ float DfxDspPrivate::getEffectValue(DfxDsp::Effect effect)
 
 void DfxDspPrivate::setEffectValue(DfxDsp::Effect effect, float value)
 {
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+
 	int button;
 	int knob;
 

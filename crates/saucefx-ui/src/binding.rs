@@ -1167,6 +1167,13 @@ impl UiBinding {
         self.custom_accent = custom;
     }
 
+    /// Index of the selected accent swatch, as the swatches set it. Always a
+    /// valid `ACCENTS` index; the custom hex is tracked separately and does
+    /// not move this. The host persists it so the pick survives a restart.
+    pub fn selected_accent(&self) -> usize {
+        self.selected_accent
+    }
+
     /// The accent actually drawn: `App.tsx` uses the Rose fallback unless the
     /// custom flag is on *and* the stored hex is valid.
     pub fn display_accent(&self) -> u32 {
