@@ -24,6 +24,8 @@ pkgbase = saucefx
 	depends = libxkbcommon
 	depends = libglvnd
 	depends = hicolor-icon-theme
+	depends = curl
+	depends = gnupg
 	source = https://github.com/sauucee/saucefx/archive/refs/tags/v0.3.9.tar.gz
 	sha256sums = 1791835e93ddaf03bfd3382c0986d8743f25785a753830b2de0d6f6cd30b2f1b
 
