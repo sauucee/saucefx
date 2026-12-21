@@ -1260,6 +1260,15 @@ static void session_teardown(FXPW *a)
 	a->route_retry_ms = 0.0;
 	a->port_retry_ms = 0.0;
 	a->render_retry_ms = 0.0;
+	/* preset_retry_ms is an absolute deadline on clock_ms, which
+	 * restarts from 0 below; a stale value from the previous session
+	 * would delay a still-pending preset push (and the powerOn inside
+	 * that branch) for many seconds after a reconnect. The field is
+	 * preset-cluster state, so the reset takes preset_mtx. */
+	{
+		std::lock_guard<std::mutex> lk(a->preset_mtx);
+		a->preset_retry_ms = 0.0;
+	}
 	a->clock_ms = 0.0;
 	a->timer = NULL; /* destroyed with the loop */
 	a->connected.store(false, std::memory_order_release);
