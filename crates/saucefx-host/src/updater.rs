@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use futures_lite::io::AsyncReadExt;
 use futures_lite::{StreamExt, future};
-use saucefx_core::updates::UpdateStatus;
+use saucefx_core::updates::{RESTART_WITHOUT_NETWORK, UpdateStatus};
 use zbus::zvariant::{Fd, OwnedObjectPath, OwnedValue, Value};
 
 const APP_ID: &str = "io.github.sauucee.SauceFX";
@@ -261,8 +261,11 @@ async fn update(
     let status = if status == UpdateStatus::UpToDate {
         let verification = match source_verifier {
             Some(check) => check(),
-            None => verify_update_source_blocking(&running.installation, running)
-                .map_err(SourceProblem::message),
+            None => {
+                let flatpak_info = std::fs::read_to_string("/.flatpak-info").unwrap_or_default();
+                verify_update_source_blocking(&running.installation, running)
+                    .map_err(|problem| source_problem_message(problem, &flatpak_info))
+            }
         };
         finalize_status(status, verification)
     } else {
@@ -303,6 +306,48 @@ impl SourceProblem {
             Self::Unreadable => "Could not verify the update source for this installation. Reinstall SauceFX from its .flatpakref.".into(),
         }
     }
+}
+
+/// A check that could not reach the update source after a portal restart from
+/// an older, network-less version is really a one-time sandbox inheritance
+/// problem: quitting and reopening the app runs it with network again.
+fn source_problem_message(problem: SourceProblem, flatpak_info: &str) -> String {
+    if problem == SourceProblem::Unreachable && restarted_without_network(flatpak_info) {
+        RESTART_WITHOUT_NETWORK.into()
+    } else {
+        problem.message()
+    }
+}
+
+/// Reads network from `[Context] shared=` and the portal's
+/// `[Instance] extra-args=`. A normal launch has `shared=ipc;network;`; a
+/// restart from an older version has no `network` in `shared=` and the portal
+/// adds `--unshare=network`.
+fn restarted_without_network(flatpak_info: &str) -> bool {
+    let mut section = "";
+    let mut shared_without_network = false;
+    let mut unshares_network = false;
+    for line in flatpak_info.lines().map(str::trim) {
+        if line.starts_with('[') && line.ends_with(']') {
+            section = &line[1..line.len() - 1];
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match (section, key) {
+            ("Context", "shared") => {
+                shared_without_network = !value.split(';').any(|share| share == "network")
+            }
+            ("Instance", "extra-args") => {
+                unshares_network = value
+                    .split_whitespace()
+                    .any(|arg| arg == "--unshare=network")
+            }
+            _ => {}
+        }
+    }
+    shared_without_network || unshares_network
 }
 
 fn deployment_origin(installation: &Path, running: &Deployment) -> Result<String, SourceProblem> {
@@ -1695,5 +1740,60 @@ mod tests {
             Err(SourceProblem::Untrusted),
             "a missing trusted-key file must not be trusted"
         );
+    }
+
+    const NORMAL_FLATPAK_INFO: &str = "[Application]\nname=io.github.sauucee.SauceFX\n[Context]\nshared=ipc;network;\n[Instance]\nextra-args=\n";
+    const PORTAL_RESTART_FLATPAK_INFO: &str = "[Application]\nname=io.github.sauucee.SauceFX\n[Context]\nshared=ipc;\n[Instance]\nextra-args=--unshare=network\n";
+
+    #[test]
+    fn restarted_without_network_reads_context_and_extra_args() {
+        assert!(!restarted_without_network(NORMAL_FLATPAK_INFO));
+        assert!(restarted_without_network(PORTAL_RESTART_FLATPAK_INFO));
+        // Either signal alone is enough.
+        assert!(restarted_without_network(
+            "[Context]\nshared=ipc;\n[Instance]\nextra-args=\n"
+        ));
+        assert!(restarted_without_network(
+            "[Context]\nshared=ipc;network;\n[Instance]\nextra-args=--restart-wait --unshare=network\n"
+        ));
+        // Unknown or empty metadata must not claim a restart.
+        assert!(!restarted_without_network(""));
+        assert!(!restarted_without_network(
+            "[Application]\nname=io.github.sauucee.SauceFX\n"
+        ));
+    }
+
+    #[test]
+    fn unreachable_after_restart_without_network_explains_the_restart() {
+        assert_eq!(
+            source_problem_message(SourceProblem::Unreachable, PORTAL_RESTART_FLATPAK_INFO),
+            RESTART_WITHOUT_NETWORK
+        );
+        assert_eq!(
+            source_problem_message(SourceProblem::Unreachable, NORMAL_FLATPAK_INFO),
+            SourceProblem::Unreachable.message()
+        );
+        assert_eq!(
+            SourceProblem::Unreachable.message(),
+            "Could not reach the SauceFX update source. Check your connection and try again."
+        );
+    }
+
+    #[test]
+    fn restart_without_network_does_not_hide_other_source_problems() {
+        for problem in [
+            SourceProblem::NoRemote,
+            SourceProblem::WrongRemote,
+            SourceProblem::Untrusted,
+            SourceProblem::InvalidSummary,
+            SourceProblem::Stale,
+            SourceProblem::Unreadable,
+        ] {
+            assert_eq!(
+                source_problem_message(problem, PORTAL_RESTART_FLATPAK_INFO),
+                problem.message(),
+                "{problem:?}"
+            );
+        }
     }
 }
