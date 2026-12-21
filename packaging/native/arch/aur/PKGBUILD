@@ -1,10 +1,10 @@
 # Maintainer: SauceFX <sauucee@users.noreply.github.com>
-# Source build of the native Rust/Slint UI, pinned to the v0.3.0 release
+# Source build of the native Rust/Slint UI, pinned to the v0.3.9 release
 # tag. The same recipe is built and smoke-tested on GitHub CI (Arch
 # container) for every release. Submit to AUR under the maintainer's own
 # account; see SUBMIT.md.
 pkgname=saucefx
-pkgver=0.3.0
+pkgver=0.3.9
 pkgrel=1
 pkgdesc="Sound EQ and audio enhancement for Linux (native Rust/Slint UI)"
 arch=('x86_64')
@@ -15,7 +15,7 @@ depends=(pipewire pipewire-pulse libpulse zenity fontconfig freetype2
 makedepends=(rust clang ninja pkgconf pipewire libpulse libxkbcommon
              fontconfig freetype2 libglvnd)
 source=("https://github.com/sauucee/saucefx/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('746b352f7761f92cca55d51895878c5d7912372c5ee9cf6457c1ff799e349e3c')
+sha256sums=('1791835e93ddaf03bfd3382c0986d8743f25785a753830b2de0d6f6cd30b2f1b')
 
 build() {
     cd "saucefx-$pkgver"
