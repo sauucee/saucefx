@@ -196,6 +196,12 @@ struct FXPW {
 	unsigned int gate_seq;
 	std::atomic<unsigned int> dsp_change_seq{0};
 
+	/* Preset/power handoff: preset_mtx guards these fields plus
+	 * dsp_inited and preset_retry_ms above. Bridge paths snapshot
+	 * under the lock and run engine I/O on the locals (copy-then-
+	 * release); the fields stay plain so the single-threaded
+	 * silencefloor harness can still write them directly. */
+	std::mutex preset_mtx;
 	bool power_on;              /* GUI power switch */
 	bool pending_preset;         /* push this preset on the next buffer */
 	std::wstring pending_preset_path;
@@ -304,28 +310,53 @@ static int push_preset(FXPW *a, const std::wstring &path)
 
 static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 {
-	bool first = !a->dsp_inited;
+	/* Snapshot the preset/power handoff under preset_mtx and copy the
+	 * path out: fxpw_load_preset() reassigns pending_preset_path on the
+	 * caller thread, so the audio worker must never touch the shared
+	 * wstring after the locked copy, and no lock may be held across
+	 * push_preset()/powerOn() (loadPreset is blocking file I/O). */
+	bool first;
+	bool due;
+	bool power;
+	std::wstring path;
+	{
+		std::lock_guard<std::mutex> lk(a->preset_mtx);
+		first = !a->dsp_inited;
+		due = a->pending_preset && a->clock_ms >= a->preset_retry_ms;
+		power = a->power_on;
+		if (due)
+			path = a->pending_preset_path;
+	}
 
 	/* First call commonly returns NOT_OKAY until fully_initialized
 	 * (matches AudioPassthruPrivate.cpp:533); call every buffer like
 	 * the Windows code does. */
 	a->dsp->setSignalFormat(bps, nch, srate, bps);
-	a->dsp_inited = true;
+	{
+		std::lock_guard<std::mutex> lk(a->preset_mtx);
+		a->dsp_inited = true;
+		if (due)
+			a->pending_preset = false;
+	}
 
-	if (a->pending_preset && a->clock_ms >= a->preset_retry_ms) {
-		a->pending_preset = false;
-		if (push_preset(a, a->pending_preset_path) != 0) {
+	if (due) {
+		/* RESIDUAL WINDOW: this worker-thread push and a caller-thread
+		 * fxpw_load_preset() push can still enter loadPreset() at the
+		 * same time (fxpw.h single-mutator contract; serializing the
+		 * two is a separate decision). */
+		if (push_preset(a, path) != 0) {
 			/* Keep the request and the caller's power state; retry on a
 			 * 500 ms cadence instead of every buffer, so a path that
 			 * never loads (deleted file, dead network mount) cannot put
 			 * failed opens on the audio thread indefinitely. */
+			std::lock_guard<std::mutex> lk(a->preset_mtx);
 			a->pending_preset = true;
 			a->preset_retry_ms = a->clock_ms + 500.0;
 		}
-		a->dsp->powerOn(a->power_on);
+		a->dsp->powerOn(power);
 		log_info(a, "dsp powered on (with preset)");
 	} else if (first) {
-		a->dsp->powerOn(a->power_on);
+		a->dsp->powerOn(power);
 		log_info(a, "dsp powered on");
 	}
 }
@@ -1364,6 +1395,11 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	a->power_on = true;
 	a->state = FXPW_STATE_WAIT;
 	a->make_default = make_default != 0;
+	/* Pre-spawn cluster writes (power_on above, the pending path and
+	 * flag here): no other thread exists yet and the worker is created
+	 * below, so thread-create's happens-before orders them ahead of
+	 * every dsp_setup() read; preset_mtx only guards the post-start
+	 * handoff. */
 	if (preset_path != NULL)
 		a->pending_preset_path.assign(preset_path);
 	if (!a->pending_preset_path.empty())
@@ -1525,28 +1561,46 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 	if (h == NULL || path == NULL)
 		return -1;
 
-	h->pending_preset_path.assign(path);
+	/* Handoff snapshot under preset_mtx: assign the path and the queue
+	 * flag, read dsp_inited, and copy the path out; the blocking
+	 * loadPreset() below then runs on the local with no lock held and
+	 * never touches the shared wstring (dsp_setup() copy-constructs
+	 * from it on the audio thread). */
+	bool inited;
+	std::wstring local;
+	{
+		std::lock_guard<std::mutex> lk(h->preset_mtx);
+		h->pending_preset_path.assign(path);
+		inited = h->dsp_inited;
 
-	/* The engine is already running in the normal GUI case. Applying
-	 * the preset now is enough; leaving pending_preset set would make
-	 * dsp_setup() push the .fac a second time on the next buffer and
-	 * overwrite restored session values. Only queue for the first
-	 * buffer when the DSP has not been initialized yet. */
-	if (h->dsp_inited) {
-		h->pending_preset = false;
-		int rc = push_preset(h, h->pending_preset_path);
-		if (rc != 0)
+		/* The engine is already running in the normal GUI case. Applying
+		 * the preset now is enough; leaving pending_preset set would make
+		 * dsp_setup() push the .fac a second time on the next buffer and
+		 * overwrite restored session values. Only queue for the first
+		 * buffer when the DSP has not been initialized yet. */
+		h->pending_preset = !inited;
+		local = h->pending_preset_path;
+	}
+
+	if (inited) {
+		/* RESIDUAL WINDOW: this caller-thread push and the worker's
+		 * dsp_setup() retry push can still enter loadPreset() at the
+		 * same time (fxpw.h single-mutator contract; serializing the
+		 * two is a separate decision). */
+		int rc = push_preset(h, local);
+		if (rc != 0) {
+			std::lock_guard<std::mutex> lk(h->preset_mtx);
 			h->pending_preset = true;
+			h->preset_retry_ms = h->clock_ms + 500.0;
+		}
 		invalidate_gate(h);
 		return rc;
 	}
 
-	h->pending_preset = true;
-
 	/* Try immediately; if the engine is not initialized yet the call
 	 * no-ops engine-side and the pending push fires on the next buffer
 	 * (dsp_setup) exactly like a startup preset would. */
-	int rc = push_preset(h, h->pending_preset_path);
+	int rc = push_preset(h, local);
 	invalidate_gate(h);
 	return rc;
 }
@@ -1555,14 +1609,26 @@ extern "C" void fxpw_set_power(FXPW *h, int on)
 {
 	if (h == NULL)
 		return;
-	h->power_on = on != 0;
-	h->dsp->powerOn(h->power_on);
+	/* power_on is cluster state: write and read it under preset_mtx,
+	 * then run the engine call on the local with no lock held (same
+	 * copy-then-release shape as the preset handoff). */
+	bool power;
+	{
+		std::lock_guard<std::mutex> lk(h->preset_mtx);
+		h->power_on = on != 0;
+		power = h->power_on;
+	}
+	h->dsp->powerOn(power);
 	invalidate_gate(h);
 }
 
 extern "C" int fxpw_get_power(FXPW *h)
 {
-	return h != NULL && h->power_on;
+	if (h == NULL)
+		return 0;
+	/* Cluster read: guarded like the write in fxpw_set_power(). */
+	std::lock_guard<std::mutex> lk(h->preset_mtx);
+	return h->power_on;
 }
 
 extern "C" void fxpw_set_effect_value(FXPW *h, int effect, float value)
