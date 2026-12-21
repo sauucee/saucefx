@@ -34,8 +34,9 @@ jobs:
 
       # Skia's C++ build needs a recent clang; jammy's default is too old.
       - name: Install LLVM 18
+        # llvm.sh vendored from https://apt.llvm.org/llvm.sh on 2026-12-22; sha256 03878e08f47b66cc95bc4b544b0db3c6d9ce8d60e6cf2492ae357984330a9eae
         run: |
-          curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s 18
+          sudo bash packaging/native/ci/llvm.sh 18
           sudo apt-get install -y libclang-18-dev
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100
           sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-18 100
@@ -366,8 +367,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install LLVM 18
+        # llvm.sh vendored from https://apt.llvm.org/llvm.sh on 2026-12-22; sha256 03878e08f47b66cc95bc4b544b0db3c6d9ce8d60e6cf2492ae357984330a9eae
         run: |
-          curl -fsSL https://apt.llvm.org/llvm.sh | sudo bash -s 18
+          sudo bash packaging/native/ci/llvm.sh 18
           sudo apt-get install -y libclang-18-dev
           sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100
           sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-18 100
