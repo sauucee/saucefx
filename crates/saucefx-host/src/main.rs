@@ -209,9 +209,20 @@ fn save_state(
         output_port: output.preferred_port.clone(),
         first_listen_hinted: binding.first_listen_hinted(),
     };
-    let Ok(settings_text) = encode_settings(&gui) else {
-        return;
-    };
+    // settings.txt and preset-session.txt are independent state: a failure to
+    // encode one must not block the other's write. encode_session fails on a
+    // preset path containing a line break (the scanner admits such file names)
+    // or an engine reporting no EQ bands; bailing out of the whole save there
+    // used to drop every settings write — theme, accent, autostart, output
+    // preference — for as long as the unencodable selection persisted.
+    if let Ok(settings_text) = encode_settings(&gui) {
+        let mut last = last_written.borrow_mut();
+        if last.0 != settings_text
+            && write_state_file(&state_dir.join("settings.txt"), &settings_text)
+        {
+            last.0 = settings_text;
+        }
+    }
 
     let path = binding.selected_preset_path().to_string();
     let factory_preset = if !path.is_empty() && Path::new(&path).parent() == Some(factory_dir) {
@@ -236,19 +247,13 @@ fn save_state(
         eq_freqs,
         eq_gains,
     };
-    let Ok(session_text) = encode_session(&session) else {
-        return;
-    };
-
-    let mut last = last_written.borrow_mut();
-    if last.0 != settings_text && write_state_file(&state_dir.join("settings.txt"), &settings_text)
-    {
-        last.0 = settings_text;
-    }
-    if last.1 != session_text
-        && write_state_file(&state_dir.join("preset-session.txt"), &session_text)
-    {
-        last.1 = session_text;
+    if let Ok(session_text) = encode_session(&session) {
+        let mut last = last_written.borrow_mut();
+        if last.1 != session_text
+            && write_state_file(&state_dir.join("preset-session.txt"), &session_text)
+        {
+            last.1 = session_text;
+        }
     }
 }
 

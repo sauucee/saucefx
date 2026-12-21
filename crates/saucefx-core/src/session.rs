@@ -267,3 +267,58 @@ pub fn encode_session(session: &PresetSession) -> Result<String, SessionError> {
     }
     Ok(text)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_session() -> PresetSession {
+        let mut eq_freqs = [0.0; SESSION_MAX_BANDS];
+        eq_freqs[0] = 100.0;
+        eq_freqs[1] = 1000.0;
+        let mut eq_gains = [0.0; SESSION_MAX_BANDS];
+        eq_gains[0] = -3.5;
+        eq_gains[1] = 2.25;
+        PresetSession {
+            preset_path: "/presets/Default.fac".to_string(),
+            factory_preset: Some("Default.fac".to_string()),
+            power: true,
+            effects: [1.0; SESSION_EFFECT_COUNT],
+            eq_bands: 2,
+            eq_freqs,
+            eq_gains,
+        }
+    }
+
+    #[test]
+    fn a_complete_session_encodes() {
+        let text = encode_session(&valid_session()).expect("a complete session encodes");
+        assert!(text.contains("preset=/presets/Default.fac\n"));
+        assert!(text.contains("bands=2\n"));
+    }
+
+    #[test]
+    fn a_preset_path_with_a_line_break_cannot_be_encoded() {
+        // Linux allows '\n' in file names and the preset scanner offers such
+        // files, so the host must treat this rejection as one file's problem:
+        // the session goes unsaved, but the settings must still be written.
+        let mut session = valid_session();
+        session.preset_path = "/presets/Bad\nName.fac".to_string();
+        assert_eq!(
+            encode_session(&session),
+            Err(SessionError::UnrepresentableName)
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_eq_bands_cannot_be_encoded() {
+        // An engine reporting zero bands would otherwise poison every save,
+        // settings included, for the whole process lifetime.
+        let mut session = valid_session();
+        session.eq_bands = 0;
+        assert_eq!(
+            encode_session(&session),
+            Err(SessionError::BandCountOutOfRange(0))
+        );
+    }
+}
