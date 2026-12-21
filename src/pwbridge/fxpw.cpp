@@ -130,7 +130,7 @@ struct FXPW {
 	struct spa_hook registry_listener;
 	struct spa_source *timer;
 
-	int state;             /* FXPW_STATE_* */
+	std::atomic<int> state{0}; /* FXPW_STATE_* */
 	double clock_ms;       /* loop ticks for startup timeouts/statistics */
 	int rc;
 
@@ -176,8 +176,8 @@ struct FXPW {
 	char instance_tag[32]; /* "fxpw-<pid>-<starttime>", disambiguates our sink */
 
 	/* negotiated capture format */
-	int ch;
-	int rate;
+	std::atomic<int> ch{0};
+	std::atomic<int> rate{0};
 	/* negotiated render rate; the fallback frame request converts the
 	 * graph quantum with the render stream's rate, not the capture's */
 	std::atomic<int> render_rate{0};
@@ -236,7 +236,7 @@ static void set_error(FXPW *a, const char *msg)
 	{
 		std::lock_guard<std::mutex> lk(a->mtx);
 		a->failed = true;
-		a->state = FXPW_STATE_ERROR;
+		a->state.store(FXPW_STATE_ERROR, std::memory_order_release);
 		if (a->err_buf[0] == '\0')
 			snprintf(a->err_buf, sizeof(a->err_buf), "%s", msg);
 		if (a->loop != nullptr)
@@ -252,9 +252,9 @@ static void request_reconnect(FXPW *a, const char *why)
 {
 	{
 		std::lock_guard<std::mutex> lk(a->mtx);
-		if (a->state == FXPW_STATE_RECONNECT)
+		if (a->state.load(std::memory_order_acquire) == FXPW_STATE_RECONNECT)
 			return;
-		a->state = FXPW_STATE_RECONNECT;
+		a->state.store(FXPW_STATE_RECONNECT, std::memory_order_release);
 		a->connected.store(false, std::memory_order_release);
 		a->reconnect_requested.store(true, std::memory_order_release);
 		if (a->loop != nullptr)
@@ -387,7 +387,8 @@ static void capture_process(void *data)
 		return;
 	}
 
-	const int nch = a->ch > 0 ? a->ch : 2;
+	const int nch = a->ch.load(std::memory_order_acquire) > 0
+		? a->ch.load(std::memory_order_acquire) : 2;
 	float *src = (float *)((uint8_t *)d->data + d->chunk->offset);
 	long frames = (long)d->chunk->size / (long)(sizeof(float) * nch);
 
@@ -395,7 +396,7 @@ static void capture_process(void *data)
 		/* Unconditional, exactly as before: format, preset and first
 		 * power-on still get serviced on every buffer. Only the
 		 * processor call below can be skipped. */
-		dsp_setup(a, 32, nch, a->rate);
+		dsp_setup(a, 32, nch, a->rate.load(std::memory_order_acquire));
 
 		/* A control mutation bumps the sequence after it changes the
 		 * engine; a new negotiation changes the windows. Either way
@@ -406,15 +407,16 @@ static void capture_process(void *data)
 			a->gate_seq = seq;
 			saucefx_gate_reset(&a->gate);
 		}
-		if (nch != a->gate_ch || a->rate != a->gate_rate) {
+		const int cur_rate = a->rate.load(std::memory_order_acquire);
+		if (nch != a->gate_ch || cur_rate != a->gate_rate) {
 			a->gate_ch = nch;
-			a->gate_rate = a->rate;
+			a->gate_rate = cur_rate;
 			saucefx_gate_init(&a->gate,
-				a->rate > 0 ? a->rate : 0);
+				cur_rate > 0 ? cur_rate : 0);
 		}
 
 		/* Unknown rate fails open: in_zero stays false. */
-		int in_zero = a->rate > 0 &&
+		int in_zero = cur_rate > 0 &&
 			saucefx_gate_zero(src, frames * nch);
 
 		if (saucefx_gate_decision(&a->gate, in_zero, frames)) {
@@ -506,19 +508,23 @@ static void capture_param_changed(void *data, uint32_t id, const struct spa_pod 
 	if (spa_format_audio_raw_parse(param, &info.info.raw) < 0)
 		return;
 
-	a->ch = info.info.raw.channels;
-	a->rate = info.info.raw.rate;
+	a->ch.store(info.info.raw.channels, std::memory_order_release);
+	a->rate.store(info.info.raw.rate, std::memory_order_release);
 	/* The engine processes 16-192 kHz at up to 8 channels (u_dfxp.h) and
 	 * only flags unsupported formats silently (dfxpBeginProcess's
 	 * unsupported_format_flag); the virtual sink and its monitor are
 	 * stereo, and the render path derives its stride from the capture
 	 * channel count. Fail loudly on anything the engine would process to
 	 * nothing instead of playing unprocessed audio. */
-	if (a->rate < 16000 || a->rate > 192000 || a->ch != 2) {
+	if (a->rate.load(std::memory_order_acquire) < 16000 ||
+	    a->rate.load(std::memory_order_acquire) > 192000 ||
+	    a->ch.load(std::memory_order_acquire) != 2) {
 		bridge_failure(a, "unsupported capture format from the audio server");
 		return;
 	}
-	log_info(a, "capture negotiated: %d ch @ %d Hz, float32", a->ch, a->rate);
+	log_info(a, "capture negotiated: %d ch @ %d Hz, float32",
+		 a->ch.load(std::memory_order_acquire),
+		 a->rate.load(std::memory_order_acquire));
 }
 
 /* ------------------------------------------------------------------ */
@@ -573,7 +579,7 @@ static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
 	const auto *position = a->render_position.load(std::memory_order_acquire);
 	int rate = a->render_rate.load(std::memory_order_relaxed) > 0
 		? a->render_rate.load(std::memory_order_relaxed)
-		: a->rate;
+		: a->rate.load(std::memory_order_acquire);
 	if (position != nullptr && position->clock.rate.denom > 0 && rate > 0)
 		return (uint64_t)ceil((double)position->clock.duration * rate *
 			position->clock.rate.num / position->clock.rate.denom);
@@ -601,7 +607,8 @@ static void render_process(void *data)
 		return;
 	}
 
-	const int nch = a->ch > 0 ? a->ch : 2;
+	const int nch = a->ch.load(std::memory_order_acquire) > 0
+		? a->ch.load(std::memory_order_acquire) : 2;
 	long frames = (long)d->maxsize / (long)(sizeof(float) * nch);
 	/* maxsize is allocation capacity, not the current graph quantum. Filling
 	 * it can queue many cycles of audio (or silence) in PipeWire's adapter. */
@@ -698,8 +705,8 @@ static void on_global_remove(void *data, uint32_t id)
 	 * monitor. Alongside the sink, unload our own module first so the
 	 * respawn cannot stack a second one. */
 	if (a->sink_node_id != 0 && id == a->sink_node_id &&
-	    a->state != FXPW_STATE_ERROR &&
-	    a->state != FXPW_STATE_RECONNECT) {
+	    a->state.load(std::memory_order_acquire) != FXPW_STATE_ERROR &&
+	    a->state.load(std::memory_order_acquire) != FXPW_STATE_RECONNECT) {
 		a->sink_node_id = 0;
 		bridge_failure(a, "virtual sink disappeared");
 		return;
@@ -1135,7 +1142,7 @@ static void connect_streams(FXPW *a)
 		return;
 	}
 
-	a->state = FXPW_STATE_PREFILL;
+	a->state.store(FXPW_STATE_PREFILL, std::memory_order_release);
 	a->clock_ms = 0.0;
 	log_info(a, "capture connected; waiting for format negotiation...");
 }
@@ -1144,10 +1151,10 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 {
 	a->clock_ms += 100.0 * (expirations > 0 ? (double)expirations : 1.0);
 
-	switch (a->state) {
+	switch (a->state.load(std::memory_order_acquire)) {
 	case FXPW_STATE_WAIT:
 		if (a->sink_node_id != 0) {
-			a->state = FXPW_STATE_CONNECT;
+			a->state.store(FXPW_STATE_CONNECT, std::memory_order_release);
 			connect_streams(a);
 		} else if (a->clock_ms > 5000.0) {
 			/* Fatal before the pipeline ever ran; during a reconnect the
@@ -1160,8 +1167,9 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 	case FXPW_STATE_PREFILL:
 		/* Retain the public startup state code, but do not build an audio
 		 * prefill. Capture intentionally drops audio until an output exists. */
-		if (a->rate > 0 || a->clock_ms > 2000.0) {
-			a->state = FXPW_STATE_RUN;
+		if (a->rate.load(std::memory_order_acquire) > 0 ||
+		    a->clock_ms > 2000.0) {
+			a->state.store(FXPW_STATE_RUN, std::memory_order_release);
 			a->stats_ms = a->clock_ms;
 			/* A session that reaches RUN clears the reconnect backoff:
 			 * the next loss should recover quickly, not at the cap. */
@@ -1190,16 +1198,17 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 	case FXPW_STATE_RUN:
 		if (a->clock_ms - a->stats_ms >= 5000.0) {
 			a->stats_ms = a->clock_ms;
+			const int cur_rate = a->rate.load(std::memory_order_acquire);
 			log_info(a, "processed %.1f s of audio (dropped %lld, "
 				 "underruns %lld, ring %zu fr)",
 				 a->frames_captured /
-				 (double)(a->rate > 0 ? a->rate : 48000),
+				 (double)(cur_rate > 0 ? cur_rate : 48000),
 				 a->frames_dropped.load(), a->underruns.load(),
 				 ring_avail(&a->ring));
 		}
 		break;
 	}
-	if (a->state != FXPW_STATE_ERROR)
+	if (a->state.load(std::memory_order_acquire) != FXPW_STATE_ERROR)
 		update_output(a);
 }
 
@@ -1243,8 +1252,8 @@ static void session_teardown(FXPW *a)
 	a->render_node_id = 0;
 	a->render_failed = false;
 	a->output_nodes.clear();
-	a->rate = 0;
-	a->ch = 0;
+	a->rate.store(0, std::memory_order_release);
+	a->ch.store(0, std::memory_order_release);
 	a->has_render.store(false, std::memory_order_release);
 	a->render_rate_match.store(nullptr, std::memory_order_release);
 	a->render_position.store(nullptr, std::memory_order_release);
@@ -1263,8 +1272,8 @@ static void bridge_thread_main(FXPW *a)
 
 	for (;;) {
 		a->reconnect_requested.store(false, std::memory_order_release);
-		if (a->state != FXPW_STATE_ERROR)
-			a->state = FXPW_STATE_WAIT;
+		if (a->state.load(std::memory_order_acquire) != FXPW_STATE_ERROR)
+			a->state.store(FXPW_STATE_WAIT, std::memory_order_release);
 
 		a->loop = pw_main_loop_new(NULL);
 		a->ctx = pw_context_new(pw_main_loop_get_loop(a->loop), NULL, 0);
@@ -1393,7 +1402,7 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	a->stats = stats != 0;
 	a->quiet = quiet != 0;
 	a->power_on = true;
-	a->state = FXPW_STATE_WAIT;
+	a->state.store(FXPW_STATE_WAIT, std::memory_order_release);
 	a->make_default = make_default != 0;
 	/* Pre-spawn cluster writes (power_on above, the pending path and
 	 * flag here): no other thread exists yet and the worker is created
@@ -1864,8 +1873,8 @@ extern "C" void fxpw_get_stats(FXPW *h, long long *frames, long long *dropped,
 	if (frames) *frames = h->frames_captured;
 	if (dropped) *dropped = h->frames_dropped;
 	if (underruns) *underruns = h->underruns;
-	if (rate) *rate = h->rate;
-	if (channels) *channels = h->ch;
-	if (state) *state = h->state;
+	if (rate) *rate = h->rate.load(std::memory_order_acquire);
+	if (channels) *channels = h->ch.load(std::memory_order_acquire);
+	if (state) *state = h->state.load(std::memory_order_acquire);
 	if (ring_frames) *ring_frames = (int)ring_avail(&h->ring);
 }
