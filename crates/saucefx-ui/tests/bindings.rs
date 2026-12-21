@@ -1610,6 +1610,137 @@ fn session_capture_rejects_invalid_gains_and_keeps_fractional_ones() {
 }
 
 #[test]
+fn session_restore_replays_values_without_moving_the_reset_baseline() {
+    let mut binding = UiBinding::default();
+    // The host restore_session picks the saved preset first, so the reset
+    // baseline is the preset's values; the session replay then lands on top.
+    assert!(binding.choose_preset(3), "Music is selectable");
+    let factory = factory_fixtures();
+    let chosen = &factory[2];
+    assert_eq!(binding.preset_name(), "Music");
+    let baseline_eq = binding.eq_gains();
+    let baseline_effects = binding.effects();
+    assert!(!binding.edited(), "the chosen preset is the clean baseline");
+
+    // A saved session stores the real engine values of the unsaved tweaks,
+    // fractional gains included: restore never snaps to the 1 dB step.
+    let mut session_eq = [0.0f32; BAND_COUNT];
+    session_eq[4] = 6.5;
+    session_eq[17] = -3.25;
+    let mut session_effects = [0.0f32; EFFECT_COUNT];
+    session_effects[0] = 8.0;
+    session_effects[2] = 2.5;
+    assert_ne!(session_eq[4], baseline_eq[4], "the session edits band 4");
+    assert_ne!(session_eq[17], baseline_eq[17], "the session edits band 17");
+    assert_ne!(
+        session_effects[0], baseline_effects[0],
+        "the session edits the rack"
+    );
+
+    // The replay applies the session values verbatim...
+    assert!(binding.restore_live_values(&session_effects, &session_eq));
+    assert_eq!(binding.eq_gains()[4], 6.5, "the session gain is applied");
+    assert_eq!(
+        binding.eq_gains()[17],
+        -3.25,
+        "fractional session gains are exact"
+    );
+    assert_eq!(binding.effects()[0], 8.0);
+    assert_eq!(binding.effects()[2], 2.5);
+    assert!(
+        binding.edited(),
+        "the replayed tweaks differ from the baseline"
+    );
+
+    // ...but mark_applied is NOT called: the baseline still holds the preset.
+    assert_eq!(binding.state().applied_eq_gain(4), Some(chosen.eq[4]));
+    assert_eq!(binding.state().applied_eq_gain(17), Some(chosen.eq[17]));
+    assert_eq!(binding.state().applied_effect(0), Some(chosen.effects[0]));
+
+    // Right-click/band Reset therefore restores the PRESET value, not the
+    // restored session value.
+    assert_eq!(binding.reset_eq_band(4), EditOutcome::Applied);
+    assert_eq!(
+        binding.eq_gains()[4],
+        chosen.eq[4],
+        "band Reset restores the preset"
+    );
+    assert_eq!(binding.reset_eq_band(17), EditOutcome::Applied);
+    assert_eq!(binding.eq_gains()[17], chosen.eq[17]);
+    assert_eq!(binding.reset_effect(0), EditOutcome::Applied);
+    assert_eq!(
+        binding.effects()[0],
+        chosen.effects[0],
+        "the rack reset restores the preset"
+    );
+
+    // The Equalizer panel's reset icon and the rack reset likewise return
+    // everything to the preset baseline.
+    binding.reset_eq();
+    assert_eq!(
+        binding.eq_gains(),
+        baseline_eq,
+        "Reset equalizer restores the preset's bands"
+    );
+    binding.reset_effects();
+    assert_eq!(
+        binding.effects(),
+        baseline_effects,
+        "the rack reset restores the preset"
+    );
+    assert!(
+        !binding.edited(),
+        "the binding is clean against the preset baseline"
+    );
+}
+
+#[test]
+fn apply_captured_values_moves_the_baseline_unlike_session_restore() {
+    let mut binding = UiBinding::default();
+    assert!(binding.choose_preset(3), "Music is selectable");
+    let factory = factory_fixtures();
+    let chosen = &factory[2];
+
+    // The sibling path used for preset selection DOES mark the values as
+    // applied: the captured values become the new reset baseline.
+    let mut captured_eq = [0.0f32; BAND_COUNT];
+    captured_eq[4] = 6.5;
+    captured_eq[17] = -3.25;
+    let mut captured_effects = [0.0f32; EFFECT_COUNT];
+    captured_effects[0] = 8.0;
+    assert!(binding.apply_captured_values(&captured_effects, &captured_eq));
+    assert_eq!(binding.state().applied_eq_gain(4), Some(6.5));
+    assert_eq!(binding.state().applied_eq_gain(17), Some(-3.25));
+    assert_eq!(binding.state().applied_effect(0), Some(8.0));
+    assert!(
+        !binding.edited(),
+        "the captured values are the new clean baseline"
+    );
+
+    // So a band reset now restores the captured value, not the preset's.
+    assert_eq!(binding.reset_eq_band(4), EditOutcome::Applied);
+    assert_eq!(
+        binding.eq_gains()[4],
+        6.5,
+        "the captured value is the baseline"
+    );
+    assert_ne!(
+        binding.eq_gains()[4],
+        chosen.eq[4],
+        "the preset baseline moved"
+    );
+    binding.set_eq_gain(17, 9.0);
+    assert_eq!(binding.reset_eq_band(17), EditOutcome::Applied);
+    assert_eq!(
+        binding.eq_gains()[17],
+        -3.25,
+        "the fractional capture is restored exactly"
+    );
+    assert_eq!(binding.reset_effect(0), EditOutcome::Applied);
+    assert_eq!(binding.effects()[0], 8.0);
+}
+
+#[test]
 fn install_catalog_resets_selection_and_reports_paths() {
     let mut binding = UiBinding::default();
     let mut real = PresetFixture::flat("Library 1", true);
