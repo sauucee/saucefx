@@ -182,7 +182,9 @@ jobs:
       - name: Generate cargo sources manifest
         run: |
           python3 -m venv /tmp/cargo-gen
-          /tmp/cargo-gen/bin/pip install -q tomlkit aiohttp
+          # Match the generator's own declared constraints (cargo/pyproject.toml)
+          # so a future major release of either package cannot break the build.
+          /tmp/cargo-gen/bin/pip install -q 'tomlkit>=0.13.3,<1.0' 'aiohttp>=3.9.5,<4.0.0'
           # Pin the generator to an immutable revision: flatpak-builder-tools
           # publishes no tags, so a branch clone would silently track whatever
           # master happens to be at build time.
