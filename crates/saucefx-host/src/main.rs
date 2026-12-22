@@ -683,9 +683,13 @@ fn run_ui(
 
     // The update service runs off the UI thread; only this explicit action
     // starts a check/install or asks Flatpak to spawn the updated version.
+    // Armed right before a restart with the handler that delivers the
+    // Wayland activation token to the updater (issue #41).
+    let activation_token: visualizer::ActivationTokenSink = Rc::new(RefCell::new(None));
     {
         let updates = Rc::clone(&updates);
         let binding = Rc::clone(&binding);
+        let activation_token = Rc::clone(&activation_token);
         let window_weak = window.as_weak();
         window.on_update_clicked(move || {
             let status = binding.borrow().update_status().clone();
@@ -693,7 +697,25 @@ fn run_ui(
                 return;
             }
             let started = if status == UpdateStatus::RestartRequired {
-                updates.borrow_mut().restart()
+                let (sender, receiver) = std::sync::mpsc::channel();
+                *activation_token.borrow_mut() = Some(Box::new(move |token: String| {
+                    let _ = sender.send(token);
+                }));
+                // Ask the compositor for a token to hand the replacement.
+                // Without one the relaunched window appears but GNOME never
+                // activates it, leaving buttons that look alive and do
+                // nothing (issue #41). Failures here are benign: the
+                // updater times out waiting and restarts without a token.
+                if let Some(window) = window_weak.upgrade() {
+                    use slint::winit_030::{
+                        WinitWindowAccessor,
+                        winit::platform::startup_notify::WindowExtStartupNotify,
+                    };
+                    let _ = window
+                        .window()
+                        .with_winit_window(|native| native.request_activation_token());
+                }
+                updates.borrow_mut().restart_with_token(receiver)
             } else {
                 updates.borrow_mut().start()
             };
@@ -940,18 +962,22 @@ fn run_ui(
         if trace {
             eprintln!("saucefx: spectrum trace ready");
         }
-        visualizer::install(&window, move |window, fresh| {
-            let bands = engine.borrow().spectrum();
-            if trace {
-                eprintln!("saucefx: spectrum sample");
-            }
-            let mut binding = binding.borrow_mut();
-            if fresh {
-                binding.clear_spectrum();
-            }
-            binding.push_spectrum(&bands, now_ms());
-            binding.sync(window);
-        });
+        visualizer::install(
+            &window,
+            move |window, fresh| {
+                let bands = engine.borrow().spectrum();
+                if trace {
+                    eprintln!("saucefx: spectrum sample");
+                }
+                let mut binding = binding.borrow_mut();
+                if fresh {
+                    binding.clear_spectrum();
+                }
+                binding.push_spectrum(&bands, now_ms());
+                binding.sync(window);
+            },
+            Rc::clone(&activation_token),
+        );
     }
     window.show().expect("show the SauceFX window");
     prepare_visible_window(&window, auto_start_launch);
