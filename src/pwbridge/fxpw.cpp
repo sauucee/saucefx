@@ -203,6 +203,7 @@ struct FXPW {
 	 * silencefloor harness can still write them directly. */
 	std::mutex preset_mtx;
 	bool power_on;              /* GUI power switch */
+	bool power_dirty;           /* tryPowerOn deferred; retry next buffer */
 	bool pending_preset;         /* push this preset on the next buffer */
 	std::wstring pending_preset_path;
 
@@ -314,16 +315,19 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 	 * path out: fxpw_load_preset() reassigns pending_preset_path on the
 	 * caller thread, so the audio worker must never touch the shared
 	 * wstring after the locked copy, and no lock may be held across
-	 * push_preset()/powerOn() (loadPreset is blocking file I/O). */
+	 * tryApplyPreset()/tryPowerOn() (the preset read is blocking file
+	 * I/O, and the engine takes its own control lock). */
 	bool first;
 	bool due;
 	bool power;
+	bool power_retry;
 	std::wstring path;
 	{
 		std::lock_guard<std::mutex> lk(a->preset_mtx);
 		first = !a->dsp_inited;
 		due = a->pending_preset && a->clock_ms >= a->preset_retry_ms;
 		power = a->power_on;
+		power_retry = a->power_dirty;
 		if (due)
 			path = a->pending_preset_path;
 	}
@@ -344,7 +348,15 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 		 * fxpw_load_preset() push can still enter loadPreset() at the
 		 * same time (fxpw.h single-mutator contract; serializing the
 		 * two is a separate decision). */
-		if (push_preset(a, path) != 0) {
+		int rc = a->dsp->tryApplyPreset(path);
+		if (rc == 1) {
+			/* A GUI-side control update holds the engine lock: keep the
+			 * request and retry on the very next buffer instead of
+			 * blocking the audio callback on it. */
+			std::lock_guard<std::mutex> lk(a->preset_mtx);
+			a->pending_preset = true;
+			a->preset_retry_ms = a->clock_ms;
+		} else if (rc != 0) {
 			/* Keep the request and the caller's power state; retry on a
 			 * 500 ms cadence instead of every buffer, so a path that
 			 * never loads (deleted file, dead network mount) cannot put
@@ -352,12 +364,27 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 			std::lock_guard<std::mutex> lk(a->preset_mtx);
 			a->pending_preset = true;
 			a->preset_retry_ms = a->clock_ms + 500.0;
+			log_info(a, "tryApplyPreset FAILED");
 		}
-		a->dsp->powerOn(power);
-		log_info(a, "dsp powered on (with preset)");
-	} else if (first) {
-		a->dsp->powerOn(power);
-		log_info(a, "dsp powered on");
+	}
+
+	/* Power-on defers the same way: a GUI-side control update may hold
+	 * the engine lock, so try it and let a later buffer retry instead of
+	 * blocking the callback. */
+	if (due || first || power_retry) {
+		if (a->dsp->tryPowerOn(power)) {
+			{
+				std::lock_guard<std::mutex> lk(a->preset_mtx);
+				a->power_dirty = false;
+			}
+			if (due)
+				log_info(a, "dsp powered on (with preset)");
+			else
+				log_info(a, "dsp powered on");
+		} else {
+			std::lock_guard<std::mutex> lk(a->preset_mtx);
+			a->power_dirty = true;
+		}
 	}
 }
 
@@ -1411,13 +1438,14 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	a->stats = stats != 0;
 	a->quiet = quiet != 0;
 	a->power_on = true;
+	a->power_dirty = false;
 	a->state.store(FXPW_STATE_WAIT, std::memory_order_release);
 	a->make_default = make_default != 0;
-	/* Pre-spawn cluster writes (power_on above, the pending path and
-	 * flag here): no other thread exists yet and the worker is created
-	 * below, so thread-create's happens-before orders them ahead of
-	 * every dsp_setup() read; preset_mtx only guards the post-start
-	 * handoff. */
+	/* Pre-spawn cluster writes (power_on and power_dirty above, the
+	 * pending path and flag here): no other thread exists yet and the
+	 * worker is created below, so thread-create's happens-before orders
+	 * them ahead of every dsp_setup() read; preset_mtx only guards the
+	 * post-start handoff. */
 	if (preset_path != NULL)
 		a->pending_preset_path.assign(preset_path);
 	if (!a->pending_preset_path.empty())
