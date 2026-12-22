@@ -46,10 +46,10 @@ fn register_ui_fonts() {
         ];
         // Shared fontique storage: registering on the returned collection
         // applies process-wide, so "Figtree" resolves like the reference UI.
-        let mut collection = slint::fontique_011::shared_collection();
+        let mut collection = slint::fontique_012::shared_collection();
         for (_file, bytes) in FONTS {
             let blob =
-                slint::fontique_011::fontique::Blob::new(std::sync::Arc::new(bytes.to_vec()));
+                slint::fontique_012::fontique::Blob::new(std::sync::Arc::new(bytes.to_vec()));
             collection.register_fonts(blob, None);
         }
     });
