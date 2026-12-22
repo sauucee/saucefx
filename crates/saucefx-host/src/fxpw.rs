@@ -541,18 +541,77 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    /// Run `attempt` until it succeeds or `timeout` elapses, returning the
+    /// last result and the number of attempts made. Split out from `pactl` so
+    /// the bounded retry can be tested without a live audio server.
+    fn retry_on_failure<T, E>(
+        timeout: Duration,
+        mut attempt: impl FnMut() -> Result<T, E>,
+    ) -> (Result<T, E>, usize) {
+        let deadline = Instant::now() + timeout;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = attempt();
+            if result.is_ok() || Instant::now() >= deadline {
+                return (result, attempts);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Run pactl against the private test server, retrying a non-zero exit.
+    ///
+    /// pipewire-pulse answers SET_DEFAULT_SINK with `Failure: Not supported`
+    /// (PA_ERR_NOTSUPPORTED) while a fresh pactl client's metadata object has
+    /// not been discovered yet, so the call races the manager registry sync.
+    /// Retrying lets it land once the manager is synced, and the bounded
+    /// deadline keeps a genuinely broken pactl failing the test quickly.
     fn pactl(args: &[&str]) -> String {
-        let output = Command::new("pactl")
-            .env("PULSE_PROP", "media.category=Manager")
-            .args(args)
-            .output()
-            .expect("run pactl on the private test server");
-        assert!(
-            output.status.success(),
-            "pactl failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+        let (result, attempts) = retry_on_failure(Duration::from_secs(8), || {
+            let output = Command::new("pactl")
+                .env("PULSE_PROP", "media.category=Manager")
+                .args(args)
+                .output()
+                .expect("run pactl on the private test server");
+            if output.status.success() {
+                Ok(output.stdout)
+            } else {
+                Err(String::from_utf8_lossy(&output.stderr).into_owned())
+            }
+        });
+        match result {
+            Ok(stdout) => String::from_utf8(stdout).unwrap().trim().to_string(),
+            Err(stderr) => {
+                panic!("pactl {args:?} failed after {attempts} attempts: {stderr}");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_on_failure_stops_on_success_or_deadline() {
+        let mut attempts = 0;
+        let (result, count) = retry_on_failure(Duration::from_secs(1), || {
+            attempts += 1;
+            if attempts < 3 {
+                Err("not supported")
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(
+            (result, count),
+            (Ok("ok"), 3),
+            "a transient failure is retried until it succeeds"
         );
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
+
+        let (result, count) =
+            retry_on_failure(Duration::from_millis(0), || Err::<(), _>("still broken"));
+        assert_eq!(
+            (result, count),
+            (Err("still broken"), 1),
+            "a zero deadline stops after the first failed attempt"
+        );
     }
 
     struct TestSink(String);

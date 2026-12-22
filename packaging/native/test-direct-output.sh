@@ -48,6 +48,21 @@ for ((i=0; i<100; ++i)); do
 done
 test -n "$PROBE"
 env PULSE_PROP=media.category=Manager pactl unload-module "$PROBE"
+# The probe must be gone before the test runs, or its teardown races the
+# test's own sinks and default-sink changes.
+PROBE_GONE=
+for ((i=0; i<100; ++i)); do
+    if ! pactl list short sinks 2>>"$WORK/setup.log" | awk '{print $2}' | grep -qx RestoreProbe; then
+        PROBE_GONE=1
+        break
+    fi
+    sleep 0.05
+done
+if [ -z "$PROBE_GONE" ]; then
+    echo "FAIL: RestoreProbe null-sink is still listed after unload-module $PROBE" >&2
+    cat "$WORK/setup.log" >&2 || true
+    exit 1
+fi
 TEST_OUTPUT=$(cargo test --manifest-path "$ROOT/Cargo.toml" --locked --jobs 2 \
     -p saucefx-host --no-default-features --features renderer-skia \
     fxpw::tests::direct_playback_startup_restores_the_saved_engine_output \
