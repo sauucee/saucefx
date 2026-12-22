@@ -56,6 +56,21 @@ for ((i=0; i<100; ++i)); do
 done
 test -n "$PROBE"
 env PULSE_PROP=media.category=Manager pactl unload-module "$PROBE"
+# The probe must be gone before the test runs, or its teardown races the
+# test's own sinks and the restart.
+PROBE_GONE=
+for ((i=0; i<100; ++i)); do
+    if ! pactl list short sinks 2>>"$WORK/setup.log" | awk '{print $2}' | grep -qx RestoreProbe; then
+        PROBE_GONE=1
+        break
+    fi
+    sleep 0.05
+done
+if [ -z "$PROBE_GONE" ]; then
+    echo "FAIL: RestoreProbe null-sink is still listed after unload-module $PROBE" >&2
+    cat "$WORK/setup.log" >&2 || true
+    exit 1
+fi
 # The test runs this with the work dir as its only argument. It restarts the
 # pulse server and only returns once a fresh one answers on the same socket.
 cat > "$WORK/restart-pulse.sh" <<'EOF'
