@@ -208,10 +208,8 @@ int DfxDspPrivate::setSignalFormat(int i_bps, int i_nch, int i_srate, int i_vali
 }
 
 
-void DfxDspPrivate::powerOn(bool on)
+void DfxDspPrivate::powerOnUnlocked(bool on)
 {
-	std::lock_guard<std::mutex> lock(eq_control_mutex_);
-
 	if (on)
 	{
 		if (dfxpSetButtonValue(dfxp_handle_, DFX_UI_BUTTON_BYPASS, 0) != OKAY)
@@ -224,6 +222,25 @@ void DfxDspPrivate::powerOn(bool on)
 		{
 		}
 	}
+}
+
+void DfxDspPrivate::powerOn(bool on)
+{
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+	powerOnUnlocked(on);
+}
+
+/* Real-time-safe power toggle. Never makes the audio callback wait for a
+ * GUI-side control update: returns false and leaves the engine untouched
+ * when eq_control_mutex_ is busy, so the caller can defer and retry on the
+ * next audio buffer (the processTimer contract). */
+bool DfxDspPrivate::tryPowerOn(bool on)
+{
+	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
+	if (!lock.owns_lock())
+		return false;
+	powerOnUnlocked(on);
+	return true;
 }
 
 bool DfxDspPrivate::isPowerOn()
@@ -266,10 +283,8 @@ float DfxDspPrivate::getEffectValue(DfxDsp::Effect effect)
 	return -1.0f;
 }
 
-void DfxDspPrivate::setEffectValue(DfxDsp::Effect effect, float value)
+void DfxDspPrivate::setEffectValueUnlocked(DfxDsp::Effect effect, float value)
 {
-	std::lock_guard<std::mutex> lock(eq_control_mutex_);
-
 	int button;
 	int knob;
 
@@ -319,6 +334,24 @@ void DfxDspPrivate::setEffectValue(DfxDsp::Effect effect, float value)
 	}
 
 	dfxpSetKnobValue(dfxp_handle_, knob, (realtype)value / (realtype)10.0, false);
+}
+
+void DfxDspPrivate::setEffectValue(DfxDsp::Effect effect, float value)
+{
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+	setEffectValueUnlocked(effect, value);
+}
+
+/* Real-time-safe effect setter. Returns false and leaves the engine
+ * untouched when eq_control_mutex_ is busy, so the caller can defer and
+ * retry on the next audio buffer (the processTimer contract). */
+bool DfxDspPrivate::trySetEffectValue(DfxDsp::Effect effect, float value)
+{
+	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
+	if (!lock.owns_lock())
+		return false;
+	setEffectValueUnlocked(effect, value);
+	return true;
 }
 
 unsigned long DfxDspPrivate::getTotalAudioProcessedTime()

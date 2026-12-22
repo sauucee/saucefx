@@ -96,6 +96,73 @@ int DfxDspPrivate::loadPreset(std::wstring preset_file_full_path)
 	return(OKAY);
 }
 
+/*
+* Real-time-safe preset push, modeled on loadPreset() plus the
+* propagation loop fxpw.cpp's push_preset() runs after it. Phase 1
+* reads the .fac file with no lock held -- file I/O must stay out of
+* the locked region. Phase 2 then takes eq_control_mutex_ once, by
+* try-lock, so the audio callback never waits for a GUI-side control
+* update (the processTimer contract). Returns OKAY when applied, 1
+* when the control lock was busy and the caller should defer to the
+* next audio buffer, or -1 when the preset failed to load or parse;
+* -1 rather than NOT_OKAY keeps the two outcomes distinguishable at
+* the call site.
+*/
+int DfxDspPrivate::tryApplyPreset(const std::wstring &preset_file_full_path)
+{
+	PT_HANDLE *new_vals_hdl;
+	std::wstring local_path(preset_file_full_path);
+	int effect;
+	int band;
+	int num_eq_bands;
+	float value;
+
+	/* Read the file, exactly like loadPreset(). valsRead() only reads
+	 * the path, but it takes a non-const buffer, so work on a copy. */
+	if (valsRead(&local_path[0], IS_FALSE, NULL, &new_vals_hdl) != OKAY)
+		return(-1);
+
+	/* One try-lock for the whole state change. A GUI-side control
+	 * update may hold the lock; the audio callback defers instead of
+	 * waiting. */
+	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
+	if (!lock.owns_lock())
+	{
+		valsFreeUp(&new_vals_hdl);
+		return(1);
+	}
+
+	/* Store the vals settings into the global state info */
+	if (getStateInfoFromValsUnlocked(new_vals_hdl, true) != OKAY)
+	{
+		valsFreeUp(&new_vals_hdl);
+		return(-1);
+	}
+
+	/* Propagate the loaded state exactly like push_preset() does after
+	 * loadPreset(): rescale each effect, then re-assert every EQ band.
+	 * The lock is already held, so these run through the *_Unlocked
+	 * bodies; no file I/O happens inside the locked region. */
+	for (effect = 0; effect < DfxDsp::Effect::NumEffects; effect++)
+	{
+		value = getEffectValue(static_cast<DfxDsp::Effect>(effect));
+		setEffectValueUnlocked(static_cast<DfxDsp::Effect>(effect), value * 10);
+	}
+
+	num_eq_bands = getNumEqBands();
+	for (band = 0; band < num_eq_bands; band++)
+	{
+		setEqBandFrequencyUnlocked(band, getEqBandFrequency(band));
+		setEqBandBoostCutUnlocked(band, getEqBandBoostCut(band));
+	}
+
+	/* Free the vals handle */
+	if (valsFreeUp(&new_vals_hdl) != OKAY)
+		return(-1);
+
+	return(OKAY);
+}
+
 int DfxDspPrivate::savePreset(std::wstring preset_name, std::wstring preset_file_full_path)
 {
 	PT_HANDLE *vals_hdl;
@@ -147,6 +214,18 @@ int DfxDspPrivate::exportPreset(std::wstring preset_source_file_full_path, std::
 */
 int DfxDspPrivate::getStateInfoFromVals(PT_HANDLE *hp_vals, bool b_include_eq)
 {
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+	return getStateInfoFromValsUnlocked(hp_vals, b_include_eq);
+}
+
+/*
+* Modeled after dfxg_GetStateInfoFromVals() in dfxgPreset.cpp.
+* Runs with eq_control_mutex_ already held by the caller -- the blocking
+* wrapper above or tryApplyPreset's single locked region -- so the RT
+* audio callback can apply a whole preset without taking the lock twice.
+*/
+int DfxDspPrivate::getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_include_eq)
+{
 	int i_value;
 	int button_on;
 	realtype vals_file_version;
@@ -154,8 +233,6 @@ int DfxDspPrivate::getStateInfoFromVals(PT_HANDLE *hp_vals, bool b_include_eq)
 
 	if (hp_vals == NULL)
 		return(NOT_OKAY);
-
-	std::lock_guard<std::mutex> lock(eq_control_mutex_);
 
 	/* Temporarily make sure the update from registry timer is off. */
 	update_from_registry_.store(false, std::memory_order_release);
