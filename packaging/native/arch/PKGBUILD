@@ -4,7 +4,7 @@
 # skipped for that locally generated tarball (a published AUR package would
 # pin a real source and checksum).
 pkgname=saucefx
-pkgver=0.3.9
+pkgver=0.3.10
 pkgrel=1
 pkgdesc="Sound EQ and audio enhancement for Linux (native Rust/Slint UI)"
 arch=('x86_64')

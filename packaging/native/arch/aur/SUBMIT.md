@@ -19,7 +19,7 @@ cp /path/to/saucefx/packaging/native/arch/aur/.SRCINFO .
 # Optional but recommended on an Arch machine: test the build
 makepkg -si
 git add PKGBUILD .SRCINFO
-git commit -m "saucefx 0.3.9"
+git commit -m "saucefx 0.3.10"
 git push
 ```
 
