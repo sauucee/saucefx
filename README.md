@@ -291,7 +291,7 @@ crates/
   saucefx-host/    native window host: engine FFI, PipeWire, autostart,
                    single instance, tray-less background lifecycle
 third-party/
-  i-slint-renderer-skia/  vendored Slint 1.18.1 Skia renderer with the
+  i-slint-renderer-skia/  vendored Slint 1.19.1 Skia renderer with the
                    verified text-rendering defaults
 dsp/               original DfxDsp engine sources (compiled as-is, LP64 fixes)
 audiopassthru/     helper modules the engine links against
