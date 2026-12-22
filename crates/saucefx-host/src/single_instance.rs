@@ -32,6 +32,17 @@ pub fn lock_file(state_dir: &Path) -> PathBuf {
     state_dir.join("app.lock")
 }
 
+/// Release the process lock while keeping the file handle open, so a
+/// restarting instance can let its replacement start without exiting
+/// (issue #41). flock lives on the open file description: unlocking the
+/// same descriptor frees the lock for the next acquirer. Unlocking never
+/// blocks; a failure here is not recoverable, and the replacement's
+/// bounded lock wait (15 s) covers it.
+pub fn release(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
 /// Quit is a separate command: closing the in-app X still hides the window.
 pub fn quit_request_file(state_dir: &Path) -> PathBuf {
     state_dir.join("quit.request")
@@ -110,6 +121,37 @@ mod tests {
         assert!(
             !show_request_file(&dir).exists(),
             "the marker is deleted after consuming"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_frees_the_lock_for_the_next_descriptor() {
+        // The restart handshake (issue #41): the old instance releases the
+        // lock while staying alive, and the replacement — a fresh descriptor
+        // to the same path — acquires it immediately afterwards.
+        let dir = std::env::temp_dir().join("saucefx-si-release");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_file(&dir))
+                .unwrap()
+        };
+        let old = open();
+        assert!(
+            acquire(&old, Duration::ZERO).unwrap(),
+            "the old instance holds it"
+        );
+        release(&old);
+        let replacement = open();
+        assert!(
+            acquire(&replacement, Duration::ZERO).unwrap(),
+            "release frees the lock for the replacement's descriptor"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

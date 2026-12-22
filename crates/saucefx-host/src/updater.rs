@@ -64,22 +64,30 @@ impl Updater {
     }
 
     pub fn start(&mut self) -> bool {
-        self.launch(false, None)
+        self.launch(false, None, None)
     }
 
     pub fn restart(&mut self) -> bool {
-        self.launch(true, None)
+        self.launch(true, None, None)
     }
 
     /// Restarts into the updated version, handing the replacement a Wayland
     /// activation token if one arrives in time (issue #41). The receiver is
     /// fed by the window-event handler; without a token the restart proceeds
-    /// exactly as before.
-    pub fn restart_with_token(&mut self, token: Receiver<String>) -> bool {
-        self.launch(true, Some(token))
+    /// exactly as before. `ack_path` is the file the replacement writes once
+    /// its window is up: the old instance keeps its window — the token's
+    /// origin surface, which mutter refuses once destroyed (mutter#3811) —
+    /// alive until the ack lands.
+    pub fn restart_with_token(&mut self, token: Receiver<String>, ack_path: PathBuf) -> bool {
+        self.launch(true, Some(token), Some(ack_path))
     }
 
-    fn launch(&mut self, restart: bool, token: Option<Receiver<String>>) -> bool {
+    fn launch(
+        &mut self,
+        restart: bool,
+        token: Option<Receiver<String>>,
+        ack_path: Option<PathBuf>,
+    ) -> bool {
         if self.pending_terminal.is_some()
             || self
                 .worker
@@ -114,7 +122,7 @@ impl Updater {
                     // must never block the restart: once the wait ends the
                     // update proceeds exactly as before (issue #41).
                     let activation = token.and_then(|rx| rx.recv_timeout(TOKEN_WAIT).ok());
-                    restart_latest(&connection, activation.as_deref()).await?;
+                    restart_latest(&connection, activation.as_deref(), ack_path.as_deref()).await?;
                     let _ = sender.send(Event::RestartLaunched);
                     Ok(())
                 } else {
@@ -911,6 +919,7 @@ fn classify_failure(detail: &str) -> UpdateStatus {
 async fn restart_latest(
     connection: &zbus::Connection,
     activation_token: Option<&str>,
+    ack_path: Option<&Path>,
 ) -> Result<(), String> {
     let portal = zbus::Proxy::new(connection, SERVICE, PATH, SERVICE)
         .await
@@ -946,6 +955,18 @@ async fn restart_latest(
         // (issue #41). Slint >= 1.19 consumes XDG_ACTIVATION_TOKEN at window creation;
         // runtimes that do not know the variable simply ignore it.
         envs.insert("XDG_ACTIVATION_TOKEN".to_string(), token.to_string());
+    }
+    if let Some(path) = ack_path {
+        // Tell the replacement where to acknowledge that its window is up
+        // (issue #41): the old instance keeps the activation token's origin
+        // surface — its own window — alive until the ack lands, because
+        // mutter refuses a token whose origin was destroyed (mutter#3811).
+        // The path is unique per restart; a failed ack write is harmless
+        // because the old instance's wait is bounded.
+        envs.insert(
+            "SAUCEFX_RESTART_ACK_PATH".to_string(),
+            path.to_string_lossy().into_owned(),
+        );
     }
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let mut started = portal

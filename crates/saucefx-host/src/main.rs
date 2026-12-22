@@ -38,6 +38,12 @@ const BOOT_FAILED_CAPTION: &str = "SauceFX — audio unavailable";
 /// (audit-036 #3).
 const BOOT_FIRST_PAINT_DELAY: Duration = Duration::from_millis(250);
 
+/// How long the old instance lingers after the portal confirmed the
+/// replacement started, waiting for the replacement's map ack (issue
+/// #41). Bounded: when it expires the old instance exits exactly as
+/// before, so a replacement that crashes before mapping cannot strand it.
+const RESTART_ACK_TIMEOUT: Duration = Duration::from_secs(8);
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -381,7 +387,12 @@ fn main() {
     single_instance::consume_quit_request(&state);
     // A stale show marker belongs to a previous session.
     let _ = std::fs::remove_file(single_instance::show_request_file(&state));
-    // The lock file handle stays open for the process lifetime.
+    // The lock file handle stays open for the process lifetime. The
+    // restart handshake (issue #41) unlocks it early — the replacement
+    // may start while this window, the activation token's origin
+    // surface, is still mapped — so the session UI needs the handle:
+    // share it as an Rc and pass it down to run_ui.
+    let lock = Rc::new(lock);
     let settings = read_file(&state.join("settings.txt"))
         .map(|text| parse_settings(&text))
         .unwrap_or_default();
@@ -409,7 +420,14 @@ fn main() {
     // phase, which shows the window and spends the whole budget on the UI
     // thread. Only the headless login keeps the windowless first attempt.
     if !auto_start_launch {
-        run_boot_phase(settings, state, factory_dir, 0, String::new());
+        run_boot_phase(
+            settings,
+            state,
+            factory_dir,
+            0,
+            String::new(),
+            Rc::clone(&lock),
+        );
     }
     let engine = match fxpw::FxpwEngine::start_cancellable(&state).map_err(|error| {
         eprintln!("saucefx: {error}; retrying the audio engine");
@@ -476,6 +494,7 @@ fn main() {
                         factory_dir,
                         attempts.get(),
                         last_error.into_inner(),
+                        Rc::clone(&lock),
                     );
                 }
                 None => {
@@ -496,6 +515,7 @@ fn main() {
                             factory_dir,
                             attempts.get(),
                             last_error.into_inner(),
+                            Rc::clone(&lock),
                         );
                     }
                     eprintln!("saucefx: audio engine did not come up after retries");
@@ -515,6 +535,7 @@ fn main() {
         factory_dir,
         auto_start_launch,
         None,
+        Rc::clone(&lock),
     );
     if ui.is_none() {
         // The headless login wait was ended by a Quit request; the engine
@@ -551,6 +572,7 @@ fn run_ui(
     factory_dir: PathBuf,
     auto_start_launch: bool,
     window: Option<AppWindow>,
+    lock: Rc<std::fs::File>,
 ) -> Option<RunningUi> {
     // Construct only the model here. On native Wayland even constructing a
     // hidden window can register a top-level window with the desktop shell.
@@ -686,11 +708,22 @@ fn run_ui(
     // Armed right before a restart with the handler that delivers the
     // Wayland activation token to the updater (issue #41).
     let activation_token: visualizer::ActivationTokenSink = Rc::new(RefCell::new(None));
+    // Restart handshake (issue #41), UI-thread-only state shared between
+    // the update click handler and the update timer: `pending_ack` holds
+    // the ack path generated for the restart in flight; `handshake` the
+    // armed (ack path, deadline) pair the timer polls. The replacement
+    // writes the ack once its window maps, so this window — the
+    // activation token's origin surface — outlives the token's validity
+    // (mutter#3811). See RESTART_ACK_TIMEOUT and run_boot_phase's ack.
+    let pending_ack: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    let handshake: Rc<RefCell<Option<(PathBuf, Instant)>>> = Rc::new(RefCell::new(None));
     {
         let updates = Rc::clone(&updates);
         let binding = Rc::clone(&binding);
         let activation_token = Rc::clone(&activation_token);
         let window_weak = window.as_weak();
+        let state = state.clone();
+        let pending_ack = Rc::clone(&pending_ack);
         window.on_update_clicked(move || {
             let status = binding.borrow().update_status().clone();
             if !status.action_enabled() {
@@ -715,7 +748,24 @@ fn run_ui(
                         .window()
                         .with_winit_window(|native| native.request_activation_token());
                 }
-                updates.borrow_mut().restart_with_token(receiver)
+                // The ack path must exist before the portal spawn — it
+                // rides in the Spawn env the replacement inherits — so it
+                // is generated here, not when RestartLaunched lands. The
+                // pid + timestamp make it unique per restart: a stale ack
+                // file from an earlier restart can never false-positive
+                // (issue #41).
+                let ack_path = state.join(format!(
+                    "restart-ack-{}-{}.txt",
+                    std::process::id(),
+                    now_ms()
+                ));
+                let started = updates
+                    .borrow_mut()
+                    .restart_with_token(receiver, ack_path.clone());
+                if started {
+                    *pending_ack.borrow_mut() = Some(ack_path);
+                }
+                started
             } else {
                 updates.borrow_mut().start()
             };
@@ -737,7 +787,28 @@ fn run_ui(
         let state = state.clone();
         let factory_dir = factory_dir.clone();
         let window = window.as_weak();
+        let lock = Rc::clone(&lock);
+        let pending_ack = Rc::clone(&pending_ack);
+        let handshake = Rc::clone(&handshake);
         update_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            // Restart handshake (issue #41): once a replacement was
+            // spawned, this window is the activation token's origin
+            // surface and mutter refuses a token whose origin was
+            // destroyed (mutter#3811). Keep it alive until the
+            // replacement acknowledges that its window mapped — bounded
+            // by RESTART_ACK_TIMEOUT, after which the old behaviour
+            // resumes, so a replacement that crashed before mapping
+            // cannot strand this instance.
+            let handshake_state = handshake.borrow_mut().take();
+            if let Some((ack_path, deadline)) = handshake_state {
+                if ack_path.exists() || Instant::now() >= deadline {
+                    let _ = std::fs::remove_file(&ack_path);
+                    let _ = slint::quit_event_loop();
+                } else {
+                    *handshake.borrow_mut() = Some((ack_path, deadline));
+                }
+                return;
+            }
             loop {
                 let event = updates.borrow_mut().poll();
                 match event {
@@ -756,7 +827,26 @@ fn run_ui(
                             &RefCell::new((String::new(), String::new())),
                         );
                         engine.borrow_mut().stop();
-                        let _ = slint::quit_event_loop();
+                        // Free the single-instance lock (flock LOCK_UN)
+                        // so the replacement can acquire it and start
+                        // while this window stays mapped — the activation
+                        // token's origin surface (issue #41). Accepted
+                        // edge: a second launch during this linger finds
+                        // the lock free and starts its own instance.
+                        single_instance::release(&lock);
+                        // Start the bounded ack wait with the path
+                        // generated when the restart was requested;
+                        // without one (not expected) keep the old
+                        // immediate exit.
+                        match pending_ack.borrow_mut().take() {
+                            Some(ack_path) => {
+                                *handshake.borrow_mut() =
+                                    Some((ack_path, Instant::now() + RESTART_ACK_TIMEOUT));
+                            }
+                            None => {
+                                let _ = slint::quit_event_loop();
+                            }
+                        }
                         break;
                     }
                     None => break,
@@ -1148,6 +1238,7 @@ fn run_boot_phase(
     factory_dir: PathBuf,
     attempts_spent: u32,
     first_error: String,
+    lock: Rc<std::fs::File>,
 ) -> ! {
     let window = AppWindow::new().expect("create the SauceFX window");
     // The app identity must be set before the first map, so the waiting
@@ -1174,6 +1265,17 @@ fn run_boot_phase(
     // closure -> slot cycle) so the drop below really tears the session
     // down.
     let ui_slot: Rc<RefCell<Option<RunningUi>>> = Rc::new(RefCell::new(None));
+    // Restart handshake (issue #41): when the in-app updater spawned this
+    // instance, SAUCEFX_RESTART_ACK_PATH names the ack file the old
+    // instance waits for before exiting — its window is the activation
+    // token's origin surface, and mutter refuses a token whose origin was
+    // destroyed (mutter#3811). A normal launch leaves the variable unset
+    // and nothing is written. `mut`: the boot timer's move closure takes
+    // the path out once (rustc requires the binding mutable for that).
+    let mut restart_ack = std::env::var("SAUCEFX_RESTART_ACK_PATH")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     // Second-launch markers while booting: a Quit request ends the process
     // (nothing to save or stop before the engine exists) and an Open raises
     // the already-visible boot window. Once the session owns the window the
@@ -1184,6 +1286,17 @@ fn run_boot_phase(
         let window = window.as_weak();
         let state = state.clone();
         boot_timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
+            // Ack the restart handshake once, before any phase logic: the
+            // first tick after show() is safely past the map, and the ack
+            // is correct even on the failure card — the activation was
+            // applied at map. A write failure is ignored; the old
+            // instance's bounded wait expires and it exits as before.
+            if let Some(path) = restart_ack.take() {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path);
+            }
             if phase.get() == BootPhase::Running {
                 return;
             }
@@ -1220,6 +1333,7 @@ fn run_boot_phase(
         let settings = settings.clone();
         let state = state.clone();
         let factory_dir = factory_dir.clone();
+        let lock = Rc::clone(&lock);
         window.on_boot_retry_clicked(move || {
             if phase.get() != BootPhase::Failed {
                 return;
@@ -1240,6 +1354,7 @@ fn run_boot_phase(
                 &phase,
                 0,
                 &ui_slot,
+                &lock,
             );
         });
     }
@@ -1251,6 +1366,7 @@ fn run_boot_phase(
         &phase,
         attempts_spent,
         &ui_slot,
+        &lock,
     );
     slint::run_event_loop_until_quit().expect("run the SauceFX event loop");
     // The session ended: Quit already saved and stopped the engine, and
@@ -1278,6 +1394,7 @@ fn spawn_boot_future(
     phase: &Rc<Cell<BootPhase>>,
     attempts_spent: u32,
     ui_slot: &Rc<RefCell<Option<RunningUi>>>,
+    lock: &Rc<std::fs::File>,
 ) {
     let weak = window.as_weak();
     let settings = settings.clone();
@@ -1285,6 +1402,7 @@ fn spawn_boot_future(
     let factory_dir = factory_dir.to_path_buf();
     let phase = Rc::clone(phase);
     let ui_slot = Rc::clone(ui_slot);
+    let lock = Rc::clone(lock);
     slint::spawn_local(async move {
         let Some(window) = weak.upgrade() else {
             return;
@@ -1325,8 +1443,16 @@ fn spawn_boot_future(
         // when this window was shown (audit-036 #1: no second Open).
         phase.set(BootPhase::Running);
         set_boot_phase(&window, BootPhase::Running);
-        let ui = run_ui(engine, &settings, state, factory_dir, false, Some(window))
-            .expect("attach the session UI to the boot window");
+        let ui = run_ui(
+            engine,
+            &settings,
+            state,
+            factory_dir,
+            false,
+            Some(window),
+            lock,
+        )
+        .expect("attach the session UI to the boot window");
         *ui_slot.borrow_mut() = Some(ui);
     })
     .expect("run the audio wait on the UI thread");
