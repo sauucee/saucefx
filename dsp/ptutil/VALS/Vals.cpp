@@ -547,6 +547,7 @@ int PT_DECLSPEC valsFreeUp(PT_HANDLE **hpp_vals)
 {
 	struct valsHdlType *cast_handle;
     int index;
+    int ret = OKAY;
     
 	cast_handle = (struct valsHdlType *)(*hpp_vals);
 
@@ -562,7 +563,8 @@ int PT_DECLSPEC valsFreeUp(PT_HANDLE **hpp_vals)
     if (cast_handle->app_depend.num_reals > 0)
        free(cast_handle->app_depend.real_vals);
  
-    if (cast_handle->app_depend.num_strings > 0)
+    if (cast_handle->app_depend.num_strings > 0 &&
+        cast_handle->app_depend.wcpp_strings != NULL)
     {
        for (index = 0; index < cast_handle->app_depend.num_strings; index++)       
           free(cast_handle->app_depend.wcpp_strings[index]); 
@@ -579,7 +581,7 @@ int PT_DECLSPEC valsFreeUp(PT_HANDLE **hpp_vals)
 		}
 
 		if (GraphicEqFreeUp(&cast_handle->hp_graphicEq) != OKAY)
-			return(NOT_OKAY);
+			ret = NOT_OKAY;
 	}
 
 	if (cast_handle != NULL)
@@ -587,7 +589,7 @@ int PT_DECLSPEC valsFreeUp(PT_HANDLE **hpp_vals)
 
 	*hpp_vals = NULL;
 
-	return(OKAY);
+	return(ret);
 }
 
 /*

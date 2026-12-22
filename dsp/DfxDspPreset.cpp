@@ -58,7 +58,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 int DfxDspPrivate::loadPreset(std::wstring preset_file_full_path)
 {
 	//	int exists;
-	PT_HANDLE *new_vals_hdl;
+	PT_HANDLE *new_vals_hdl = NULL;
 	//	int legal_free_preset;
 	//	int is_factory_preset;
 
@@ -68,7 +68,10 @@ int DfxDspPrivate::loadPreset(std::wstring preset_file_full_path)
 
 	/* Store the vals settings into the global state info */
 	if (getStateInfoFromVals(new_vals_hdl, true) != OKAY)
+	{
+		valsFreeUp(&new_vals_hdl);
 		return(NOT_OKAY);
+	}
 
 	/* Store the preset num in the registry */
 	// SHOULD LET JUCE REMEMBER CURRENT PRESET SELECTION
@@ -110,7 +113,7 @@ int DfxDspPrivate::loadPreset(std::wstring preset_file_full_path)
 */
 int DfxDspPrivate::tryApplyPreset(const std::wstring &preset_file_full_path)
 {
-	PT_HANDLE *new_vals_hdl;
+	PT_HANDLE *new_vals_hdl = NULL;
 	std::wstring local_path(preset_file_full_path);
 	int effect;
 	int band;
@@ -165,7 +168,7 @@ int DfxDspPrivate::tryApplyPreset(const std::wstring &preset_file_full_path)
 
 int DfxDspPrivate::savePreset(std::wstring preset_name, std::wstring preset_file_full_path)
 {
-	PT_HANDLE *vals_hdl;
+	PT_HANDLE *vals_hdl = NULL;
 
 	/* valsSetGraphicEq() copies all bands one at a time. Take the same
 	 * control lock used by setters and registry polling so an immediate
@@ -180,7 +183,10 @@ int DfxDspPrivate::savePreset(std::wstring preset_name, std::wstring preset_file
 
 	preset_name.append(L".fac");
 	if (valsSave(vals_hdl, &preset_file_full_path[0], &preset_name[0]) != OKAY)
+	{
+		valsFreeUp(&vals_hdl);
 		return(NOT_OKAY);
+	}
 
 	/* Free the vals handle */
 	if (valsFreeUp(&vals_hdl) != OKAY)
@@ -191,17 +197,23 @@ int DfxDspPrivate::savePreset(std::wstring preset_name, std::wstring preset_file
 
 int DfxDspPrivate::exportPreset(std::wstring preset_source_file_full_path, std::wstring preset_name, std::wstring preset_export_path)
 {
-	PT_HANDLE* vals_hdl;
+	PT_HANDLE* vals_hdl = NULL;
 
 	if (valsRead(&preset_source_file_full_path[0], IS_FALSE, NULL, &vals_hdl) != OKAY)
 		return(NOT_OKAY);
 
 	if (getStateInfoFromVals(vals_hdl, true) != OKAY)
+	{
+		valsFreeUp(&vals_hdl);
 		return(NOT_OKAY);
+	}
 
 	preset_name.append(L".fac");
 	if (valsSave(vals_hdl, &preset_export_path[0], &preset_name[0]) != OKAY)
+	{
+		valsFreeUp(&vals_hdl);
 		return(NOT_OKAY);
+	}
 
 	if (valsFreeUp(&vals_hdl) != OKAY)
 		return(NOT_OKAY);
@@ -450,34 +462,27 @@ int DfxDspPrivate::createValsFromStateInfo(wchar_t *preset_name, PT_HANDLE **hpp
 DfxPreset DfxDspPrivate::getPresetInfo(std::wstring preset_file_full_path)
 {
 	DfxPreset dfx_preset;
-	PT_HANDLE *vals_hdl;
-	wchar_t *wcp_comment;
+	PT_HANDLE *vals_hdl = NULL;
+	wchar_t *wcp_comment = NULL;
 
 	dfx_preset.full_path = preset_file_full_path;
 
 	// Read the file
 	if (valsRead(&preset_file_full_path[0], IS_FALSE, NULL, &vals_hdl) != OKAY)
-	{
-	}
+		return dfx_preset;
 
 	if (vals_hdl == NULL)
-	{
-	}
+		return dfx_preset;
 
 	/* Get the comment */
-	if (valsGetComment(vals_hdl, &wcp_comment) != OKAY)
-	{
-	}
-	if (wcp_comment != NULL)
+	if (valsGetComment(vals_hdl, &wcp_comment) == OKAY && wcp_comment != NULL)
 	{
 		dfx_preset.name = wcp_comment;
 		//swprintf(wcp_line_str, L"%ls", wcp_comment);
 	}
 
 	// Free up the vals handle 
-	if (valsFreeUp(&vals_hdl) != OKAY)
-	{
-	}
+	valsFreeUp(&vals_hdl);
 
 	return dfx_preset;
 
