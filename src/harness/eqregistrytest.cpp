@@ -240,6 +240,11 @@ void setPattern(DfxDsp &dsp, std::array<float, kMaxBands> *expected,
 	}
 }
 
+struct HotKeyCase {
+	const wchar_t *suffix;
+	bool is_float2;
+};
+
 bool runShimChecks(const fs::path &registry)
 {
 	const std::wstring prefix = L"SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
@@ -262,12 +267,41 @@ bool runShimChecks(const fs::path &registry)
 	}
 	if (regShimIsHotKey(full(L"byAllX").c_str()) != -1 ||
 	    regShimIsHotKey(full(L"EQ\\Band32").c_str()) != -1 ||
-	    regShimIsHotKey(full(L"unknownKey").c_str()) != -1) {
+	    regShimIsHotKey(full(L"unknownKey").c_str()) != -1 ||
+	    regShimIsHotKey(L"SOFTWARE\\OTHER\\13\\23\\LASTUSED_DFXP\\byAll") != -1) {
 		std::fprintf(stderr, "FAIL suffix table matched a non-hot key\n");
 		ok = false;
 	}
 
-	regShimPrimeHotMirror();
+	/* Priming order: an RT-marked thread reading before the mirror is
+	 * primed must fall back to the locked store (and must not crash),
+	 * then a non-RT access primes the mirror and RT reads go lock-free. */
+	regShimResetRtLockCount();
+	{
+		RtReadResult pre = readKeyOnRtThread(full(L"byAll"));
+		if (pre.rc != 0 || pre.exists != 0) {
+			std::fprintf(stderr,
+				"FAIL pre-prime RT read: rc=%d exists=%d\n",
+				pre.rc, pre.exists);
+			ok = false;
+		}
+		if (regShimRtLockCount() == 0) {
+			std::fprintf(stderr,
+				"FAIL pre-prime RT read did not take locked fallback\n");
+			ok = false;
+		}
+	}
+	{
+		/* Ordinary non-RT read on the main thread lazily primes. */
+		std::wstring key = full(L"byAll");
+		wchar_t buf[64] = {0};
+		int exists = 0;
+		regReadKey_Wide(REG_CURRENT_USER, &key[0], &exists, buf, 64);
+		if (exists != 0) {
+			std::fprintf(stderr, "FAIL unexpected byAll before write\n");
+			ok = false;
+		}
+	}
 	regShimResetRtLockCount();
 
 	/* Absent mirrored key: exists=FALSE without touching the store lock. */
@@ -277,6 +311,102 @@ bool runShimChecks(const fs::path &registry)
 			absent.rc, absent.exists);
 		ok = false;
 	}
+	if (regShimRtLockCount() != 0) {
+		std::fprintf(stderr,
+			"FAIL RT read locked the store after lazy priming (%llu)\n",
+			regShimRtLockCount());
+		ok = false;
+	}
+
+	/* Every claimed hot key: write through the registry API then read it
+	 * back on an RT-marked thread, exact string and no lock. */
+	static const HotKeyCase cases[] = {
+		{L"byAll", false},
+		{L"dfxTunedTrackPlaying", false},
+		{L"EQ\\on", false},
+		{L"EQ\\Band1", true},
+		{L"EQ\\Band2", true},
+		{L"EQ\\Band3", true},
+		{L"EQ\\Band4", true},
+		{L"EQ\\Band5", true},
+		{L"EQ\\Band6", true},
+		{L"EQ\\Band7", true},
+		{L"EQ\\Band8", true},
+		{L"EQ\\Band9", true},
+		{L"EQ\\Band10", true},
+		{L"EQ\\Band11", true},
+		{L"EQ\\Band12", true},
+		{L"EQ\\Band13", true},
+		{L"EQ\\Band14", true},
+		{L"EQ\\Band15", true},
+		{L"EQ\\Band16", true},
+		{L"EQ\\Band17", true},
+		{L"EQ\\Band18", true},
+		{L"EQ\\Band19", true},
+		{L"EQ\\Band20", true},
+		{L"EQ\\Band21", true},
+		{L"EQ\\Band22", true},
+		{L"EQ\\Band23", true},
+		{L"EQ\\Band24", true},
+		{L"EQ\\Band25", true},
+		{L"EQ\\Band26", true},
+		{L"EQ\\Band27", true},
+		{L"EQ\\Band28", true},
+		{L"EQ\\Band29", true},
+		{L"EQ\\Band30", true},
+		{L"EQ\\Band31", true},
+		{L"byFidelity", false},
+		{L"byAmbience", false},
+		{L"bySurround", false},
+		{L"byBassBoost", false},
+		{L"byHeadphone", false},
+		{L"byDynamicBoost", false},
+		{L"modeMusicMode", false},
+		{L"valAmbience", false},
+		{L"valFidelity", false},
+		{L"valSurround", false},
+		{L"valDynamicBoost", false},
+		{L"valBassBoost", false},
+	};
+	static_assert(sizeof(cases) / sizeof(cases[0]) == kHotKeyExpected,
+		      "harness hot key list must match the shim table");
+	for (const HotKeyCase &c : cases) {
+		const std::wstring key = full(c.suffix);
+		const wchar_t *value = c.is_float2 ? L"0.00" : L"0";
+		std::string label = asciiFromWide(c.suffix);
+		if (!writeKey(key, value) ||
+		    !expectRtValue(key, value, label.c_str()))
+			ok = false;
+	}
+
+	/* Negative zero written by the app (%.2f of a tiny negative band)
+	 * must stay canonical and lock-free. */
+	const std::wstring band_key = full(L"EQ\\Band17");
+	if (!writeKey(band_key, L"-0.00") ||
+	    !expectRtValue(band_key, L"-0.00", "negative zero band")) {
+		ok = false;
+	}
+	if (regShimRtLockCount() != 0) {
+		std::fprintf(stderr,
+			"FAIL negative zero fell back to the locked store\n");
+		ok = false;
+	}
+
+	/* Non-canonical external value: must not be rounded/precision-lost;
+	 * the fallback returns the exact stored string. */
+	regShimResetRtLockCount();
+	if (!writeKey(band_key, L"3.505"))
+		ok = false;
+	if (!expectRtValue(band_key, L"3.505", "non-canonical fallback"))
+		ok = false;
+	if (regShimRtLockCount() == 0) {
+		std::fprintf(stderr,
+			"FAIL non-canonical value did not use locked fallback\n");
+		ok = false;
+	}
+	regShimResetRtLockCount();
+	if (!writeKey(band_key, L"0.00"))
+		ok = false;
 
 	/* Write-through visibility and float band formatting on the RT thread. */
 	const std::wstring headphone = full(L"byHeadphone");
@@ -285,7 +415,6 @@ bool runShimChecks(const fs::path &registry)
 	if (!expectRtValue(headphone, L"1", "write-through integer"))
 		ok = false;
 
-	const std::wstring band_key = full(L"EQ\\Band17");
 	if (!writeKey(band_key, L"3.50") ||
 	    !expectRtValue(band_key, L"3.50", "float band formatting"))
 		ok = false;

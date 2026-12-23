@@ -208,19 +208,31 @@ bool loadStore(const std::wstring &path, std::vector<RegEntry> **entries)
  * out of the real-time path. The mirror is keyed by the suffix after
  * LASTUSED_DFXP\, so a product-version bump does not invalidate it. */
 
+/* Single-word slot state: the key's value, or one of the sentinels below.
+ * Publishing one atomic word makes (exists, valid, raw) indivisible, so an
+ * RT reader can never mix a valid flag from one write with the raw value of
+ * another. Values are integers or hundredths bounded by +/-9e15, so the
+ * INT64_MIN sentinels cannot collide with a real value. */
+constexpr int64_t kAbsentState = INT64_MIN;
+constexpr int64_t kInvalidState = INT64_MIN + 1; /* present, not canonical */
+constexpr int64_t kNegZeroState = INT64_MIN + 2; /* float2 "-0.00" */
+
 struct HotSlot {
 	const wchar_t *suffix;
-	std::atomic<int64_t> raw;      /* integer, or hundredths for float2 keys */
-	std::atomic<bool> exists;      /* key present in the store */
-	std::atomic<bool> valid;       /* raw faithfully reproduces the string */
-	std::atomic<bool> is_float2;   /* format as %.2f (EQ\BandN) */
+	std::atomic<int64_t> state;
+	const bool is_float2; /* format as %.2f (EQ\BandN) */
 
 	HotSlot(const wchar_t *s, bool float_key)
-		: suffix(s), raw(0), exists(false), valid(false),
-		  is_float2(float_key)
+		: suffix(s), state(kAbsentState), is_float2(float_key)
 	{
 	}
 };
+
+/* Multi-slot prime publication: odd while a prime is writing the table,
+ * even when stable. An RT reader loads a slot between matching even values
+ * so a cross-key snapshot is never mixed. Single-slot updates (upsertOne)
+ * change only their own slot word and do not need the generation. */
+std::atomic<uint64_t> g_mirror_gen{0};
 
 HotSlot g_hot[] = {
 	{L"byAll", false},
@@ -281,16 +293,24 @@ int matchHotKey(const wchar_t *key)
 {
 	if (key == NULL)
 		return -1;
+	/* Accept an optional leading registry-root tag ("4|...") as stored in
+	 * the file, then require the SauceFX product prefix so an unrelated
+	 * product/version tree that happens to use LASTUSED_DFXP\ cannot
+	 * alias into these slots. */
+	const wchar_t *p = key;
+	while (*p >= L'0' && *p <= L'9')
+		++p;
+	if (p != key && *p == L'|')
+		key = p + 1;
+	static const wchar_t kPrefix[] = L"SOFTWARE\\DFX\\";
+	const size_t prefix_len = sizeof(kPrefix) / sizeof(kPrefix[0]) - 1;
+	if (wcsncmp(key, kPrefix, prefix_len) != 0)
+		return -1;
 	static const wchar_t kMarker[] = L"LASTUSED_DFXP\\";
 	const size_t marker_len = sizeof(kMarker) / sizeof(kMarker[0]) - 1;
-	const wchar_t *hit = NULL;
-	const wchar_t *p = key;
-	while ((p = wcsstr(p, kMarker)) != NULL) {
-		if (p == key || p[-1] == L'\\')
-			hit = p;
-		p += marker_len;
-	}
-	if (hit == NULL)
+	const wchar_t *after_prefix = key + prefix_len;
+	const wchar_t *hit = wcsstr(after_prefix, kMarker);
+	if (hit == NULL || hit == after_prefix || hit[-1] != L'\\')
 		return -1;
 	const wchar_t *suffix = hit + marker_len;
 	for (int i = 0; i < kHotKeyCount; ++i) {
@@ -298,6 +318,24 @@ int matchHotKey(const wchar_t *key)
 			return i;
 	}
 	return -1;
+}
+
+/* Format a canonical mirror value into ASCII then widen, avoiding the
+ * windows.h swprintf() macro (which assumes a 1024-wchar destination).
+ * Values are bounded: int64 or hundredths in [-9e15, 9e15]. */
+void formatHotValue(int64_t raw, bool is_float2, wchar_t *dst, size_t dst_len)
+{
+	char ascii[48];
+	if (is_float2 && raw == kNegZeroState)
+		snprintf(ascii, sizeof(ascii), "-0.00");
+	else if (is_float2)
+		snprintf(ascii, sizeof(ascii), "%.2f", (double)raw / 100.0);
+	else
+		snprintf(ascii, sizeof(ascii), "%lld", (long long)raw);
+	size_t i = 0;
+	for (; ascii[i] != '\0' && i + 1 < dst_len; ++i)
+		dst[i] = (wchar_t)(unsigned char)ascii[i];
+	dst[i] = 0;
 }
 
 bool parseIntegerValue(const wchar_t *s, int64_t *out)
@@ -308,6 +346,12 @@ bool parseIntegerValue(const wchar_t *s, int64_t *out)
 	errno = 0;
 	long long v = wcstoll(s, &end, 10);
 	if (errno == ERANGE || end == s || *end != L'\0')
+		return false;
+	/* Only accept values that format back to the exact stored string, so
+	 * the RT path never silently rewrites the user's/pre-preset text. */
+	wchar_t back[48];
+	formatHotValue((int64_t)v, false, back, sizeof(back) / sizeof(back[0]));
+	if (wcscmp(back, s) != 0)
 		return false;
 	*out = (int64_t)v;
 	return true;
@@ -327,53 +371,50 @@ bool parseFloat2Value(const wchar_t *s, int64_t *out)
 	if (errno == ERANGE || end == s || *end != L'\0')
 		return false;
 	/* Keep negative zero faithful: "%.2f" of -0.0 is "-0.00", which the
-	 * hundredths representation cannot distinguish from "0.00". */
-	if (negative && v == 0.0)
-		return false;
+	 * hundredths representation cannot distinguish from "0.00". Encode it
+	 * as a sentinel so the band stays lock-free; any other spelling of
+	 * negative zero falls through to the exact-string store path. */
+	if (negative && v == 0.0) {
+		wchar_t back[48];
+		formatHotValue(kNegZeroState, true, back,
+			       sizeof(back) / sizeof(back[0]));
+		if (wcscmp(back, s) != 0)
+			return false;
+		*out = kNegZeroState;
+		return true;
+	}
 	double hundredths = v * 100.0;
 	if (hundredths > 9e15 || hundredths < -9e15)
 		return false;
-	*out = (int64_t)llround(hundredths);
+	int64_t raw = (int64_t)llround(hundredths);
+	/* Verify the round-trip: non-canonical input (e.g. "3.505", "3.5")
+	 * would otherwise be served with lost precision. Reject it so the
+	 * caller falls back to the exact stored string. */
+	wchar_t back[48];
+	formatHotValue(raw, true, back, sizeof(back) / sizeof(back[0]));
+	if (wcscmp(back, s) != 0)
+		return false;
+	*out = raw;
 	return true;
-}
-
-/* Format a canonical mirror value into ASCII then widen, avoiding the
- * windows.h swprintf() macro (which assumes a 1024-wchar destination).
- * Values are bounded: int64 or hundredths in [-9e15, 9e15]. */
-void formatHotValue(int64_t raw, bool is_float2, wchar_t *dst, size_t dst_len)
-{
-	char ascii[48];
-	if (is_float2)
-		snprintf(ascii, sizeof(ascii), "%.2f", (double)raw / 100.0);
-	else
-		snprintf(ascii, sizeof(ascii), "%lld", (long long)raw);
-	size_t i = 0;
-	for (; ascii[i] != '\0' && i + 1 < dst_len; ++i)
-		dst[i] = (wchar_t)(unsigned char)ascii[i];
-	dst[i] = 0;
 }
 
 bool parseHotValue(int idx, const wchar_t *value, int64_t *raw)
 {
-	if (g_hot[idx].is_float2.load(std::memory_order_relaxed))
+	if (g_hot[idx].is_float2)
 		return parseFloat2Value(value, raw);
 	return parseIntegerValue(value, raw);
 }
 
-void slotStore(int idx, bool exists, bool valid, int64_t raw)
+void slotStoreState(int idx, int64_t state)
 {
-	HotSlot &slot = g_hot[idx];
-	slot.raw.store(raw, std::memory_order_relaxed);
-	slot.valid.store(valid, std::memory_order_relaxed);
-	/* Release on exists publishes raw/valid above to the RT reader. */
-	slot.exists.store(exists, std::memory_order_release);
+	g_hot[idx].state.store(state, std::memory_order_release);
 }
 
 void slotStoreValue(int idx, const wchar_t *value)
 {
 	int64_t raw = 0;
-	bool valid = parseHotValue(idx, value, &raw);
-	slotStore(idx, true, valid, raw);
+	int64_t state = parseHotValue(idx, value, &raw) ? raw : kInvalidState;
+	slotStoreState(idx, state);
 }
 
 /* Caller holds storeMutex(). first=true resets every slot before loading;
@@ -382,12 +423,18 @@ void slotStoreValue(int idx, const wchar_t *value)
  * a key that still exists. */
 void primeHotMirrorLocked(const std::vector<RegEntry> &entries, bool first)
 {
+	/* Mark the table in flux (odd generation) while slot words are
+	 * published one by one, so an RT reader sees either the whole old
+	 * table or the whole new one, not a cross-key mix. */
+	g_mirror_gen.fetch_add(1, std::memory_order_acq_rel);
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+
 	bool seen[kHotKeyCount];
 	for (int i = 0; i < kHotKeyCount; ++i)
 		seen[i] = false;
 	if (first) {
 		for (int i = 0; i < kHotKeyCount; ++i)
-			slotStore(i, false, false, 0);
+			slotStoreState(i, kAbsentState);
 	}
 	for (const RegEntry &e : entries) {
 		/* The DSP hot keys all live under HKCU (root 4); entries are
@@ -403,9 +450,12 @@ void primeHotMirrorLocked(const std::vector<RegEntry> &entries, bool first)
 	if (!first) {
 		for (int i = 0; i < kHotKeyCount; ++i) {
 			if (!seen[i])
-				slotStore(i, false, false, 0);
+				slotStoreState(i, kAbsentState);
 		}
 	}
+
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	g_mirror_gen.fetch_add(1, std::memory_order_release);
 }
 
 std::atomic<bool> g_mirror_primed{false};
@@ -463,14 +513,19 @@ int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 	}
 
 	/* Write-through: a GUI/preset write becomes visible to the RT reader
-	 * immediately. Re-priming every slot from the just-written store also
-	 * folds in any external file edit loadStore just reloaded and keeps
-	 * absent-key state accurate; first=true builds the table for the first
-	 * time (resetting every slot, then publishing g_mirror_primed). */
+	 * immediately. Once primed, only the written key's slot is updated;
+	 * the other slots are refreshed by the non-RT sync hook (fxpw setters)
+	 * and start-up prime. first=true builds the table for the first time
+	 * (resetting every slot, then publishing g_mirror_primed). */
 	bool first = !g_mirror_primed.load(std::memory_order_relaxed);
-	primeHotMirrorLocked(*entries, first);
-	if (first)
+	if (first) {
+		primeHotMirrorLocked(*entries, true);
 		g_mirror_primed.store(true, std::memory_order_release);
+	} else if (root == REG_CURRENT_USER) {
+		int idx = matchHotKey(full.c_str());
+		if (idx >= 0)
+			slotStoreValue(idx, value.c_str());
+	}
 	return OKAY;
 }
 
@@ -523,12 +578,25 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 		idx = -1;
 	if (idx >= 0) {
 		HotSlot &slot = g_hot[idx];
-		if (!slot.exists.load(std::memory_order_acquire))
+		/* Seqlock read: a slot word is individually atomic, and the
+		 * generation check around it rejects a cross-key torn snapshot
+		 * while a multi-slot prime is in flight. */
+		int64_t state;
+		for (;;) {
+			uint64_t gen = g_mirror_gen.load(std::memory_order_acquire);
+			if (gen & 1)
+				continue;
+			state = slot.state.load(std::memory_order_acquire);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (g_mirror_gen.load(std::memory_order_acquire) != gen)
+				continue;
+			break;
+		}
+		if (state == kAbsentState)
 			return OKAY;
-		if (slot.valid.load(std::memory_order_acquire)) {
-			int64_t raw = slot.raw.load(std::memory_order_relaxed);
+		if (state != kInvalidState) {
 			wchar_t buf[64];
-			formatHotValue(raw, slot.is_float2.load(std::memory_order_relaxed),
+			formatHotValue(state, slot.is_float2,
 				       buf, sizeof(buf) / sizeof(buf[0]));
 			*ip_value_exists = TRUE;
 			if (wcp_value != NULL && ul_value_buffer_length > 0) {
@@ -541,7 +609,8 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 			}
 			return OKAY;
 		}
-		/* Unparseable external value: fall through to locked lookup. */
+		/* Non-canonical external value: fall through to locked lookup so
+		 * the caller receives the exact stored string. */
 	}
 
 	std::wstring value;
@@ -569,8 +638,21 @@ extern "C" void regShimPrimeHotMirror(void)
 extern "C" void regShimSyncHotMirror(void)
 {
 	StoreLock lock;
+	std::wstring path = regFile();
+	StoreCache &cache = storeCache();
+	std::string sp(path.begin(), path.end());
+	struct stat st;
+	/* stat() short-circuit: when the file identity still matches the
+	 * parsed cache, no reload or re-prime is needed. The fxpw setters call
+	 * this on every control update. */
+	if (g_mirror_primed.load(std::memory_order_acquire) &&
+	    stat(sp.c_str(), &st) == 0 && cache.valid && cache.path == sp &&
+	    st.st_mtim.tv_sec == cache.mtime.tv_sec &&
+	    st.st_mtim.tv_nsec == cache.mtime.tv_nsec &&
+	    st.st_size == cache.size)
+		return;
 	std::vector<RegEntry> *entries = NULL;
-	if (!loadStore(regFile(), &entries) || entries == NULL)
+	if (!loadStore(path, &entries) || entries == NULL)
 		return;
 	primeHotMirrorLocked(*entries, false);
 	g_mirror_primed.store(true, std::memory_order_release);
