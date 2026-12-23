@@ -105,17 +105,29 @@ int dfxpSpectrumSendClearValues(PT_HANDLE *hp_dfxp)
 int dfxpSpectrumGetBandValues(PT_HANDLE* hp_dfxp, realtype* rp_band_values, int i_array_size)
 {
     struct dfxpHdlType *cast_handle;
+    int index;
+
+    if (rp_band_values == NULL || i_array_size <= 0)
+        return(NOT_OKAY);
 
     cast_handle = (struct dfxpHdlType *)(hp_dfxp);
 
-    if (cast_handle == NULL)
-        return(OKAY);
-
-    if (cast_handle->spectrum.spectrum_hdl == NULL)
-        return(OKAY);
+    /* The caller treats OKAY as "band values were written", so never report
+     * success without filling the array. Zero-fill and report the failure so
+     * direct callers that ignore the return still see defined values. */
+    if (cast_handle == NULL || cast_handle->spectrum.spectrum_hdl == NULL)
+    {
+        for (index = 0; index < i_array_size; index++)
+            rp_band_values[index] = (realtype)0.0;
+        return(NOT_OKAY);
+    }
 
     if (spectrumGetBandValues(cast_handle->spectrum.spectrum_hdl, rp_band_values, i_array_size) != OKAY)
+    {
+        for (index = 0; index < i_array_size; index++)
+            rp_band_values[index] = (realtype)0.0;
         return(NOT_OKAY);
+    }
 
     return(OKAY);
 }

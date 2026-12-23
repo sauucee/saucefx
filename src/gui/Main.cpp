@@ -4189,7 +4189,7 @@ private:
 
 	void timerCallback() override
 	{
-		float bands[DFXP_BAND_COUNT];
+		float bands[DFXP_BAND_COUNT] = {};
 		fxpw_get_spectrum(engine, bands, DFXP_BAND_COUNT);
 		std::copy(bands, bands + DFXP_BAND_COUNT,
 			  lastSpectrumBands_.begin());
