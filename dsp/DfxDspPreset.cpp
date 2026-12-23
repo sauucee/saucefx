@@ -20,6 +20,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "qnt.h"
 #include "ptutil/dfxp/u_dfxp.h"
 
+#include <new>
+
 /* Vals indexes */
 #define DFXG_VALS_FIDELITY_INDEX                 0
 #define DFXG_VALS_SURROUND_INDEX                 1
@@ -100,52 +102,71 @@ int DfxDspPrivate::loadPreset(std::wstring preset_file_full_path)
 }
 
 /*
-* Real-time-safe preset push, modeled on loadPreset() plus the
-* propagation loop fxpw.cpp's push_preset() runs after it. Phase 1
-* reads the .fac file with no lock held -- file I/O must stay out of
-* the locked region. Phase 2 then takes eq_control_mutex_ once, by
-* try-lock, so the audio callback never waits for a GUI-side control
-* update (the processTimer contract). Returns OKAY when applied, 1
-* when the control lock was busy and the caller should defer to the
-* next audio buffer, or -1 when the preset failed to load or parse;
-* -1 rather than NOT_OKAY keeps the two outcomes distinguishable at
-* the call site.
+* Prefetch a .fac preset on a caller (GUI/startup) thread: reads and
+* parses the file into an immutable vals handle that the real-time path
+* can install without touching the filesystem (issue #46). Returns NULL
+* when the file cannot be opened or parsed; the caller owns the result
+* and releases it with freePresetSnapshot().
 */
-int DfxDspPrivate::tryApplyPreset(const std::wstring &preset_file_full_path)
+DfxPresetSnapshot *DfxDspPrivate::prefetchPreset(const std::wstring &preset_file_full_path)
 {
 	PT_HANDLE *new_vals_hdl = NULL;
 	std::wstring local_path(preset_file_full_path);
+
+	/* valsRead() only reads the path, but it takes a non-const buffer,
+	 * so work on a copy. */
+	if (valsRead(&local_path[0], IS_FALSE, NULL, &new_vals_hdl) != OKAY)
+		return(NULL);
+
+	DfxPresetSnapshot *snapshot = new (std::nothrow) DfxPresetSnapshot;
+	if (snapshot == NULL)
+	{
+		valsFreeUp(&new_vals_hdl);
+		return(NULL);
+	}
+	snapshot->vals = new_vals_hdl;
+	return(snapshot);
+}
+
+void DfxDspPrivate::freePresetSnapshot(DfxPresetSnapshot *snapshot)
+{
+	if (snapshot == NULL)
+		return;
+	valsFreeUp(&snapshot->vals);
+	delete snapshot;
+}
+
+/*
+* Install an already-parsed preset snapshot (from prefetchPreset()).
+* Caller must hold eq_control_mutex_. Returns OKAY or -1; never touches
+* the preset file. Note that the propagation below and
+* getStateInfoFromValsUnlocked() still persist the loaded effect/EQ values
+* to the registry through regCreateKey_Wide(), which on Linux rewrites the
+* whole registry store in src/shims/reg_linux.cpp upsertOne(). That write
+* is deliberate here: processTimer() polls the same registry keys
+* (eqUpdateFromRegistry / dfxpEqGetBandBoostCut_FromRegistry) and would
+* otherwise revert the freshly installed preset values. Moving that
+* persistence off the audio thread is issue #45 part 4's larger registry
+* handoff, not done here.
+*/
+int DfxDspPrivate::applyPresetLocked(DfxPresetSnapshot *snapshot)
+{
 	int effect;
 	int band;
 	int num_eq_bands;
 	float value;
 
-	/* Read the file, exactly like loadPreset(). valsRead() only reads
-	 * the path, but it takes a non-const buffer, so work on a copy. */
-	if (valsRead(&local_path[0], IS_FALSE, NULL, &new_vals_hdl) != OKAY)
+	if (snapshot == NULL || snapshot->vals == NULL)
 		return(-1);
-
-	/* One try-lock for the whole state change. A GUI-side control
-	 * update may hold the lock; the audio callback defers instead of
-	 * waiting. */
-	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
-	if (!lock.owns_lock())
-	{
-		valsFreeUp(&new_vals_hdl);
-		return(1);
-	}
 
 	/* Store the vals settings into the global state info */
-	if (getStateInfoFromValsUnlocked(new_vals_hdl, true) != OKAY)
-	{
-		valsFreeUp(&new_vals_hdl);
+	if (getStateInfoFromValsUnlocked(snapshot->vals, true) != OKAY)
 		return(-1);
-	}
 
-	/* Propagate the loaded state exactly like push_preset() does after
-	 * loadPreset(): rescale each effect, then re-assert every EQ band.
-	 * The lock is already held, so these run through the *_Unlocked
-	 * bodies; no file I/O happens inside the locked region. */
+	/* Propagate the loaded state exactly like fxpw.cpp's push_preset()
+	 * does after loadPreset(): rescale each effect, then re-assert every
+	 * EQ band. The lock is already held, so these run through the
+	 * *_Unlocked bodies. */
 	for (effect = 0; effect < DfxDsp::Effect::NumEffects; effect++)
 	{
 		value = getEffectValue(static_cast<DfxDsp::Effect>(effect));
@@ -159,11 +180,47 @@ int DfxDspPrivate::tryApplyPreset(const std::wstring &preset_file_full_path)
 		setEqBandBoostCutUnlocked(band, getEqBandBoostCut(band));
 	}
 
-	/* Free the vals handle */
-	if (valsFreeUp(&new_vals_hdl) != OKAY)
+	return(OKAY);
+}
+
+/*
+* Blocking preset apply from a parsed snapshot (caller-thread path, e.g.
+* fxpw_load_preset). Waits for the control lock like the other GUI-side
+* setters; frees nothing -- the caller still owns the snapshot.
+*/
+int DfxDspPrivate::applyPreset(DfxPresetSnapshot *snapshot)
+{
+	if (snapshot == NULL || snapshot->vals == NULL)
 		return(-1);
 
-	return(OKAY);
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+	return applyPresetLocked(snapshot);
+}
+
+/*
+* Real-time-safe preset install from a prefetched snapshot. Takes
+* eq_control_mutex_ once, by try-lock, so the audio callback never waits
+* for a GUI-side control update (the processTimer contract), and performs
+* no file read or parse: the .fac was read by prefetchPreset() on the
+* caller thread. Returns OKAY when applied, 1 when the control lock was
+* busy and the caller should defer with the same snapshot, or -1 when the
+* snapshot is missing/invalid or applying it failed; -1 rather than
+* NOT_OKAY keeps the outcomes distinguishable. The caller keeps ownership
+* of the snapshot for all return codes.
+*/
+int DfxDspPrivate::tryApplyPreset(DfxPresetSnapshot *snapshot)
+{
+	if (snapshot == NULL || snapshot->vals == NULL)
+		return(-1);
+
+	/* One try-lock for the whole state change. A GUI-side control
+	 * update may hold the lock; the audio callback defers instead of
+	 * waiting. */
+	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
+	if (!lock.owns_lock())
+		return(1);
+
+	return applyPresetLocked(snapshot);
 }
 
 int DfxDspPrivate::savePreset(std::wstring preset_name, std::wstring preset_file_full_path)

@@ -25,6 +25,7 @@ int main(int argc, char **argv)
     FXPW bridge{};
     bridge.dsp = &dsp;
     bridge.pending_preset_path = std::filesystem::path(argv[1]).wstring();
+    bridge.pending_preset_snapshot = dsp.prefetchPreset(bridge.pending_preset_path);
     bridge.pending_preset = true;
     bridge.power_on = true;
     std::array<float, frames * channels> samples{};

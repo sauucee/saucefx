@@ -28,6 +28,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "pt_defs.h"
 #include "slout.h"
 
+struct DfxPresetSnapshot {
+	PT_HANDLE *vals;
+};
+
 struct dfxg_section_type {
 	realtype value;
 	int fader_x_center;
@@ -85,7 +89,10 @@ public:
 	int processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers);
 	int setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits);
 	int loadPreset(std::wstring preset_file_full_path);
-	int tryApplyPreset(const std::wstring &preset_file_full_path);
+	DfxPresetSnapshot *prefetchPreset(const std::wstring &preset_file_full_path);
+	void freePresetSnapshot(DfxPresetSnapshot *snapshot);
+	int applyPreset(DfxPresetSnapshot *snapshot);
+	int tryApplyPreset(DfxPresetSnapshot *snapshot);
 	int savePreset(std::wstring preset_name, std::wstring preset_file_full_path);
 	int exportPreset(std::wstring preset_source_file_full_path, std::wstring preset_name, std::wstring preset_export_path);
 	int resetEQ();
@@ -134,6 +141,7 @@ private:
 	void powerOnUnlocked(bool on);
 	void setEffectValueUnlocked(DfxDsp::Effect effect, float value);
 	int getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_include_eq = true);
+	int applyPresetLocked(DfxPresetSnapshot *snapshot);
 	void setEqBandFrequencyUnlocked(int band_num, float freq);
 	void setEqBandBoostCutUnlocked(int band_num, float boost);
 

@@ -62,9 +62,24 @@ int DfxDsp::loadPreset(std::wstring preset_file_full_path)
 	return data_->loadPreset(preset_file_full_path);
 }
 
-int DfxDsp::tryApplyPreset(std::wstring preset_file_full_path)
+DfxPresetSnapshot *DfxDsp::prefetchPreset(const std::wstring &preset_file_full_path)
 {
-	return data_->tryApplyPreset(preset_file_full_path);
+	return data_->prefetchPreset(preset_file_full_path);
+}
+
+void DfxDsp::freePresetSnapshot(DfxPresetSnapshot *snapshot)
+{
+	data_->freePresetSnapshot(snapshot);
+}
+
+int DfxDsp::applyPreset(DfxPresetSnapshot *snapshot)
+{
+	return data_->applyPreset(snapshot);
+}
+
+int DfxDsp::tryApplyPreset(DfxPresetSnapshot *snapshot)
+{
+	return data_->tryApplyPreset(snapshot);
 }
 
 int DfxDsp::savePreset(std::wstring preset_name, std::wstring preset_file_full_path)
