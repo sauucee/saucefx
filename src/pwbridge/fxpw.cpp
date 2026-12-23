@@ -527,6 +527,12 @@ static void capture_process(void *data)
 	long frames = (long)d->chunk->size / (long)(sizeof(float) * nch);
 
 	if (frames > 0 && !a->bypass) {
+		/* Mark this callback as the real-time thread for the registry
+		 * shim: RT reads are lock-free and RT writes (preset apply,
+		 * power toggle, EQ-off bass-boost write) update the mirror and
+		 * defer persistence to the shim flusher instead of taking
+		 * storeMutex()/rewriting the store file here. */
+		regShimSetRtThread(1);
 		/* Unconditional, exactly as before: format, preset and first
 		 * power-on still get serviced on every buffer. Only the
 		 * processor call below can be skipped. */
@@ -569,6 +575,7 @@ static void capture_process(void *data)
 				saucefx_gate_output_silent(src, frames * nch),
 				frames);
 		}
+		regShimSetRtThread(0);
 	}
 
 	long long cap = frames;
@@ -1690,6 +1697,9 @@ extern "C" void fxpw_stop(FXPW *h)
 	h->cv.notify_all();
 	if (h->worker.joinable())
 		h->worker.join();
+	/* Persist any deferred registry writes and stop the shim flusher
+	 * thread now that the audio callback can no longer run. */
+	regShimFlushAndJoin();
 	/* Restore a still-connected device, not a stale Bluetooth sink name.
 	 * A default the user picked mid-session stays untouched; the fallback
 	 * check covers the case where PulseAudio already moved the default to

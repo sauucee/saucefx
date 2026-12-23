@@ -139,15 +139,15 @@ void DfxDspPrivate::freePresetSnapshot(DfxPresetSnapshot *snapshot)
 /*
 * Install an already-parsed preset snapshot (from prefetchPreset()).
 * Caller must hold eq_control_mutex_. Returns OKAY or -1; never touches
-* the preset file. Note that the propagation below and
-* getStateInfoFromValsUnlocked() still persist the loaded effect/EQ values
-* to the registry through regCreateKey_Wide(), which on Linux rewrites the
-* whole registry store in src/shims/reg_linux.cpp upsertOne(). That write
-* is deliberate here: processTimer() polls the same registry keys
+* the preset file. The propagation below and getStateInfoFromValsUnlocked()
+* still write the loaded effect/EQ values to the registry through
+* regCreateKey_Wide(), because processTimer() polls the same registry keys
 * (eqUpdateFromRegistry / dfxpEqGetBandBoostCut_FromRegistry) and would
-* otherwise revert the freshly installed preset values. Moving that
-* persistence off the audio thread is issue #45 part 4's larger registry
-* handoff, not done here.
+* otherwise revert the freshly installed preset values. Issue #45: on the
+* RT audio thread those writes update the shim's lock-free mirror and are
+* persisted asynchronously by the shim flusher (src/shims/reg_linux.cpp),
+* so this locked region performs no file I/O; the in-memory propagation
+* order and values are unchanged.
 */
 int DfxDspPrivate::applyPresetLocked(DfxPresetSnapshot *snapshot)
 {

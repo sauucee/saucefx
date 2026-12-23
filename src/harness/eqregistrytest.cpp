@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -125,6 +126,27 @@ bool expectRtValue(const std::wstring &key, const wchar_t *expected,
 		return false;
 	}
 	return true;
+}
+
+/* Parse the on-disk registry store into suffix -> value (the store is ASCII
+ * "4|SOFTWARE\\DFX\\...\\LASTUSED_DFXP\\<suffix>	<value>" lines). */
+std::map<std::string, std::string> readRegistryStore(const fs::path &file)
+{
+	std::map<std::string, std::string> out;
+	std::ifstream in(file);
+	std::string line;
+	const std::string marker = "LASTUSED_DFXP\\";
+	while (std::getline(in, line)) {
+		size_t tab = line.find('	');
+		if (tab == std::string::npos)
+			continue;
+		std::string key = line.substr(0, tab);
+		size_t pos = key.find(marker);
+		if (pos == std::string::npos)
+			continue;
+		out[key.substr(pos + marker.size())] = line.substr(tab + 1);
+	}
+	return out;
 }
 
 class AudioPump
@@ -933,6 +955,206 @@ int main(int argc, char **argv)
 					}
 					dsp.freePresetSnapshot(snapshot);
 				}
+			}
+		}
+		/* Phase 2: an RT-marked thread applies a prefetched preset and toggles
+		 * power. The shim must defer every registry write (zero storeMutex
+		 * acquisitions on the RT thread), the RT-visible mirror must show the
+		 * applied values immediately, and the background flusher must persist
+		 * the surviving values to the store file within a bounded wait. */
+		if (result == 0) {
+			if (!pump.pause()) {
+				std::fprintf(stderr,
+					"FAIL audio pump did not pause for the deferred write test\n");
+				result = 1;
+			} else {
+				std::array<float, kMaxBands> deferred_expected{};
+				setPattern(dsp, &deferred_expected, bands, iterations + 101);
+				for (int effect = 0;
+				     effect < static_cast<int>(DfxDsp::Effect::NumEffects);
+				     ++effect)
+					dsp.setEffectValue(
+						static_cast<DfxDsp::Effect>(effect), 2.0f);
+				std::wstring deferred_name = L"Deferred write";
+				std::string wd_utf8 = work_dir.string();
+				std::wstring wd(wd_utf8.begin(), wd_utf8.end());
+				fs::path deferred_path = work_dir / "Deferred write.fac";
+				std::string dp_utf8 = deferred_path.string();
+				std::wstring wide_dp(dp_utf8.begin(), dp_utf8.end());
+				DfxPresetSnapshot *deferred_snap = NULL;
+				if (dsp.savePreset(deferred_name, wd) != 0) {
+					std::fprintf(stderr,
+						"FAIL savePreset for deferred write test\n");
+					result = 1;
+				} else if ((deferred_snap = dsp.prefetchPreset(wide_dp)) ==
+					   NULL) {
+					std::fprintf(stderr,
+						"FAIL prefetchPreset for deferred write test\n");
+					result = 1;
+				}
+				/* Change live values so the apply must overwrite them. */
+				std::array<float, kMaxBands> changed_again{};
+				setPattern(dsp, &changed_again, bands, iterations + 131);
+				for (int effect = 0;
+				     effect < static_cast<int>(DfxDsp::Effect::NumEffects);
+				     ++effect)
+					dsp.setEffectValue(
+						static_cast<DfxDsp::Effect>(effect), 0.0f);
+				regShimFlush();
+				regShimResetRtLockCount();
+
+				int apply_rc = -1;
+				bool power_off = false, power_on = false;
+				if (deferred_snap != NULL) {
+					std::thread rt_apply([&]() {
+						RtThreadMarker marker;
+						apply_rc = dsp.tryApplyPreset(deferred_snap);
+						power_off = dsp.tryPowerOn(false);
+						power_on = dsp.tryPowerOn(true);
+					});
+					rt_apply.join();
+				}
+				unsigned long long rt_locks = regShimRtLockCount();
+				if (apply_rc != 0 || !power_off || !power_on) {
+					std::fprintf(stderr,
+						"FAIL deferred rt apply: rc=%d off=%d on=%d\n",
+						apply_rc, (int)power_off, (int)power_on);
+					result = 1;
+				} else if (rt_locks != 0) {
+					std::fprintf(stderr,
+						"FAIL audio thread took the registry store lock "
+						"%llu time(s) during preset apply/power toggle\n",
+						rt_locks);
+					result = 1;
+				} else if (!checkGains(dsp, deferred_expected, bands,
+						       "deferred preset", 0)) {
+					result = 1;
+				} else {
+					const std::wstring prefix =
+						L"SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
+					auto fullKey = [&](const std::wstring &suffix) {
+						return prefix + suffix;
+					};
+					/* RT-visible mirror shows every applied band now. */
+					for (int band = 0; band < bands; ++band) {
+						std::wstring suffix = L"EQ\\Band" + std::to_wstring(band + 1);
+						RtReadResult r = readKeyOnRtThread(
+							fullKey(suffix));
+						double got = r.exists == 1
+							? wcstod(r.value.c_str(), NULL) : -999.0;
+						if (r.rc != 0 || r.exists != 1 ||
+						    std::fabs(got - (double)deferred_expected[band]) > 0.011) {
+							std::fprintf(stderr,
+								"FAIL deferred apply mirror band %d: "
+								"value='%ls' expected %.2f\n",
+								band + 1, r.value.c_str(),
+								(double)deferred_expected[band]);
+							result = 1;
+							break;
+						}
+					}
+					/* Bounded wait for the background flusher to
+					 * persist the applied bands to the store file. */
+					bool converged = false;
+					auto deadline =
+						std::chrono::steady_clock::now() + 2s;
+					while (result == 0 &&
+					       std::chrono::steady_clock::now() < deadline) {
+						std::map<std::string, std::string> store =
+							readRegistryStore(registry);
+						bool all = store.count("byAll") != 0 &&
+							   store.count("EQ\\on") != 0;
+						for (int band = 0; all && band < bands; ++band) {
+							char suffix[32];
+							snprintf(suffix, sizeof(suffix),
+								 "EQ\\Band%d", band + 1);
+							auto it = store.find(suffix);
+							if (it == store.end()) {
+								all = false;
+								break;
+							}
+							double got = strtod(it->second.c_str(), NULL);
+							if (std::fabs(got -
+								(double)deferred_expected[band]) > 0.011)
+								all = false;
+						}
+						if (all) {
+							converged = true;
+							break;
+						}
+						std::this_thread::sleep_for(2ms);
+					}
+					if (!converged) {
+						std::fprintf(stderr,
+							"FAIL background flusher did not persist "
+							"applied preset within 2s\n");
+						result = 1;
+					} else {
+						/* Synchronous drain: persisted store must
+						 * match the mirror for every hot key. */
+						regShimFlush();
+						std::map<std::string, std::string> store =
+							readRegistryStore(registry);
+						static const wchar_t *hot_keys[] = {
+							L"byAll", L"EQ\\on",
+							L"byFidelity", L"byAmbience",
+							L"bySurround", L"byBassBoost",
+							L"byHeadphone", L"byDynamicBoost",
+							L"valAmbience", L"valFidelity",
+							L"valSurround", L"valDynamicBoost",
+							L"valBassBoost",
+						};
+						for (const wchar_t *hk : hot_keys) {
+							RtReadResult r = readKeyOnRtThread(
+								fullKey(hk));
+							std::string suffix = asciiFromWide(hk);
+							auto it = store.find(suffix);
+							if (r.rc != 0 || r.exists != 1 ||
+							    it == store.end() ||
+							    it->second !=
+								    asciiFromWide(r.value)) {
+								std::fprintf(stderr,
+									"FAIL flushed store vs mirror "
+									"for %s: exists=%d mirror='%ls' "
+									"file='%s'\n",
+									suffix.c_str(), r.exists,
+									r.value.c_str(),
+									it == store.end()
+										? "<missing>"
+										: it->second.c_str());
+								result = 1;
+								break;
+							}
+						}
+						for (int band = 0; result == 0 && band < bands;
+						     ++band) {
+							std::wstring wsuffix = L"EQ\\Band" + std::to_wstring(band + 1);
+							RtReadResult r = readKeyOnRtThread(
+								fullKey(wsuffix));
+							std::string suffix =
+								asciiFromWide(wsuffix);
+							auto it = store.find(suffix);
+							if (r.rc != 0 || r.exists != 1 ||
+							    it == store.end() ||
+							    it->second !=
+								    asciiFromWide(r.value)) {
+								std::fprintf(stderr,
+									"FAIL flushed store vs mirror "
+									"for %s\n",
+									suffix.c_str());
+								result = 1;
+							}
+						}
+						if (result == 0)
+							std::printf(
+								"PASS deferred rt writes: 0 store "
+								"locks on audio thread, %d applied "
+								"bands persisted by flusher\n",
+								bands);
+					}
+				}
+				if (deferred_snap != NULL)
+					dsp.freePresetSnapshot(deferred_snap);
 			}
 		}
 	}
