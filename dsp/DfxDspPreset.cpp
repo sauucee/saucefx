@@ -249,8 +249,19 @@ int DfxDspPrivate::getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_inclu
 	if (hp_vals == NULL)
 		return(NOT_OKAY);
 
-	/* Temporarily make sure the update from registry timer is off. */
+	/* Temporarily make sure the update from registry timer is off.
+	 * Restore it on every exit, including all the early failure returns
+	 * below -- otherwise processTimer() (DfxDspPrivate.cpp) stops polling
+	 * EQ registry changes until the next DfxDspEq setter. */
 	update_from_registry_.store(false, std::memory_order_release);
+	struct UpdateFromRegistryGuard
+	{
+		std::atomic<bool> &flag;
+		~UpdateFromRegistryGuard()
+		{
+			flag.store(true, std::memory_order_release);
+		}
+	} update_from_registry_guard{ update_from_registry_ };
 
 	/* Get the vals file version */
 	if (valsGetFileVersion(hp_vals, &vals_file_version) != OKAY)
@@ -355,15 +366,10 @@ int DfxDspPrivate::getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_inclu
 	{
 		/* Get the EQ settings from the preset */
 		if (getGraphicEqInfoFromVals(hp_vals) != OKAY)
-		{
-			update_from_registry_.store(true, std::memory_order_release);
 			return(NOT_OKAY);
-		}
 	}
 
-	/* Turn the update from registry back on if it was originally on */
-	update_from_registry_.store(true, std::memory_order_release);
-
+	/* update_from_registry_ is restored by update_from_registry_guard. */
 	return(OKAY);
 }
 
@@ -375,6 +381,24 @@ int DfxDspPrivate::createValsFromStateInfo(wchar_t *preset_name, PT_HANDLE **hpp
 
 	if (hpp_vals == NULL)
 		return(NOT_OKAY);
+
+	/* Reset the out-param before anything can fail so the guard below never
+	 * touches a caller-supplied handle. */
+	*hpp_vals = NULL;
+
+	/* Own the half-built handle: every failure return below frees it and
+	 * leaves *hpp_vals == NULL, so callers cannot leak it. valsFreeUp()
+	 * is a no-op on a NULL handle. */
+	struct ValsHandleGuard
+	{
+		PT_HANDLE **hpp_vals;
+		bool keep = false;
+		~ValsHandleGuard()
+		{
+			if (!keep && *hpp_vals != NULL)
+				valsFreeUp(hpp_vals);
+		}
+	} vals_guard{ hpp_vals };
 
 	/* Create the vals handle */
 	if (valsInit(hpp_vals, slout1_, 1, DFXG_VALS_FILE_VERSION, IS_FALSE) != OKAY)
@@ -458,6 +482,9 @@ int DfxDspPrivate::createValsFromStateInfo(wchar_t *preset_name, PT_HANDLE **hpp
 	if (valsSetAppDependentInt(*hpp_vals, DFXG_VALS_APP_DEPEND_MUSIC_MODE_INDEX,
 		music_mode_) != OKAY)
 		return(NOT_OKAY);
+
+	/* Success: hand the fully built handle to the caller. */
+	vals_guard.keep = true;
 
 	return(OKAY);
 }
