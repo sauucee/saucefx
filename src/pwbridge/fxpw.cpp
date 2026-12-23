@@ -130,6 +130,11 @@ static size_t ring_trim(struct ring *r, size_t keep)
 struct PresetRequest {
 	DfxPresetSnapshot *snapshot;
 	unsigned long epoch;
+	/* session_seq captured when this request was published. A request
+	 * from an older session (queued across a reconnect) is due at once:
+	 * retry_ms is a deadline on clock_ms, which restarts at 0 in the
+	 * new session, and teardown never touches the request itself. */
+	unsigned long session;
 	int attempts; /* failed apply attempts on the audio path */
 	double retry_ms; /* earliest clock_ms for the next attempt (worker-owned
 			  * while queued; set before publication) */
@@ -145,7 +150,11 @@ struct FXPW {
 	struct spa_source *timer;
 
 	std::atomic<int> state{0}; /* FXPW_STATE_* */
-	double clock_ms;       /* loop ticks for startup timeouts/statistics */
+	/* Loop ticks for startup timeouts/statistics. Atomic because the
+	 * audio callback and the GUI thread read it as a preset deadline
+	 * while the loop thread advances/resets it; only the loop thread
+	 * writes it. */
+	std::atomic<double> clock_ms{0.0};
 	int rc;
 
 	std::thread worker;
@@ -238,6 +247,11 @@ struct FXPW {
 	 * already in flight cannot overwrite the newer apply: tryApplyPreset()
 	 * re-checks it after taking eq_control_mutex_. */
 	std::atomic<unsigned long> preset_epoch{0};
+	/* Bumped by session_teardown() (loop thread). Requests carry the
+	 * seq they were published under, so a still-pending request from
+	 * the previous session is treated as due in dsp_setup() instead of
+	 * teardown reaching into a request it does not own. */
+	std::atomic<unsigned long> session_seq{0};
 	std::atomic<bool> preset_retire_overflow{false};
 
 	struct ring ring;
@@ -390,6 +404,8 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 		      "preset handoff pointer must be lock-free on the RT path");
 	static_assert(std::atomic<unsigned long>::is_always_lock_free,
 		      "preset epoch must be lock-free on the RT path");
+	static_assert(std::atomic<double>::is_always_lock_free,
+		      "clock_ms must be lock-free on the RT path");
 
 	/* Lock-free preset/power handoff: no mutex is taken on the audio
 	 * callback. The snapshot was parsed on the caller thread; taking it
@@ -406,8 +422,14 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 	 * A request not yet at its retry deadline is put straight back. */
 	PresetRequest *req =
 		a->pending_preset_request.exchange(NULL, std::memory_order_acq_rel);
+	unsigned long session = a->session_seq.load(std::memory_order_acquire);
 	bool due = false;
-	if (req != NULL && a->clock_ms >= req->retry_ms) {
+	if (req != NULL &&
+	    (req->session != session ||
+	     a->clock_ms.load(std::memory_order_relaxed) >= req->retry_ms)) {
+		/* A request published before a session teardown is due now:
+		 * its deadline is on the previous session's clock_ms. */
+		req->session = session;
 		due = true;
 	} else if (req != NULL) {
 		requeue_preset_request(a, req, req->retry_ms);
@@ -430,7 +452,8 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 			/* A GUI-side control update holds the engine lock: keep
 			 * the same parsed snapshot (no file read or re-parse)
 			 * and retry on the very next buffer. */
-			requeue_preset_request(a, req, a->clock_ms);
+			requeue_preset_request(a, req,
+				a->clock_ms.load(std::memory_order_relaxed));
 		} else if (rc == 2) {
 			/* Superseded between capture and lock acquire: a
 			 * newer caller request owns the engine now. */
@@ -446,7 +469,8 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 				log_info(a, "tryApplyPreset FAILED; dropping preset request after %d attempts", req->attempts);
 				retire_preset_request(a, req);
 			} else {
-				requeue_preset_request(a, req, a->clock_ms + 500.0);
+				requeue_preset_request(a, req,
+					a->clock_ms.load(std::memory_order_relaxed) + 500.0);
 			}
 		} else {
 			/* Applied: hand the request back for caller-thread free. */
@@ -1107,7 +1131,7 @@ static void connect_render(FXPW *a, const std::string &name, uint32_t id)
 {
 	disconnect_render(a);
 	a->render_failed = false;
-	a->render_retry_ms = a->clock_ms + 1000.0;
+	a->render_retry_ms = a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
 	/* The default is often our own virtual sink. Neither WirePlumber's
 	 * default changes nor unplugging a headset may send DSP output there. */
 	auto *props = pw_properties_new(
@@ -1169,7 +1193,8 @@ static void update_output(FXPW *a)
 		state.active_name[0] = state.active_port[0] = '\0';
 	} else {
 		if (id != a->render_node_id || a->render_failed) {
-			if (!a->render_failed || a->clock_ms >= a->render_retry_ms)
+			if (!a->render_failed ||
+			    a->clock_ms.load(std::memory_order_relaxed) >= a->render_retry_ms)
 				connect_render(a, target->name, id);
 		}
 		if (a->render_node_id != 0) {
@@ -1190,20 +1215,25 @@ static void update_output(FXPW *a)
 			if (best != nullptr)
 				port = best->name;
 		}
-		if (!port.empty() && port != target->activePort && a->clock_ms >= a->port_retry_ms) {
+		if (!port.empty() && port != target->activePort &&
+		    a->clock_ms.load(std::memory_order_relaxed) >= a->port_retry_ms) {
 			a->outputs->requestPort(target->name, port);
-			a->port_retry_ms = a->clock_ms + 1000.0;
+			a->port_retry_ms =
+				a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
 		}
 	}
-	if (snapshot.connected && a->clock_ms >= a->route_retry_ms) {
+	if (snapshot.connected &&
+	    a->clock_ms.load(std::memory_order_relaxed) >= a->route_retry_ms) {
 		if (state.routed && snapshot.defaultSink != a->sink_name) {
 			/* An OS headset/default change updates automaticSink. Keep
 			 * system streams going through the processor after retargeting. */
 			a->outputs->requestDefault(a->sink_name);
-			a->route_retry_ms = a->clock_ms + 1000.0;
+			a->route_retry_ms =
+				a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
 		} else if (!state.routed && a->restore_pending && target != nullptr) {
 			a->outputs->requestDefault(target->name);
-			a->route_retry_ms = a->clock_ms + 1000.0;
+			a->route_retry_ms =
+				a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
 			if (snapshot.defaultSink != a->sink_name)
 				a->restore_pending = false;
 		}
@@ -1252,20 +1282,22 @@ static void connect_streams(FXPW *a)
 	}
 
 	a->state.store(FXPW_STATE_PREFILL, std::memory_order_release);
-	a->clock_ms = 0.0;
+	a->clock_ms.store(0.0, std::memory_order_relaxed);
 	log_info(a, "capture connected; waiting for format negotiation...");
 }
 
 static void timer_tick(FXPW *a, uint64_t expirations)
 {
-	a->clock_ms += 100.0 * (expirations > 0 ? (double)expirations : 1.0);
+	const double now = a->clock_ms.load(std::memory_order_relaxed) +
+			   100.0 * (expirations > 0 ? (double)expirations : 1.0);
+	a->clock_ms.store(now, std::memory_order_relaxed);
 
 	switch (a->state.load(std::memory_order_acquire)) {
 	case FXPW_STATE_WAIT:
 		if (a->sink_node_id != 0) {
 			a->state.store(FXPW_STATE_CONNECT, std::memory_order_release);
 			connect_streams(a);
-		} else if (a->clock_ms > 5000.0) {
+		} else if (now > 5000.0) {
 			/* Fatal before the pipeline ever ran; during a reconnect the
 			 * respawned node can lose the race with a still-starting
 			 * audio server, so that case retries with backoff instead. */
@@ -1276,10 +1308,9 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 	case FXPW_STATE_PREFILL:
 		/* Retain the public startup state code, but do not build an audio
 		 * prefill. Capture intentionally drops audio until an output exists. */
-		if (a->rate.load(std::memory_order_acquire) > 0 ||
-		    a->clock_ms > 2000.0) {
+		if (a->rate.load(std::memory_order_acquire) > 0 || now > 2000.0) {
 			a->state.store(FXPW_STATE_RUN, std::memory_order_release);
-			a->stats_ms = a->clock_ms;
+			a->stats_ms = now;
 			/* A session that reaches RUN clears the reconnect backoff:
 			 * the next loss should recover quickly, not at the cap. */
 			a->reconnect_backoff_ms = 500;
@@ -1305,8 +1336,8 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 		break;
 
 	case FXPW_STATE_RUN:
-		if (a->clock_ms - a->stats_ms >= 5000.0) {
-			a->stats_ms = a->clock_ms;
+		if (now - a->stats_ms >= 5000.0) {
+			a->stats_ms = now;
 			const int cur_rate = a->rate.load(std::memory_order_acquire);
 			log_info(a, "processed %.1f s of audio (dropped %lld, "
 				 "underruns %lld, ring %zu fr)",
@@ -1372,15 +1403,12 @@ static void session_teardown(FXPW *a)
 	/* retry_ms is an absolute deadline on clock_ms, which restarts from 0
 	 * below; a stale value from the previous session would delay a
 	 * still-pending preset push (and the powerOn inside that branch) for
-	 * many seconds after a reconnect. dsp_setup() and this reset both
-	 * run on the loop thread. */
-	{
-		PresetRequest *pending_preset =
-			a->pending_preset_request.load(std::memory_order_acquire);
-		if (pending_preset != NULL)
-			pending_preset->retry_ms = 0.0;
-	}
-	a->clock_ms = 0.0;
+	 * many seconds after a reconnect. Bump session_seq instead of
+	 * touching the request: it may be owned by the audio thread or
+	 * freed by the GUI thread, neither of which this thread coordinates
+	 * with here. dsp_setup() treats a mismatched session as due now. */
+	a->session_seq.fetch_add(1, std::memory_order_acq_rel);
+	a->clock_ms.store(0.0, std::memory_order_relaxed);
 	a->timer = NULL; /* destroyed with the loop */
 	a->connected.store(false, std::memory_order_release);
 }
@@ -1565,7 +1593,7 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 			log_info(a, "prefetchPreset FAILED for startup preset; continuing without it (reload once the file exists)");
 		} else {
 			PresetRequest *req =
-				new (std::nothrow) PresetRequest{startup, 0, 0, 0.0};
+				new (std::nothrow) PresetRequest{startup, 0, 0, 0, 0.0};
 			if (req == NULL) {
 				a->dsp->freePresetSnapshot(startup);
 			} else {
@@ -1727,16 +1755,6 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 	std::wstring local(path);
 	DfxPresetSnapshot *snapshot = h->dsp->prefetchPreset(local);
 
-	/* Bump the epoch BEFORE withdrawing the old request or applying
-	 * anything: an in-flight audio attempt captured with an older epoch
-	 * is rejected inside tryApplyPreset() after it takes the engine
-	 * lock, and the queued request (if any) is withdrawn below. */
-	unsigned long epoch =
-		h->preset_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
-	PresetRequest *superseded =
-		h->pending_preset_request.exchange(NULL, std::memory_order_acq_rel);
-	free_preset_request(h, superseded);
-
 	bool inited;
 	{
 		std::lock_guard<std::mutex> lk(h->preset_mtx);
@@ -1750,11 +1768,23 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 		 * so it could never recover and would log every 500 ms). Keep
 		 * the previous preset in effect, log once here, and let the
 		 * user/UI recover by loading the preset again once the file
-		 * exists. */
+		 * exists. The epoch is not bumped and any queued request for
+		 * the previous preset is left in place, so "unchanged" holds
+		 * even when that request is still pending (retry/!inited). */
 		log_info(h, "prefetchPreset FAILED; preset unchanged (reload once the file exists)");
 		invalidate_gate(h);
 		return -1;
 	}
+
+	/* Bump the epoch BEFORE withdrawing the old request or applying
+	 * anything: an in-flight audio attempt captured with an older epoch
+	 * is rejected inside tryApplyPreset() after it takes the engine
+	 * lock, and the queued request (if any) is withdrawn below. */
+	unsigned long epoch =
+		h->preset_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+	PresetRequest *superseded =
+		h->pending_preset_request.exchange(NULL, std::memory_order_acq_rel);
+	free_preset_request(h, superseded);
 
 	if (inited) {
 		/* The engine is already running in the normal GUI case. Applying
@@ -1768,7 +1798,9 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 			 * worker (no file I/O there) to retry on a 500 ms
 			 * cadence. */
 			PresetRequest *req = new (std::nothrow) PresetRequest{
-				snapshot, epoch, 0, h->clock_ms + 500.0
+				snapshot, epoch,
+				h->session_seq.load(std::memory_order_acquire), 0,
+				h->clock_ms.load(std::memory_order_relaxed) + 500.0
 			};
 			if (req == NULL) {
 				h->dsp->freePresetSnapshot(snapshot);
@@ -1797,7 +1829,8 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 		return 0;
 	}
 	PresetRequest *req = new (std::nothrow) PresetRequest{
-		snapshot, epoch, 0, h->clock_ms
+		snapshot, epoch, h->session_seq.load(std::memory_order_acquire), 0,
+		h->clock_ms.load(std::memory_order_relaxed)
 	};
 	if (req == NULL) {
 		h->dsp->freePresetSnapshot(snapshot);
