@@ -1750,6 +1750,9 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 {
 	if (h == NULL || path == NULL)
 		return -1;
+	/* Non-RT refresh before the preset apply: the DSP reads hot keys
+	 * through the mirror, so pick up any external registry edits first. */
+	regShimSyncHotMirror();
 
 	/* Release requests the audio worker retired since the last call,
 	 * on this caller thread. */

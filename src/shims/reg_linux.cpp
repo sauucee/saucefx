@@ -234,6 +234,50 @@ struct HotSlot {
  * change only their own slot word and do not need the generation. */
 std::atomic<uint64_t> g_mirror_gen{0};
 
+/* File identity the mirror was last primed from. Guarded by storeMutex()
+ * (every writer/reader of it holds StoreLock). Comparing the live file
+ * against THIS identity, not against the parsed store cache's identity,
+ * lets a sync/upsert detect an external edit even after a direct write
+ * refreshed the cache identity. */
+struct MirrorIdentity {
+	bool valid = false;
+	std::string path;
+	dev_t dev = 0;
+	ino_t ino = 0;
+	struct timespec mtime{};
+	off_t size = 0;
+};
+
+MirrorIdentity g_mirror_identity;
+
+bool statMatchesIdentity(const std::string &sp, const struct stat &st,
+			 const MirrorIdentity &id)
+{
+	return id.valid && id.path == sp && id.dev == st.st_dev &&
+	       id.ino == st.st_ino &&
+	       id.mtime.tv_sec == st.st_mtim.tv_sec &&
+	       id.mtime.tv_nsec == st.st_mtim.tv_nsec &&
+	       id.size == st.st_size;
+}
+
+/* Caller holds storeMutex(). */
+void recordMirrorIdentityLocked(const std::wstring &path)
+{
+	std::string sp(path.begin(), path.end());
+	struct stat st;
+	MirrorIdentity &id = g_mirror_identity;
+	if (stat(sp.c_str(), &st) != 0) {
+		id.valid = false;
+		return;
+	}
+	id.valid = true;
+	id.path = sp;
+	id.dev = st.st_dev;
+	id.ino = st.st_ino;
+	id.mtime = st.st_mtim;
+	id.size = st.st_size;
+}
+
 HotSlot g_hot[] = {
 	{L"byAll", false},
 	{L"dfxTunedTrackPlaying", false},
@@ -302,6 +346,12 @@ int matchHotKey(const wchar_t *key)
 		++p;
 	if (p != key && *p == L'|')
 		key = p + 1;
+	/* The product version/vendor segments between "DFX\" and the
+	 * LASTUSED_DFXP\ marker are intentionally matched with a wildcard
+	 * (SOFTWARE\DFX\13\23\... and SOFTWARE\DFX\14\23\... alias the same
+	 * suffix) so a DFX version bump does not invalidate the mirror. If
+	 * two version trees ever coexist in one store, the last matching
+	 * entry in the file wins. */
 	static const wchar_t kPrefix[] = L"SOFTWARE\\DFX\\";
 	const size_t prefix_len = sizeof(kPrefix) / sizeof(kPrefix[0]) - 1;
 	if (wcsncmp(key, kPrefix, prefix_len) != 0)
@@ -346,6 +396,12 @@ bool parseIntegerValue(const wchar_t *s, int64_t *out)
 	errno = 0;
 	long long v = wcstoll(s, &end, 10);
 	if (errno == ERANGE || end == s || *end != L'\0')
+		return false;
+	/* Enforce the documented +/-9e15 mirror bound: full int64 values like
+	 * INT64_MIN would otherwise collide with the sentinel states above
+	 * (e.g. -9223372036854775808 would read as kAbsentState/exists=0).
+	 * Out-of-range values fall back to the exact stored string instead. */
+	if (v < -9000000000000000LL || v > 9000000000000000LL)
 		return false;
 	/* Only accept values that format back to the exact stored string, so
 	 * the RT path never silently rewrites the user's/pre-preset text. */
@@ -456,6 +512,8 @@ void primeHotMirrorLocked(const std::vector<RegEntry> &entries, bool first)
 
 	std::atomic_thread_fence(std::memory_order_seq_cst);
 	g_mirror_gen.fetch_add(1, std::memory_order_release);
+	/* Remember the file identity these slots were built from. */
+	recordMirrorIdentityLocked(regFile());
 }
 
 std::atomic<bool> g_mirror_primed{false};
@@ -478,9 +536,19 @@ int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 {
 	StoreLock lock;
 	std::wstring path = regFile();
+	std::string sp(path.begin(), path.end());
 	std::vector<RegEntry> *entries;
 	if (!loadStore(path, &entries))
 		return NOT_OKAY;
+
+	/* Did the file change outside the mirror since it was last primed?
+	 * Checked after loadStore() so a reloaded file is compared fairly. */
+	bool mirror_stale = false;
+	if (g_mirror_primed.load(std::memory_order_relaxed)) {
+		struct stat st_before;
+		mirror_stale = stat(sp.c_str(), &st_before) != 0 ||
+			       !statMatchesIdentity(sp, st_before, g_mirror_identity);
+	}
 
 	std::wstring full = std::to_wstring(root) + L"|" + key;
 	bool found = false;
@@ -500,7 +568,6 @@ int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 	}
 	/* The file now holds exactly the cache content; refresh the stat
 	 * identity so subsequent lookups keep hitting the cache. */
-	std::string sp(path.begin(), path.end());
 	struct stat st;
 	if (stat(sp.c_str(), &st) == 0) {
 		StoreCache &cache = storeCache();
@@ -513,18 +580,28 @@ int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 	}
 
 	/* Write-through: a GUI/preset write becomes visible to the RT reader
-	 * immediately. Once primed, only the written key's slot is updated;
-	 * the other slots are refreshed by the non-RT sync hook (fxpw setters)
-	 * and start-up prime. first=true builds the table for the first time
-	 * (resetting every slot, then publishing g_mirror_primed). */
+	 * immediately. When the file was unchanged under the mirror, only the
+	 * written key's slot needs updating; the other slots are refreshed by
+	 * the non-RT sync hook (fxpw setters) and start-up prime. first=true
+	 * builds the table for the first time. If the file HAD changed
+	 * externally, updating only our slot would strand the other keys'
+	 * edits forever (the cache identity was just refreshed, so later
+	 * syncs would short-circuit), so re-prime the whole table instead. */
 	bool first = !g_mirror_primed.load(std::memory_order_relaxed);
 	if (first) {
 		primeHotMirrorLocked(*entries, true);
 		g_mirror_primed.store(true, std::memory_order_release);
-	} else if (root == REG_CURRENT_USER) {
-		int idx = matchHotKey(full.c_str());
-		if (idx >= 0)
-			slotStoreValue(idx, value.c_str());
+	} else if (mirror_stale) {
+		primeHotMirrorLocked(*entries, false);
+	} else {
+		if (root == REG_CURRENT_USER) {
+			int idx = matchHotKey(full.c_str());
+			if (idx >= 0)
+				slotStoreValue(idx, value.c_str());
+		}
+		/* Our own write advanced the file identity; keep the mirror's
+		 * identity in step so later syncs still short-circuit. */
+		recordMirrorIdentityLocked(path);
 	}
 	return OKAY;
 }
@@ -580,37 +657,46 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 		HotSlot &slot = g_hot[idx];
 		/* Seqlock read: a slot word is individually atomic, and the
 		 * generation check around it rejects a cross-key torn snapshot
-		 * while a multi-slot prime is in flight. */
-		int64_t state;
-		for (;;) {
+		 * while a multi-slot prime is in flight. Bounded retries: a
+		 * writer preempted/stopped mid-prime leaves the generation odd,
+		 * and the RT thread must never spin forever; on exhaustion fall
+		 * through to the locked lookup (correctness over lock-freeness). */
+		constexpr int kMirrorSpinRetries = 16;
+		int64_t state = kInvalidState;
+		bool stable = false;
+		for (int attempt = 0; attempt < kMirrorSpinRetries; ++attempt) {
 			uint64_t gen = g_mirror_gen.load(std::memory_order_acquire);
 			if (gen & 1)
 				continue;
 			state = slot.state.load(std::memory_order_acquire);
 			std::atomic_thread_fence(std::memory_order_acquire);
-			if (g_mirror_gen.load(std::memory_order_acquire) != gen)
-				continue;
-			break;
-		}
-		if (state == kAbsentState)
-			return OKAY;
-		if (state != kInvalidState) {
-			wchar_t buf[64];
-			formatHotValue(state, slot.is_float2,
-				       buf, sizeof(buf) / sizeof(buf[0]));
-			*ip_value_exists = TRUE;
-			if (wcp_value != NULL && ul_value_buffer_length > 0) {
-				unsigned long n = ul_value_buffer_length - 1;
-				size_t len = wcslen(buf);
-				if (n > len)
-					n = (unsigned long)len;
-				wmemcpy(wcp_value, buf, n);
-				wcp_value[n] = 0;
+			if (g_mirror_gen.load(std::memory_order_acquire) == gen) {
+				stable = true;
+				break;
 			}
-			return OKAY;
 		}
-		/* Non-canonical external value: fall through to locked lookup so
-		 * the caller receives the exact stored string. */
+		if (stable) {
+			if (state == kAbsentState)
+				return OKAY;
+			if (state != kInvalidState) {
+				wchar_t buf[64];
+				formatHotValue(state, slot.is_float2,
+					       buf, sizeof(buf) / sizeof(buf[0]));
+				*ip_value_exists = TRUE;
+				if (wcp_value != NULL && ul_value_buffer_length > 0) {
+					unsigned long n = ul_value_buffer_length - 1;
+					size_t len = wcslen(buf);
+					if (n > len)
+						n = (unsigned long)len;
+					wmemcpy(wcp_value, buf, n);
+					wcp_value[n] = 0;
+				}
+				return OKAY;
+			}
+			/* Non-canonical external value: fall through to locked
+			 * lookup so the caller receives the exact stored string. */
+		}
+		/* Spin exhausted (prime stuck in flight): locked fallback. */
 	}
 
 	std::wstring value;
@@ -639,17 +725,16 @@ extern "C" void regShimSyncHotMirror(void)
 {
 	StoreLock lock;
 	std::wstring path = regFile();
-	StoreCache &cache = storeCache();
 	std::string sp(path.begin(), path.end());
 	struct stat st;
-	/* stat() short-circuit: when the file identity still matches the
-	 * parsed cache, no reload or re-prime is needed. The fxpw setters call
-	 * this on every control update. */
+	/* Short-circuit only when the live file identity matches the one the
+	 * mirror was last PRIMED from (not the parsed cache's identity: a
+	 * direct write refreshes the cache identity, which would otherwise
+	 * mask an earlier external edit and strand its key in the mirror).
+	 * The fxpw setters call this on every control update. */
 	if (g_mirror_primed.load(std::memory_order_acquire) &&
-	    stat(sp.c_str(), &st) == 0 && cache.valid && cache.path == sp &&
-	    st.st_mtim.tv_sec == cache.mtime.tv_sec &&
-	    st.st_mtim.tv_nsec == cache.mtime.tv_nsec &&
-	    st.st_size == cache.size)
+	    stat(sp.c_str(), &st) == 0 &&
+	    statMatchesIdentity(sp, st, g_mirror_identity))
 		return;
 	std::vector<RegEntry> *entries = NULL;
 	if (!loadStore(path, &entries) || entries == NULL)

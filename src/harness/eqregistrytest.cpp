@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <unistd.h>
+#include <sys/wait.h>
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
@@ -273,6 +274,41 @@ bool runShimChecks(const fs::path &registry)
 		ok = false;
 	}
 
+	/* First-prime path: with a fresh store and nothing primed yet, when the
+	 * very first registry access is a write (upsertOne first=true), the
+	 * whole table must be built and RT reads served lock-free. Runs in a
+	 * forked child so the parent's lazy-prime state stays untouched. */
+	{
+		fs::path child_registry =
+			registry.parent_path() / "registry-first-write.txt";
+		std::string child_path = child_registry.string();
+		pid_t pid = fork();
+		if (pid == 0) {
+			setenv("FXSOUND_REG_FILE", child_path.c_str(), 1);
+			regShimResetRtLockCount();
+			std::wstring key = full(L"byAll");
+			std::wstring val = L"42";
+			bool wrote = regCreateKey_Wide(REG_CURRENT_USER, &key[0],
+						       &val[0]) == 0;
+			RtReadResult r = readKeyOnRtThread(key);
+			RtReadResult missing = readKeyOnRtThread(full(L"byHeadphone"));
+			bool locks = regShimRtLockCount() != 0;
+			fflush(NULL);
+			_exit(wrote && r.rc == 0 && r.exists == 1 &&
+				      r.value == L"42" && missing.rc == 0 &&
+				      missing.exists == 0 && !locks
+				      ? 0
+				      : 1);
+		}
+		int status = 0;
+		if (pid < 0 || waitpid(pid, &status, 0) != pid ||
+		    !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			std::fprintf(stderr,
+				"FAIL first-write upsert did not prime the mirror lock-free\n");
+			ok = false;
+		}
+	}
+
 	/* Priming order: an RT-marked thread reading before the mirror is
 	 * primed must fall back to the locked store (and must not crash),
 	 * then a non-RT access primes the mirror and RT reads go lock-free. */
@@ -379,6 +415,29 @@ bool runShimChecks(const fs::path &registry)
 			ok = false;
 	}
 
+	/* A write to a key outside the hot table (including an unknown key and
+	 * a hot-looking band beyond the table) must leave every slot intact. */
+	regShimResetRtLockCount();
+	if (!writeKey(full(L"notAHotKey"), L"123") ||
+	    !writeKey(full(L"EQ\\Band32"), L"0.00")) {
+		std::fprintf(stderr, "FAIL non-hot key write\n");
+		ok = false;
+	}
+	for (const HotKeyCase &c : cases) {
+		const std::wstring key = full(c.suffix);
+		const wchar_t *value = c.is_float2 ? L"0.00" : L"0";
+		std::string label = asciiFromWide(c.suffix);
+		if (!expectRtValue(key, value, label.c_str()))
+			ok = false;
+	}
+	if (regShimRtLockCount() != 0) {
+		std::fprintf(stderr,
+			"FAIL non-hot write disturbed the lock-free mirror (%llu locks)\n",
+			regShimRtLockCount());
+		ok = false;
+	}
+	regShimResetRtLockCount();
+
 	/* Negative zero written by the app (%.2f of a tiny negative band)
 	 * must stay canonical and lock-free. */
 	const std::wstring band_key = full(L"EQ\\Band17");
@@ -408,6 +467,34 @@ bool runShimChecks(const fs::path &registry)
 	if (!writeKey(band_key, L"0.00"))
 		ok = false;
 
+	/* Non-canonical integer ("01"): must fall back to the exact string,
+	 * not be rewritten as "1". Also INT64_MIN, which would alias the
+	 * internal absent sentinel and read back as exists=0, must be
+	 * rejected into the exact-string fallback. */
+	const std::wstring by_all_key = full(L"byAll");
+	regShimResetRtLockCount();
+	if (!writeKey(by_all_key, L"01") ||
+	    !expectRtValue(by_all_key, L"01", "non-canonical integer fallback"))
+		ok = false;
+	if (regShimRtLockCount() == 0) {
+		std::fprintf(stderr,
+			"FAIL non-canonical integer did not use locked fallback\n");
+		ok = false;
+	}
+	regShimResetRtLockCount();
+	if (!writeKey(by_all_key, L"-9223372036854775808") ||
+	    !expectRtValue(by_all_key, L"-9223372036854775808",
+			   "int64 sentinel fallback"))
+		ok = false;
+	if (regShimRtLockCount() == 0) {
+		std::fprintf(stderr,
+			"FAIL int64 sentinel value did not use locked fallback\n");
+		ok = false;
+	}
+	regShimResetRtLockCount();
+	if (!writeKey(by_all_key, L"0"))
+		ok = false;
+
 	/* Write-through visibility and float band formatting on the RT thread. */
 	const std::wstring headphone = full(L"byHeadphone");
 	if (!writeKey(headphone, L"1"))
@@ -432,6 +519,27 @@ bool runShimChecks(const fs::path &registry)
 	if (!expectRtValue(headphone, L"11", "external edit refresh"))
 		ok = false;
 	if (!writeKey(headphone, L"1"))
+		ok = false;
+
+	/* External edit followed by a DIRECT hot-key write (no sync first):
+	 * upsertOne must notice the file changed under the mirror and full
+	 * re-prime, so the externally edited key is not stranded stale. */
+	if (!editRegistryFileValue(registry, L"byHeadphone", L"11")) {
+		std::fprintf(stderr, "FAIL could not edit registry file (stale probe)\n");
+		ok = false;
+	}
+	if (!writeKey(by_all_key, L"2"))
+		ok = false;
+	regShimSyncHotMirror();
+	if (!expectRtValue(headphone, L"11", "external edit before direct write") ||
+	    !expectRtValue(by_all_key, L"2", "direct write after external edit"))
+		ok = false;
+	if (regShimRtLockCount() != 0) {
+		std::fprintf(stderr,
+			"FAIL external-edit refresh fell back to locked lookup\n");
+		ok = false;
+	}
+	if (!writeKey(headphone, L"1") || !writeKey(by_all_key, L"0"))
 		ok = false;
 
 	if (regShimRtLockCount() != 0) {
