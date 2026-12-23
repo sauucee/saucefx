@@ -10,6 +10,7 @@
 #include "codedefs.h"
 #include "vals.h"
 #include "GraphicEq.h"
+#include "sos.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +52,17 @@ std::string replaceOnce(std::string s, const std::string &from,
 	size_t at = s.find(from);
 	if (at != std::string::npos)
 		s.replace(at, from.size(), to);
+	return s;
+}
+
+std::string replaceAll(std::string s, const std::string &from,
+                       const std::string &to)
+{
+	size_t at = 0;
+	while ((at = s.find(from, at)) != std::string::npos) {
+		s.replace(at, from.size(), to);
+		at += to.size();
+	}
 	return s;
 }
 
@@ -210,6 +222,10 @@ int main(int argc, char **argv)
 	               replaceOnce(good7, "7: Version", "nan: Version"));
 	expectRejected(dir, "version-junk.fac",
 	               replaceOnce(good7, "7: Version", "seven: Version"));
+	expectRejected(dir, "version-inf.fac",
+	               replaceOnce(good7, "7: Version", "inf: Version"));
+	expectRejected(dir, "version-overflow.fac",
+	               replaceOnce(good7, "7: Version", "1e999: Version"));
 
 	/* --- Element count out of range (element_params has 8 slots). --- */
 	expectRejected(dir, "elements-high.fac",
@@ -242,7 +258,8 @@ int main(int argc, char **argv)
 	/* --- EQ band count / flag sanity (v9). --- */
 	expectRejected(dir, "bands-high.fac",
 	               replaceOnce(good_v9, "2: Number of EQ Bands",
-	                           "33: Number of EQ Bands"));
+	                           std::to_string(SOS_MAX_NUM_SOS_SECTIONS + 1) +
+	                               ": Number of EQ Bands"));
 	expectRejected(dir, "bands-zero.fac",
 	               replaceOnce(good_v9, "2: Number of EQ Bands",
 	                           "0: Number of EQ Bands"));
@@ -257,6 +274,126 @@ int main(int argc, char **argv)
 	                           "on: On/Off Flag"));
 	expectRejected(dir, "bandcf-junk.fac",
 	               replaceOnce(good_v9, "   250: CF", "   : CF"));
+
+	/* --- Non-finite / overflowing reals on every real line. --- */
+	expectRejected(dir, "app-real-nan.fac",
+	               replaceOnce(good7, "0.5: Real[0]", "nan: Real[0]"));
+	expectRejected(dir, "app-real-inf.fac",
+	               replaceOnce(good7, "0.5: Real[0]", "inf: Real[0]"));
+	expectRejected(dir, "app-real-neginf.fac",
+	               replaceOnce(good7, "0.5: Real[0]", "-inf: Real[0]"));
+	expectRejected(dir, "app-real-infinity.fac",
+	               replaceOnce(good7, "0.5: Real[0]", "infinity: Real[0]"));
+	expectRejected(dir, "app-real-overflow.fac",
+	               replaceOnce(good7, "0.5: Real[0]", "1e999: Real[0]"));
+	expectRejected(dir, "cf-nan.fac",
+	               replaceOnce(good_v9, "   250: CF", "   nan: CF"));
+	expectRejected(dir, "cf-inf.fac",
+	               replaceOnce(good_v9, "   250: CF", "   inf: CF"));
+	expectRejected(dir, "cf-overflow.fac",
+	               replaceOnce(good_v9, "   250: CF", "   1e999: CF"));
+	expectRejected(dir, "boost-nan.fac",
+	               replaceOnce(good_v9, "   2: Boost/Cut",
+	                           "   nan: Boost/Cut"));
+	expectRejected(dir, "boost-neginf.fac",
+	               replaceOnce(good_v9, "   2: Boost/Cut",
+	                           "   -inf: Boost/Cut"));
+	expectRejected(dir, "boost-overflow.fac",
+	               replaceOnce(good_v9, "   2: Boost/Cut",
+	                           "   1e999: Boost/Cut"));
+
+	/* --- Integer overflow must reject, never wrap. --- */
+	expectRejected(dir, "main-int-overflow.fac",
+	               replaceOnce(good7, "1: Main 0",
+	                           "2147483648: Main 0"));
+	expectRejected(dir, "main-int-underflow.fac",
+	               replaceOnce(good7, "1: Main 0",
+	                           "-2147483649: Main 0"));
+	expectRejected(dir, "app-int-overflow.fac",
+	               replaceOnce(good7, "11: Integer[0]",
+	                           "2147483648: Integer[0]"));
+	expectRejected(dir, "count-overflow.fac",
+	               replaceOnce(good7,
+	                           "2: Number of Application Dependent Integers",
+	                           "4294967296: Number of Application Dependent Integers"));
+
+	/* --- Mid-line truncation (value cut before its ':' separator). --- */
+	expectRejected(dir, "mid-main-trunc.fac",
+	               replaceOnce(good7, "1: Main 0\n", "1\n"));
+	expectRejected(dir, "mid-int-trunc.fac",
+	               replaceOnce(good7, "11: Integer[0]\n", "11\n"));
+	expectRejected(dir, "mid-real-trunc.fac",
+	               replaceOnce(good7, "0.5: Real[0]\n", "0.5\n"));
+	expectRejected(dir, "mid-band-trunc.fac",
+	               replaceOnce(good_v9, "2: Number of EQ Bands\n", "2\n"));
+
+	/* --- Legal-but-unusual forms must stay accepted. --- */
+	{
+		/* CRLF: the writer emits LF, but Windows-authored presets use
+		 * CRLF. Numeric parsing stops at the ':', so CRLF is accepted
+		 * (the comment keeps a trailing '\r', cosmetic only). */
+		std::string crlf7 = replaceAll(good7, "\n", "\r\n");
+		std::string crlf9 = replaceAll(good_v9, "\n", "\r\n");
+		PT_HANDLE *ch = expectAccepted(dir, "crlf7.fac", crlf7);
+		if (ch != NULL) {
+			int main0 = -1;
+			check(valsGetMainParamValue(ch, 0, &main0) == OKAY &&
+			      main0 == 1, "crlf7 main param 0");
+			valsFreeUp(&ch);
+		}
+		ch = expectAccepted(dir, "crlf9.fac", crlf9);
+		if (ch != NULL) {
+			PT_HANDLE *eq = NULL;
+			int eq_on = 0;
+			check(valsGetGraphicEq(ch, &eq, &eq_on) == OKAY &&
+			      eq != NULL && eq_on == 1,
+			      "crlf9 graphic eq handle/flag");
+			valsFreeUp(&ch);
+		}
+	}
+
+	/* Exponent notation and a leading '+' on reals (writer uses %g). */
+	PT_HANDLE *eh = expectAccepted(
+		dir, "real-exp.fac",
+		replaceOnce(good7, "0.5: Real[0]", "5e-01: Real[0]"));
+	if (eh != NULL) {
+		realtype rv = 0;
+		check(valsGetAppDependentReal(eh, 0, &rv) == OKAY &&
+		      rv == 0.5f, "real-exp value");
+		valsFreeUp(&eh);
+	}
+	eh = expectAccepted(
+		dir, "real-exp-upper.fac",
+		replaceOnce(good7, "0.5: Real[0]", "5E-01: Real[0]"));
+	if (eh != NULL) {
+		realtype rv = 0;
+		check(valsGetAppDependentReal(eh, 0, &rv) == OKAY &&
+		      rv == 0.5f, "real-exp-upper value");
+		valsFreeUp(&eh);
+	}
+	eh = expectAccepted(
+		dir, "real-plus.fac",
+		replaceOnce(good7, "0.5: Real[0]", "+0.5: Real[0]"));
+	if (eh != NULL) {
+		realtype rv = 0;
+		check(valsGetAppDependentReal(eh, 0, &rv) == OKAY &&
+		      rv == 0.5f, "real-plus value");
+		valsFreeUp(&eh);
+	}
+	eh = expectAccepted(
+		dir, "version-exp.fac",
+		replaceOnce(good7, "7: Version", "7.0e+00: Version"));
+	if (eh != NULL) {
+		check(true, "version-exp accepted");
+		valsFreeUp(&eh);
+	}
+	eh = expectAccepted(
+		dir, "cf-exp.fac",
+		replaceOnce(good_v9, "   250: CF", "   2.5e+02: CF"));
+	if (eh != NULL) {
+		check(true, "cf-exp accepted");
+		valsFreeUp(&eh);
+	}
 
 	/* --- Valid files still parse with identical values. --- */
 	PT_HANDLE *hdl = expectAccepted(dir, "good7.fac", good7);
@@ -355,12 +492,23 @@ int main(int argc, char **argv)
 		"trunc7.fac", "trunc9.fac", "empty.fac", "header-only.fac",
 		"version-only.fac", "no-count.fac", "bad-count.fac",
 		"version-big.fac", "version-neg.fac", "version-nan.fac",
-		"version-junk.fac", "elements-high.fac", "elements-neg.fac",
+		"version-junk.fac", "version-inf.fac", "version-overflow.fac",
+		"elements-high.fac", "elements-neg.fac",
 		"ints-high.fac", "ints-neg.fac", "ints-junk.fac", "reals-high.fac",
 		"strings-high.fac", "strings-neg.fac", "bands-high.fac",
 		"bands-zero.fac", "bands-neg.fac", "bands-junk.fac",
-		"eqflag-junk.fac", "bandcf-junk.fac", "good7.fac", "good9.fac",
-		"good-double.fac"
+		"eqflag-junk.fac", "bandcf-junk.fac",
+		"app-real-nan.fac", "app-real-inf.fac", "app-real-neginf.fac",
+		"app-real-infinity.fac", "app-real-overflow.fac",
+		"cf-nan.fac", "cf-inf.fac", "cf-overflow.fac",
+		"boost-nan.fac", "boost-neginf.fac", "boost-overflow.fac",
+		"main-int-overflow.fac", "main-int-underflow.fac",
+		"app-int-overflow.fac", "count-overflow.fac",
+		"mid-main-trunc.fac", "mid-int-trunc.fac", "mid-real-trunc.fac",
+		"mid-band-trunc.fac",
+		"crlf7.fac", "crlf9.fac", "real-exp.fac", "real-exp-upper.fac",
+		"real-plus.fac", "version-exp.fac", "cf-exp.fac",
+		"good7.fac", "good9.fac", "good-double.fac"
 	};
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
 		std::remove((dir + "/" + names[i]).c_str());

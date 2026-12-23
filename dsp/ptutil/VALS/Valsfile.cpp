@@ -24,6 +24,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <time.h>
 #include <wctype.h>
 
@@ -58,40 +59,55 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * identically (the newline is only trailing whitespace).
  */
 /* After the numeric value the line must hold only whitespace and the
- * "value: label" separator (or end the line). This rejects trailing junk
- * such as "1x:" that swscanf() would otherwise silently truncate to 1. */
+ * "value: label" separator. Every numeric line written by valsSave() is
+ * "<value>: <label>", so requiring the ':' also rejects trailing junk such
+ * as "1x:" and mid-line truncated values such as "11: Integer[0]" cut to
+ * "1" that swscanf() would otherwise silently truncate to a value.
+ * CRLF lines still pass: the check stops at the ':' before the label. */
 static int valsLineEndsAfterValue(const wchar_t *wcp_buf, int consumed)
 {
 	const wchar_t *p = wcp_buf + consumed;
 
 	while (*p != L'\0' && iswspace(*p))
 		p++;
-	return(*p == L'\0' || *p == L':');
+	return(*p == L':');
 }
 
 static int valsReadIntLine(FILE *stream, wchar_t *wcp_buf, int *ip_val)
 {
 	int consumed = 0;
+	long l_val = 0;
 
 	if (fgetws(wcp_buf, LINE_LENGTH, stream) == NULL)
 		return(NOT_OKAY);
-	if (swscanf(wcp_buf, L"%d%n", ip_val, &consumed) != 1)
+	/* Scan into long so an overflowing %d cannot silently wrap into
+	 * range; anything outside int rejects. */
+	if (swscanf(wcp_buf, L"%ld%n", &l_val, &consumed) != 1)
+		return(NOT_OKAY);
+	if (l_val < INT_MIN || l_val > INT_MAX)
 		return(NOT_OKAY);
 	if (!valsLineEndsAfterValue(wcp_buf, consumed))
 		return(NOT_OKAY);
+	*ip_val = (int)l_val;
 	return(OKAY);
 }
 
 static int valsReadRealLine(FILE *stream, wchar_t *wcp_buf, realtype *rp_val)
 {
 	int consumed = 0;
+	realtype r_val = 0;
 
 	if (fgetws(wcp_buf, LINE_LENGTH, stream) == NULL)
 		return(NOT_OKAY);
-	if (swscanf(wcp_buf, L"%g%n", rp_val, &consumed) != 1)
+	if (swscanf(wcp_buf, L"%g%n", &r_val, &consumed) != 1)
+		return(NOT_OKAY);
+	/* %g accepts nan, inf and overflowing forms like 1e999; none are
+	 * valid presets and non-finite values would poison the DSP state. */
+	if (!isfinite((double)r_val))
 		return(NOT_OKAY);
 	if (!valsLineEndsAfterValue(wcp_buf, consumed))
 		return(NOT_OKAY);
+	*rp_val = r_val;
 	return(OKAY);
 }
 
