@@ -631,6 +631,11 @@ impl SkiaRenderer {
 
     /// Reset the surface to a new surface. (destroy the previously set surface if any)
     pub fn set_surface(&self, surface: Box<dyn Surface + 'static>) {
+        // Diagnostic contract for packaging/native/test-soak.sh: one explicit
+        // line naming the backend actually installed ("software", "wgpu",
+        // "opengl", ...). This is emitted after surface creation succeeds; do
+        // not rename the prefix without updating the soak test.
+        eprintln!("saucefx: renderer={}", surface.name());
         self.clear_graphics_caches();
         self.rendering_first_time.set(true);
         *self.surface.borrow_mut() = Some(surface);
