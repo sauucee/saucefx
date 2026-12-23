@@ -1052,6 +1052,7 @@ fn run_ui(
         if trace {
             eprintln!("saucefx: spectrum trace ready");
         }
+        let mut idle_synced = false;
         visualizer::install(
             &window,
             move |window, fresh| {
@@ -1059,12 +1060,32 @@ fn run_ui(
                 if trace {
                     eprintln!("saucefx: spectrum sample");
                 }
+                let now = now_ms();
                 let mut binding = binding.borrow_mut();
-                if fresh {
-                    binding.clear_spectrum();
+                let bars = binding.spectrum_bars();
+                let cadence = visualizer::frame_cadence(&bands, &bars, binding.spectrum_alpha(now));
+                let bands_live = bands.iter().any(|band| *band != 0.0);
+                let bars_live = bars.iter().any(|bar| *bar != 0.0);
+                if bands_live || bars_live {
+                    if fresh {
+                        binding.clear_spectrum();
+                    }
+                    binding.push_spectrum(&bands, now);
+                    binding.sync(window);
+                    idle_synced = false;
+                } else if cadence == visualizer::Cadence::Active {
+                    // Bars are empty but the activity highlight is still inside
+                    // its 1200 ms window. Do not push: push_spectrum re-stamps
+                    // last_active_ms and would keep alpha at 1.0 forever. Stay on
+                    // the 50 ms cadence until the highlight expires.
+                    idle_synced = false;
+                } else if !idle_synced {
+                    // One final sync paints the alpha at its idle floor; the idle
+                    // poll then skips both the binding update and the sync.
+                    binding.sync(window);
+                    idle_synced = true;
                 }
-                binding.push_spectrum(&bands, now_ms());
-                binding.sync(window);
+                cadence
             },
             Rc::clone(&activation_token),
         );
