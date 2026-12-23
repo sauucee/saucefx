@@ -80,8 +80,8 @@ $(HARNESS): $(SRC_DIR)/harness/fxdspharness.cpp $(LIB) | $(BIN)
 run: $(HARNESS)
 	$(HARNESS) $(IN) $(OUT) $(PRESET)
 
-$(EQ_REGISTRY_TEST): $(SRC_DIR)/harness/eqregistrytest.cpp $(LIB) | $(BIN)
-	$(CXX) $(CXXFLAGS) -I$(DSP)/include -I$(DSP) -I$(SRC_DIR)/include \
+$(EQ_REGISTRY_TEST): $(SRC_DIR)/harness/eqregistrytest.cpp $(LIB) $(SRC_DIR)/shims/reg_linux.h | $(BIN)
+	$(CXX) $(CXXFLAGS) -I$(DSP)/include -I$(DSP) -I$(DSP)/ptutil/include -I$(SRC_DIR)/include -I$(SRC_DIR)/shims \
 		-o $@ $< $(LIB) -pthread -lm
 
 test-eq-registry: $(EQ_REGISTRY_TEST)

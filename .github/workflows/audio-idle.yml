@@ -4,9 +4,10 @@ on:
     branches: [main]
     paths:
       - src/pwbridge/**
+      - src/shims/**
+      - src/harness/eqregistrytest.cpp
       - src/harness/silencegatetest.cpp
       - src/harness/silencefloor.cpp
-      - src/harness/eqregistrytest.cpp
       - src/harness/valsreadtest.cpp
       - dsp/ptutil/VALS/**
       - src/harness/idle_audio.py
@@ -42,7 +43,7 @@ jobs:
           make -C src -j2 rt > "$RUNNER_TEMP/candidate-build.log" || { tail -40 "$RUNNER_TEMP/candidate-build.log"; exit 1; }
           sha256sum "$RUNNER_TEMP/control/src/build/bin/saucefxrt" src/build/bin/saucefxrt
       - name: Run headless EQ registry and RT preset regression
-        run: make -C src test-eq-registry
+        run: make -C src -j2 test-eq-registry
       - name: Run valsRead(.fac) hardening regression
         run: make -C src test-vals-read
 

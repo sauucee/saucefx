@@ -14,6 +14,12 @@
 #include "reg.h"
 #include "codedefs.h"
 
+#include "reg_linux.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <errno.h>
 #include <cstdio>
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,6 +135,21 @@ std::mutex &storeMutex()
 	return mutex;
 }
 
+/* Test/diagnostic marker for the real-time audio thread. While set, every
+ * storeMutex() acquisition is counted so the harness can assert that the RT
+ * callback never reaches the locked store path. Cheap (one TLS bool). */
+thread_local bool g_rt_thread = false;
+std::atomic<unsigned long long> g_rt_locked_entries{0};
+
+struct StoreLock {
+	std::lock_guard<std::mutex> guard;
+	StoreLock() : guard(storeMutex())
+	{
+		if (g_rt_thread)
+			g_rt_locked_entries.fetch_add(1, std::memory_order_relaxed);
+	}
+};
+
 struct StoreCache {
 	std::vector<RegEntry> entries;
 	bool valid = false;
@@ -179,9 +200,233 @@ bool loadStore(const std::wstring &path, std::vector<RegEntry> **entries)
 	return true;
 }
 
+/* --- Hot-key mirror ----------------------------------------------------
+ * The audio callback and its try-locked timer body only read the handful of
+ * keys in g_hot[] (2 per buffer, 32 in the EQ poll, 8 in communicate, plus
+ * 4 write-only val* keys touched by preset apply). Serving them from a fixed
+ * atomic table keeps storeMutex()/loadStore()/stat()/std::wstring allocation
+ * out of the real-time path. The mirror is keyed by the suffix after
+ * LASTUSED_DFXP\, so a product-version bump does not invalidate it. */
+
+struct HotSlot {
+	const wchar_t *suffix;
+	std::atomic<int64_t> raw;      /* integer, or hundredths for float2 keys */
+	std::atomic<bool> exists;      /* key present in the store */
+	std::atomic<bool> valid;       /* raw faithfully reproduces the string */
+	std::atomic<bool> is_float2;   /* format as %.2f (EQ\BandN) */
+
+	HotSlot(const wchar_t *s, bool float_key)
+		: suffix(s), raw(0), exists(false), valid(false),
+		  is_float2(float_key)
+	{
+	}
+};
+
+HotSlot g_hot[] = {
+	{L"byAll", false},
+	{L"dfxTunedTrackPlaying", false},
+	{L"EQ\\on", false},
+	{L"EQ\\Band1", true},
+	{L"EQ\\Band2", true},
+	{L"EQ\\Band3", true},
+	{L"EQ\\Band4", true},
+	{L"EQ\\Band5", true},
+	{L"EQ\\Band6", true},
+	{L"EQ\\Band7", true},
+	{L"EQ\\Band8", true},
+	{L"EQ\\Band9", true},
+	{L"EQ\\Band10", true},
+	{L"EQ\\Band11", true},
+	{L"EQ\\Band12", true},
+	{L"EQ\\Band13", true},
+	{L"EQ\\Band14", true},
+	{L"EQ\\Band15", true},
+	{L"EQ\\Band16", true},
+	{L"EQ\\Band17", true},
+	{L"EQ\\Band18", true},
+	{L"EQ\\Band19", true},
+	{L"EQ\\Band20", true},
+	{L"EQ\\Band21", true},
+	{L"EQ\\Band22", true},
+	{L"EQ\\Band23", true},
+	{L"EQ\\Band24", true},
+	{L"EQ\\Band25", true},
+	{L"EQ\\Band26", true},
+	{L"EQ\\Band27", true},
+	{L"EQ\\Band28", true},
+	{L"EQ\\Band29", true},
+	{L"EQ\\Band30", true},
+	{L"EQ\\Band31", true},
+	{L"byFidelity", false},
+	{L"byAmbience", false},
+	{L"bySurround", false},
+	{L"byBassBoost", false},
+	{L"byHeadphone", false},
+	{L"byDynamicBoost", false},
+	{L"modeMusicMode", false},
+	{L"valAmbience", false},
+	{L"valFidelity", false},
+	{L"valSurround", false},
+	{L"valDynamicBoost", false},
+	{L"valBassBoost", false},
+};
+
+const int kHotKeyCount = (int)(sizeof(g_hot) / sizeof(g_hot[0]));
+static_assert(sizeof(g_hot) / sizeof(g_hot[0]) == 46, "hot-key table size");
+
+/* Allocation-free lookup of a full registry path against the hot table.
+ * Returns the slot index or -1 when the key is not mirrored; caller falls
+ * back to the locked lookup() so future DSP keys stay correct. */
+int matchHotKey(const wchar_t *key)
+{
+	if (key == NULL)
+		return -1;
+	static const wchar_t kMarker[] = L"LASTUSED_DFXP\\";
+	const size_t marker_len = sizeof(kMarker) / sizeof(kMarker[0]) - 1;
+	const wchar_t *hit = NULL;
+	const wchar_t *p = key;
+	while ((p = wcsstr(p, kMarker)) != NULL) {
+		if (p == key || p[-1] == L'\\')
+			hit = p;
+		p += marker_len;
+	}
+	if (hit == NULL)
+		return -1;
+	const wchar_t *suffix = hit + marker_len;
+	for (int i = 0; i < kHotKeyCount; ++i) {
+		if (wcscmp(suffix, g_hot[i].suffix) == 0)
+			return i;
+	}
+	return -1;
+}
+
+bool parseIntegerValue(const wchar_t *s, int64_t *out)
+{
+	if (s == NULL || *s == L'\0')
+		return false;
+	wchar_t *end = NULL;
+	errno = 0;
+	long long v = wcstoll(s, &end, 10);
+	if (errno == ERANGE || end == s || *end != L'\0')
+		return false;
+	*out = (int64_t)v;
+	return true;
+}
+
+bool parseFloat2Value(const wchar_t *s, int64_t *out)
+{
+	if (s == NULL || *s == L'\0')
+		return false;
+	const wchar_t *p = s;
+	while (*p == L' ' || *p == L'	')
+		++p;
+	bool negative = (*p == L'-');
+	wchar_t *end = NULL;
+	errno = 0;
+	double v = wcstod(s, &end);
+	if (errno == ERANGE || end == s || *end != L'\0')
+		return false;
+	/* Keep negative zero faithful: "%.2f" of -0.0 is "-0.00", which the
+	 * hundredths representation cannot distinguish from "0.00". */
+	if (negative && v == 0.0)
+		return false;
+	double hundredths = v * 100.0;
+	if (hundredths > 9e15 || hundredths < -9e15)
+		return false;
+	*out = (int64_t)llround(hundredths);
+	return true;
+}
+
+/* Format a canonical mirror value into ASCII then widen, avoiding the
+ * windows.h swprintf() macro (which assumes a 1024-wchar destination).
+ * Values are bounded: int64 or hundredths in [-9e15, 9e15]. */
+void formatHotValue(int64_t raw, bool is_float2, wchar_t *dst, size_t dst_len)
+{
+	char ascii[48];
+	if (is_float2)
+		snprintf(ascii, sizeof(ascii), "%.2f", (double)raw / 100.0);
+	else
+		snprintf(ascii, sizeof(ascii), "%lld", (long long)raw);
+	size_t i = 0;
+	for (; ascii[i] != '\0' && i + 1 < dst_len; ++i)
+		dst[i] = (wchar_t)(unsigned char)ascii[i];
+	dst[i] = 0;
+}
+
+bool parseHotValue(int idx, const wchar_t *value, int64_t *raw)
+{
+	if (g_hot[idx].is_float2.load(std::memory_order_relaxed))
+		return parseFloat2Value(value, raw);
+	return parseIntegerValue(value, raw);
+}
+
+void slotStore(int idx, bool exists, bool valid, int64_t raw)
+{
+	HotSlot &slot = g_hot[idx];
+	slot.raw.store(raw, std::memory_order_relaxed);
+	slot.valid.store(valid, std::memory_order_relaxed);
+	/* Release on exists publishes raw/valid above to the RT reader. */
+	slot.exists.store(exists, std::memory_order_release);
+}
+
+void slotStoreValue(int idx, const wchar_t *value)
+{
+	int64_t raw = 0;
+	bool valid = parseHotValue(idx, value, &raw);
+	slotStore(idx, true, valid, raw);
+}
+
+/* Caller holds storeMutex(). first=true resets every slot before loading;
+ * otherwise only keys present in the store are updated and missing hot keys
+ * are cleared afterwards, so a resync never exposes a transient absence for
+ * a key that still exists. */
+void primeHotMirrorLocked(const std::vector<RegEntry> &entries, bool first)
+{
+	bool seen[kHotKeyCount];
+	for (int i = 0; i < kHotKeyCount; ++i)
+		seen[i] = false;
+	if (first) {
+		for (int i = 0; i < kHotKeyCount; ++i)
+			slotStore(i, false, false, 0);
+	}
+	for (const RegEntry &e : entries) {
+		/* The DSP hot keys all live under HKCU (root 4); entries are
+		 * stored as "root|full\\path", so filter on the root prefix. */
+		if (e.key.size() < 2 || e.key.compare(0, 2, L"4|") != 0)
+			continue;
+		int idx = matchHotKey(e.key.c_str());
+		if (idx < 0)
+			continue;
+		seen[idx] = true;
+		slotStoreValue(idx, e.value.c_str());
+	}
+	if (!first) {
+		for (int i = 0; i < kHotKeyCount; ++i) {
+			if (!seen[i])
+				slotStore(i, false, false, 0);
+		}
+	}
+}
+
+std::atomic<bool> g_mirror_primed{false};
+
+void ensureMirrorPrimed()
+{
+	if (g_mirror_primed.load(std::memory_order_acquire))
+		return;
+	StoreLock lock;
+	if (g_mirror_primed.load(std::memory_order_relaxed))
+		return;
+	std::vector<RegEntry> *entries = NULL;
+	if (!loadStore(regFile(), &entries) || entries == NULL)
+		return;
+	primeHotMirrorLocked(*entries, true);
+	g_mirror_primed.store(true, std::memory_order_release);
+}
+
 int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 {
-	std::lock_guard<std::mutex> lock(storeMutex());
+	StoreLock lock;
 	std::wstring path = regFile();
 	std::vector<RegEntry> *entries;
 	if (!loadStore(path, &entries))
@@ -216,12 +461,22 @@ int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 	} else {
 		storeCache().valid = false;
 	}
+
+	/* Write-through: a GUI/preset write becomes visible to the RT reader
+	 * immediately. Re-priming every slot from the just-written store also
+	 * folds in any external file edit loadStore just reloaded and keeps
+	 * absent-key state accurate; first=true builds the table for the first
+	 * time (resetting every slot, then publishing g_mirror_primed). */
+	bool first = !g_mirror_primed.load(std::memory_order_relaxed);
+	primeHotMirrorLocked(*entries, first);
+	if (first)
+		g_mirror_primed.store(true, std::memory_order_release);
 	return OKAY;
 }
 
 bool lookup(int root, const std::wstring &key, std::wstring *value)
 {
-	std::lock_guard<std::mutex> lock(storeMutex());
+	StoreLock lock;
 	std::vector<RegEntry> *entries;
 	if (!loadStore(regFile(), &entries))
 		return false;
@@ -256,6 +511,39 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 	if (wcp_value != NULL && ul_value_buffer_length > 0)
 		wcp_value[0] = 0;
 
+	/* Prime on the first non-RT registry access (DfxDsp construction /
+	 * dfxpInit runs on the starting thread before the audio worker). */
+	if (!g_rt_thread && !g_mirror_primed.load(std::memory_order_acquire))
+		ensureMirrorPrimed();
+
+	/* Lock-free, allocation-free fast path for the mirrored hot keys. */
+	int idx = g_mirror_primed.load(std::memory_order_acquire)
+		? matchHotKey(wcp_key) : -1;
+	if (idx >= 0 && root != REG_CURRENT_USER)
+		idx = -1;
+	if (idx >= 0) {
+		HotSlot &slot = g_hot[idx];
+		if (!slot.exists.load(std::memory_order_acquire))
+			return OKAY;
+		if (slot.valid.load(std::memory_order_acquire)) {
+			int64_t raw = slot.raw.load(std::memory_order_relaxed);
+			wchar_t buf[64];
+			formatHotValue(raw, slot.is_float2.load(std::memory_order_relaxed),
+				       buf, sizeof(buf) / sizeof(buf[0]));
+			*ip_value_exists = TRUE;
+			if (wcp_value != NULL && ul_value_buffer_length > 0) {
+				unsigned long n = ul_value_buffer_length - 1;
+				size_t len = wcslen(buf);
+				if (n > len)
+					n = (unsigned long)len;
+				wmemcpy(wcp_value, buf, n);
+				wcp_value[n] = 0;
+			}
+			return OKAY;
+		}
+		/* Unparseable external value: fall through to locked lookup. */
+	}
+
 	std::wstring value;
 	if (!lookup(root, std::wstring(wcp_key), &value))
 		return OKAY;
@@ -269,6 +557,48 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 		wcp_value[n] = 0;
 	}
 	return OKAY;
+}
+
+/* --- Shim hooks (reg_linux.h) ------------------------------------------ */
+
+extern "C" void regShimPrimeHotMirror(void)
+{
+	ensureMirrorPrimed();
+}
+
+extern "C" void regShimSyncHotMirror(void)
+{
+	StoreLock lock;
+	std::vector<RegEntry> *entries = NULL;
+	if (!loadStore(regFile(), &entries) || entries == NULL)
+		return;
+	primeHotMirrorLocked(*entries, false);
+	g_mirror_primed.store(true, std::memory_order_release);
+}
+
+extern "C" void regShimSetRtThread(int on)
+{
+	g_rt_thread = (on != 0);
+}
+
+extern "C" unsigned long long regShimRtLockCount(void)
+{
+	return g_rt_locked_entries.load(std::memory_order_relaxed);
+}
+
+extern "C" void regShimResetRtLockCount(void)
+{
+	g_rt_locked_entries.store(0, std::memory_order_relaxed);
+}
+
+extern "C" int regShimHotKeyCount(void)
+{
+	return kHotKeyCount;
+}
+
+extern "C" int regShimIsHotKey(const wchar_t *key)
+{
+	return matchHotKey(key);
 }
 
 /* --- Low-usage reg.h surface: compile-compatible thin versions ------- */

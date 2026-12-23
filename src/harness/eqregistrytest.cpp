@@ -12,6 +12,9 @@
 
 #include <DfxDsp.h>
 
+#include "reg.h"
+#include "reg_linux.h"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -19,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,6 +36,95 @@ namespace {
 
 constexpr int kMaxBands = 32;
 constexpr int kFramesPerBuffer = 256;
+constexpr int kHotKeyExpected = 46;
+
+/* Marks the calling thread as the real-time audio thread for the registry
+ * shim's locked-entry counter. */
+struct RtThreadMarker {
+	RtThreadMarker() { regShimSetRtThread(1); }
+	~RtThreadMarker() { regShimSetRtThread(0); }
+};
+
+std::string asciiFromWide(const std::wstring &w)
+{
+	std::string s;
+	s.reserve(w.size());
+	for (wchar_t c : w)
+		s.push_back(static_cast<char>(c));
+	return s;
+}
+
+/* Rewrite one entry in the registry file as an external process would, so
+ * the shim's stat/mtime refresh path is exercised. */
+bool editRegistryFileValue(const fs::path &file, const wchar_t *suffix,
+			   const wchar_t *new_value)
+{
+	std::string target = "4|SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\" +
+			     asciiFromWide(std::wstring(suffix));
+	std::string value = asciiFromWide(std::wstring(new_value));
+	std::vector<std::string> lines;
+	bool replaced = false;
+	{
+		std::ifstream in(file);
+		std::string line;
+		while (std::getline(in, line)) {
+			size_t tab = line.find('\t');
+			if (tab != std::string::npos &&
+			    line.substr(0, tab) == target) {
+				lines.push_back(target + "\t" + value);
+				replaced = true;
+			} else {
+				lines.push_back(line);
+			}
+		}
+	}
+	if (!replaced)
+		lines.push_back(target + "\t" + value);
+	std::ofstream out(file, std::ios::trunc);
+	if (!out.is_open())
+		return false;
+	for (const std::string &line : lines)
+		out << line << '\n';
+	out.flush();
+	return out.good();
+}
+
+struct RtReadResult {
+	int rc = -1;
+	int exists = 0;
+	std::wstring value;
+};
+
+RtReadResult readKeyOnRtThread(const std::wstring &key)
+{
+	RtReadResult result;
+	std::thread reader([&result, &key]() {
+		RtThreadMarker marker;
+		wchar_t buf[256] = {0};
+		std::wstring key_copy = key;
+		int exists = 0;
+		result.rc = regReadKey_Wide(REG_CURRENT_USER, &key_copy[0],
+					    &exists, buf, 256);
+		result.exists = exists;
+		if (exists)
+			result.value = buf;
+	});
+	reader.join();
+	return result;
+}
+
+bool expectRtValue(const std::wstring &key, const wchar_t *expected,
+		   const char *what)
+{
+	RtReadResult r = readKeyOnRtThread(key);
+	if (r.rc != 0 || r.exists != 1 || r.value != expected) {
+		std::fprintf(stderr,
+			"FAIL %s: rc=%d exists=%d value='%ls' expected='%ls'\n",
+			what, r.rc, r.exists, r.value.c_str(), expected);
+		return false;
+	}
+	return true;
+}
 
 class AudioPump
 {
@@ -88,6 +181,7 @@ public:
 private:
 	void run()
 	{
+		RtThreadMarker rt_marker;
 		std::vector<float> audio(kFramesPerBuffer * 2, 0.0f);
 		while (!stop_.load(std::memory_order_acquire)) {
 			if (pause_requested_.load(std::memory_order_acquire)) {
@@ -146,6 +240,132 @@ void setPattern(DfxDsp &dsp, std::array<float, kMaxBands> *expected,
 	}
 }
 
+bool runShimChecks(const fs::path &registry)
+{
+	const std::wstring prefix = L"SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
+	auto full = [&](const wchar_t *suffix) { return prefix + suffix; };
+	auto writeKey = [](const std::wstring &k, const wchar_t *v) {
+		std::wstring kc = k;
+		std::wstring vc = v;
+		return regCreateKey_Wide(REG_CURRENT_USER, &kc[0], &vc[0]) == 0;
+	};
+	bool ok = true;
+
+	if (regShimHotKeyCount() != kHotKeyExpected) {
+		std::fprintf(stderr, "FAIL hot key count: %d expected %d\n",
+			regShimHotKeyCount(), kHotKeyExpected);
+		ok = false;
+	}
+	if (regShimIsHotKey(full(L"byAll").c_str()) < 0) {
+		std::fprintf(stderr, "FAIL byAll not recognized as hot key\n");
+		ok = false;
+	}
+	if (regShimIsHotKey(full(L"byAllX").c_str()) != -1 ||
+	    regShimIsHotKey(full(L"EQ\\Band32").c_str()) != -1 ||
+	    regShimIsHotKey(full(L"unknownKey").c_str()) != -1) {
+		std::fprintf(stderr, "FAIL suffix table matched a non-hot key\n");
+		ok = false;
+	}
+
+	regShimPrimeHotMirror();
+	regShimResetRtLockCount();
+
+	/* Absent mirrored key: exists=FALSE without touching the store lock. */
+	RtReadResult absent = readKeyOnRtThread(full(L"dfxTunedTrackPlaying"));
+	if (absent.rc != 0 || absent.exists != 0) {
+		std::fprintf(stderr, "FAIL absent hot key: rc=%d exists=%d\n",
+			absent.rc, absent.exists);
+		ok = false;
+	}
+
+	/* Write-through visibility and float band formatting on the RT thread. */
+	const std::wstring headphone = full(L"byHeadphone");
+	if (!writeKey(headphone, L"1"))
+		ok = false;
+	if (!expectRtValue(headphone, L"1", "write-through integer"))
+		ok = false;
+
+	const std::wstring band_key = full(L"EQ\\Band17");
+	if (!writeKey(band_key, L"3.50") ||
+	    !expectRtValue(band_key, L"3.50", "float band formatting"))
+		ok = false;
+	if (!writeKey(band_key, L"-1.25") ||
+	    !expectRtValue(band_key, L"-1.25", "negative float band formatting"))
+		ok = false;
+
+	/* External file edit + non-RT sync refresh. The value grows a char so
+	 * the store's size/mtime key changes deterministically. */
+	if (!editRegistryFileValue(registry, L"byHeadphone", L"11")) {
+		std::fprintf(stderr, "FAIL could not edit registry file\n");
+		ok = false;
+	}
+	regShimSyncHotMirror();
+	if (!expectRtValue(headphone, L"11", "external edit refresh"))
+		ok = false;
+	if (!writeKey(headphone, L"1"))
+		ok = false;
+
+	if (regShimRtLockCount() != 0) {
+		std::fprintf(stderr,
+			"FAIL RT thread locked the registry store %llu time(s) in shim checks\n",
+			regShimRtLockCount());
+		ok = false;
+	}
+
+	/* Saturate the writer while an RT-marked reader loops: no lock and no
+	 * torn/unexpected value. */
+	regShimResetRtLockCount();
+	{
+		std::atomic<bool> stop{false};
+		std::atomic<bool> bad{false};
+		std::atomic<unsigned long> reads{0};
+		std::thread reader([&]() {
+			RtThreadMarker marker;
+			std::wstring kc = headphone;
+			wchar_t buf[256];
+			while (!stop.load(std::memory_order_acquire)) {
+				int exists = 0;
+				int rc = regReadKey_Wide(REG_CURRENT_USER,
+					&kc[0], &exists, buf, 256);
+				if (rc != 0 || !exists ||
+				    (std::wstring(buf) != L"1" &&
+				     std::wstring(buf) != L"2")) {
+					bad.store(true, std::memory_order_release);
+					break;
+				}
+				reads.fetch_add(1, std::memory_order_relaxed);
+			}
+		});
+		for (int i = 0; i < 100 && !bad.load(std::memory_order_acquire); ++i) {
+			if (!writeKey(headphone, (i & 1) ? L"1" : L"2")) {
+				bad.store(true, std::memory_order_release);
+				break;
+			}
+		}
+		stop.store(true, std::memory_order_release);
+		reader.join();
+		if (bad.load(std::memory_order_acquire)) {
+			std::fprintf(stderr, "FAIL concurrent mirror read/write\n");
+			ok = false;
+		}
+		if (reads.load(std::memory_order_relaxed) == 0) {
+			std::fprintf(stderr, "FAIL no RT reads during concurrency test\n");
+			ok = false;
+		}
+		if (regShimRtLockCount() != 0) {
+			std::fprintf(stderr,
+				"FAIL RT thread locked the store %llu time(s) during concurrent writes\n",
+				regShimRtLockCount());
+			ok = false;
+		}
+		writeKey(headphone, L"1");
+	}
+
+	if (ok)
+		std::printf("PASS registry shim mirror: 46 keys, lock-free RT reads, write-through, refresh\n");
+	return ok;
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -169,6 +389,10 @@ int main(int argc, char **argv)
 	}
 
 	int result = 0;
+	if (!runShimChecks(registry)) {
+		fs::remove_all(work_dir);
+		return 1;
+	}
 	{
 		DfxDsp dsp;
 		if (dsp.setSignalFormat(32, 2, 48000, 32) != 0) {
@@ -185,6 +409,7 @@ int main(int argc, char **argv)
 			return 1;
 		}
 
+		regShimResetRtLockCount();
 		AudioPump pump(dsp);
 		std::array<float, kMaxBands> expected{};
 		int mismatches = 0;
@@ -472,6 +697,18 @@ int main(int argc, char **argv)
 					dsp.freePresetSnapshot(snapshot);
 				}
 			}
+		}
+	}
+
+	{
+		unsigned long long rt_locks = regShimRtLockCount();
+		if (rt_locks != 0) {
+			std::fprintf(stderr,
+				"FAIL audio thread took the registry store lock %llu time(s)\n",
+				rt_locks);
+			result = 1;
+		} else if (result == 0) {
+			std::printf("PASS audio thread took 0 locked registry lookups\n");
 		}
 	}
 
