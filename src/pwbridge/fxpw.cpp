@@ -121,6 +121,20 @@ static size_t ring_trim(struct ring *r, size_t keep)
 /* Request a ~5 ms graph quantum, without forcing the desktop's clock/rate. */
 #define STREAM_LATENCY "256/48000"
 
+/* One queued preset request: the parsed snapshot plus the preset_epoch it
+ * belongs to. The epoch travels with the pointer so the audio worker
+ * cannot pair a newer snapshot with an older epoch (or vice versa). The
+ * caller thread allocates and frees it; the audio worker only exchanges
+ * pointers and moves consumed/superseded requests to the retired slots
+ * for caller-side release (no file I/O and no frees on the audio path). */
+struct PresetRequest {
+	DfxPresetSnapshot *snapshot;
+	unsigned long epoch;
+	int attempts; /* failed apply attempts on the audio path */
+	double retry_ms; /* earliest clock_ms for the next attempt (worker-owned
+			  * while queued; set before publication) */
+};
+
 struct FXPW {
 	/* pw objects (loop thread only) */
 	struct pw_main_loop *loop;
@@ -170,7 +184,6 @@ struct FXPW {
 	double route_retry_ms;
 	double port_retry_ms;
 	double render_retry_ms;
-	double preset_retry_ms;
 	long module_index;
 
 	char instance_tag[32]; /* "fxpw-<pid>-<starttime>", disambiguates our sink */
@@ -184,7 +197,6 @@ struct FXPW {
 
 	/* dsp */
 	DfxDsp *dsp;
-	bool dsp_inited;
 	bool bypass;
 	bool stats;
 	long cap_buffers;
@@ -196,31 +208,37 @@ struct FXPW {
 	unsigned int gate_seq;
 	std::atomic<unsigned int> dsp_change_seq{0};
 
-	/* Preset/power handoff: preset_mtx guards these fields plus
-	 * dsp_inited and preset_retry_ms above. Bridge paths snapshot
-	 * under the lock and run engine I/O on the locals (copy-then-
-	 * release); the fields stay plain so the single-threaded
-	 * silencefloor harness can still write them directly. */
+	/* Preset/power handoff. The audio callback is lock-free: it only
+	 * accesses the atomics below (all single-word and lock-free on the
+	 * supported 64-bit targets; statically checked in dsp_setup()).
+	 * preset_mtx is caller-side bookkeeping only (the queued path
+	 * string) and no audio path takes it. */
 	std::mutex preset_mtx;
-	bool power_on;              /* GUI power switch */
-	bool power_dirty;           /* tryPowerOn deferred; retry next buffer */
-	bool pending_preset;         /* push this preset on the next buffer */
+	std::atomic<bool> power_on{false};   /* GUI power switch */
+	std::atomic<bool> power_dirty{false}; /* tryPowerOn deferred; retry next buffer */
+	std::atomic<bool> dsp_inited{false};
 	std::wstring pending_preset_path;
-	/* Parsed .fac snapshots handed from the caller thread to the audio
-	 * worker through preset_mtx. pending_preset_snapshot is the snapshot
-	 * for the queued pending_preset request (NULL when its prefetch
-	 * failed); the audio worker moves it out during an attempt and puts
-	 * it back on busy/failure retry. retired_preset_snapshots holds
-	 * consumed/superseded snapshots released by the audio worker; at most
-	 * an in-flight plus one queued snapshot can be released before the
-	 * caller next drains, so two slots suffice. All valsFreeUp() calls
-	 * happen on the caller thread, never in the audio callback. */
-	DfxPresetSnapshot *pending_preset_snapshot;
-	DfxPresetSnapshot *retired_preset_snapshots[2];
-	/* Incremented by the caller on every fxpw_load_preset() so an audio
-	 * attempt that was already in flight cannot re-queue its stale
-	 * snapshot after the caller withdrew/replaced the request. */
-	unsigned long preset_epoch;
+	/* Latest queued request, or NULL. exchanged to NULL by the worker for
+	 * one attempt and compare-exchanged back on busy/failure retry. The
+	 * snapshot inside was parsed on the caller thread; the audio path
+	 * never reads the .fac file. */
+	std::atomic<PresetRequest *> pending_preset_request{nullptr};
+	/* Consumed/superseded requests awaiting caller-thread release. Under
+	 * the single-caller contract at most one in-flight plus one queued
+	 * request can retire between caller drains, so two slots suffice;
+	 * four leaves margin. A full array (contract violation) drops the
+	 * pointer, records preset_retire_overflow and the caller logs it
+	 * once — never a silent leak. */
+	static constexpr int kRetiredPresetSlots = 4;
+	std::atomic<PresetRequest *> retired_preset_requests[kRetiredPresetSlots]{
+		nullptr, nullptr, nullptr, nullptr
+	};
+	/* Incremented by the caller on every fxpw_load_preset() BEFORE it
+	 * withdraws/applies the new request, so an audio attempt that was
+	 * already in flight cannot overwrite the newer apply: tryApplyPreset()
+	 * re-checks it after taking eq_control_mutex_. */
+	std::atomic<unsigned long> preset_epoch{0};
+	std::atomic<bool> preset_retire_overflow{false};
 
 	struct ring ring;
 	std::atomic<long long> frames_captured{0};
@@ -302,33 +320,58 @@ static bool wait_unless_stopped(FXPW *a, double ms)
 /* ------------------------------------------------------------------ */
 /* DSP control - mirrors FxController::selectPreset + AudioPassthru    */
 
-/* Preset snapshot handoff helpers. preset_mtx must be held. */
-static void retire_preset_snapshot_locked(FXPW *a, DfxPresetSnapshot *snapshot)
+/* Retire a request consumed or superseded by the audio worker. Takes no
+ * lock: the first empty atomic slot wins, and the caller frees it later
+ * via free_retired_preset_requests(). A full array means the single-caller
+ * contract was violated; record it for the caller to log once, and leak
+ * rather than call valsFreeUp() (malloc/free) on the audio thread. */
+static void retire_preset_request(FXPW *a, PresetRequest *req)
 {
-	if (snapshot == NULL)
+	if (req == NULL)
 		return;
-	if (a->retired_preset_snapshots[0] == NULL)
-		a->retired_preset_snapshots[0] = snapshot;
-	else if (a->retired_preset_snapshots[1] == NULL)
-		a->retired_preset_snapshots[1] = snapshot;
-	else
-		log_info(a, "preset snapshot retire slots full; dropping");
+	for (int i = 0; i < FXPW::kRetiredPresetSlots; i++) {
+		PresetRequest *expected = NULL;
+		if (a->retired_preset_requests[i].compare_exchange_strong(
+			    expected, req, std::memory_order_acq_rel))
+			return;
+	}
+	a->preset_retire_overflow.store(true, std::memory_order_release);
 }
 
-/* Free snapshots released by the audio worker; caller thread only, and
- * never while holding preset_mtx (valsFreeUp does malloc/free work). */
-static void free_retired_preset_snapshots(FXPW *a)
+/* Caller-thread release of one request and its snapshot. */
+static void free_preset_request(FXPW *a, PresetRequest *req)
 {
-	DfxPresetSnapshot *snaps[2] = { NULL, NULL };
-	{
-		std::lock_guard<std::mutex> lk(a->preset_mtx);
-		snaps[0] = a->retired_preset_snapshots[0];
-		snaps[1] = a->retired_preset_snapshots[1];
-		a->retired_preset_snapshots[0] = NULL;
-		a->retired_preset_snapshots[1] = NULL;
+	if (req == NULL)
+		return;
+	a->dsp->freePresetSnapshot(req->snapshot);
+	delete req;
+}
+
+/* Caller-thread release of everything the audio worker retired; never
+ * called from the audio path (valsFreeUp does malloc/free work). */
+static void free_retired_preset_requests(FXPW *a)
+{
+	for (int i = 0; i < FXPW::kRetiredPresetSlots; i++) {
+		PresetRequest *req =
+			a->retired_preset_requests[i].exchange(NULL, std::memory_order_acq_rel);
+		free_preset_request(a, req);
 	}
-	a->dsp->freePresetSnapshot(snaps[0]);
-	a->dsp->freePresetSnapshot(snaps[1]);
+	if (a->preset_retire_overflow.exchange(false, std::memory_order_acq_rel))
+		log_info(a, "preset request retire slots full; dropped a snapshot (caller contract violated)");
+}
+
+/* Put a request the audio worker could not complete back at the head of
+ * the queue, unless a newer caller request superseded its epoch or another
+ * request is already queued. */
+static void requeue_preset_request(FXPW *a, PresetRequest *req, double retry_ms)
+{
+	req->retry_ms = retry_ms;
+	PresetRequest *expected = NULL;
+	if (a->preset_epoch.load(std::memory_order_acquire) == req->epoch &&
+	    a->pending_preset_request.compare_exchange_strong(
+		    expected, req, std::memory_order_acq_rel))
+		return;
+	retire_preset_request(a, req);
 }
 
 /* Push a preset into the live engine the way FxController::selectPreset
@@ -343,80 +386,71 @@ static int push_preset(FXPW *a, DfxPresetSnapshot *snapshot)
 
 static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 {
-	/* Snapshot the preset/power handoff under preset_mtx. The preset
-	 * snapshot was parsed on the caller thread; taking it transfers a
-	 * pointer only, so the audio worker never reads or re-parses the
-	 * .fac file. No lock may be held across tryApplyPreset()/
-	 * tryPowerOn() (the engine takes its own control lock). */
-	bool first;
-	bool due;
-	bool power;
-	bool power_retry;
-	DfxPresetSnapshot *snapshot = NULL;
-	unsigned long epoch = 0;
-	{
-		std::lock_guard<std::mutex> lk(a->preset_mtx);
-		first = !a->dsp_inited;
-		due = a->pending_preset && a->clock_ms >= a->preset_retry_ms;
-		power = a->power_on;
-		power_retry = a->power_dirty;
-		if (due) {
-			/* Take the queued snapshot out for this attempt; busy or
-			 * failure paths return it to the queue below. */
-			snapshot = a->pending_preset_snapshot;
-			a->pending_preset_snapshot = NULL;
-			a->pending_preset = false;
-			epoch = a->preset_epoch;
-		}
+	static_assert(std::atomic<PresetRequest *>::is_always_lock_free,
+		      "preset handoff pointer must be lock-free on the RT path");
+	static_assert(std::atomic<unsigned long>::is_always_lock_free,
+		      "preset epoch must be lock-free on the RT path");
+
+	/* Lock-free preset/power handoff: no mutex is taken on the audio
+	 * callback. The snapshot was parsed on the caller thread; taking it
+	 * only exchanges a pointer, so the worker never reads or re-parses
+	 * the .fac file. retry_ms is written by the caller before release
+	 * publication and afterwards only by this (the audio) thread. */
+	bool first = !a->dsp_inited.load(std::memory_order_acquire);
+	bool power = a->power_on.load(std::memory_order_acquire);
+	bool power_retry = a->power_dirty.load(std::memory_order_acquire);
+
+	/* Take ownership of the queued request first (exchange, not a
+	 * load+deref): while the worker owns it the caller cannot free it,
+	 * and it is only handed back through the queue or a retire slot.
+	 * A request not yet at its retry deadline is put straight back. */
+	PresetRequest *req =
+		a->pending_preset_request.exchange(NULL, std::memory_order_acq_rel);
+	bool due = false;
+	if (req != NULL && a->clock_ms >= req->retry_ms) {
+		due = true;
+	} else if (req != NULL) {
+		requeue_preset_request(a, req, req->retry_ms);
+		req = NULL;
 	}
 
 	/* First call commonly returns NOT_OKAY until fully_initialized
 	 * (matches AudioPassthruPrivate.cpp:533); call every buffer like
 	 * the Windows code does. */
 	a->dsp->setSignalFormat(bps, nch, srate, bps);
-	{
-		std::lock_guard<std::mutex> lk(a->preset_mtx);
-		a->dsp_inited = true;
-	}
+	a->dsp_inited.store(true, std::memory_order_release);
 
 	if (due) {
-		/* RESIDUAL WINDOW: this worker-thread push and a caller-thread
-		 * fxpw_load_preset() push can still enter the engine at the
-		 * same time (fxpw.h single-mutator contract; serializing the
-		 * two is a separate decision). */
-		int rc = a->dsp->tryApplyPreset(snapshot);
+		/* tryApplyPreset() re-checks preset_epoch after taking
+		 * eq_control_mutex_ so an attempt captured before a newer
+		 * caller request cannot overwrite that newer apply. */
+		int rc = a->dsp->tryApplyPreset(req->snapshot, &a->preset_epoch,
+						req->epoch);
 		if (rc == 1) {
-			/* A GUI-side control update holds the engine lock: keep the
-			 * request (with the same parsed snapshot -- no file read or
-			 * re-parse) and retry on the very next buffer instead of
-			 * blocking the audio callback on it. */
-			std::lock_guard<std::mutex> lk(a->preset_mtx);
-			if (a->preset_epoch != epoch) {
-				/* A newer caller request superseded this one. */
-				retire_preset_snapshot_locked(a, snapshot);
-			} else {
-				a->pending_preset = true;
-				a->pending_preset_snapshot = snapshot;
-				a->preset_retry_ms = a->clock_ms;
-			}
+			/* A GUI-side control update holds the engine lock: keep
+			 * the same parsed snapshot (no file read or re-parse)
+			 * and retry on the very next buffer. */
+			requeue_preset_request(a, req, a->clock_ms);
+		} else if (rc == 2) {
+			/* Superseded between capture and lock acquire: a
+			 * newer caller request owns the engine now. */
+			retire_preset_request(a, req);
 		} else if (rc != 0) {
-			/* Keep the request and the caller's power state; retry on a
-			 * 500 ms cadence instead of every buffer. No file access
-			 * happens from here: the snapshot (possibly NULL if its
-			 * caller-thread prefetch failed) is reused as-is. */
-			std::lock_guard<std::mutex> lk(a->preset_mtx);
-			if (a->preset_epoch != epoch) {
-				retire_preset_snapshot_locked(a, snapshot);
+			/* Applying the parsed snapshot failed (not a file
+			 * read; no I/O happens here). Retry on a 500 ms
+			 * cadence for a bounded number of attempts, then drop
+			 * with one log line. Recovering from a missing or
+			 * corrupt .fac requires a caller reload
+			 * (fxpw_load_preset), which re-prefetches it. */
+			if (++req->attempts >= 3) {
+				log_info(a, "tryApplyPreset FAILED; dropping preset request after %d attempts", req->attempts);
+				retire_preset_request(a, req);
 			} else {
-				a->pending_preset = true;
-				a->pending_preset_snapshot = snapshot;
-				a->preset_retry_ms = a->clock_ms + 500.0;
+				requeue_preset_request(a, req, a->clock_ms + 500.0);
 			}
-			log_info(a, "tryApplyPreset FAILED");
 		} else {
-			/* Applied: hand the snapshot back for caller-thread free. */
-			std::lock_guard<std::mutex> lk(a->preset_mtx);
-			retire_preset_snapshot_locked(a, snapshot);
+			/* Applied: hand the request back for caller-thread free. */
+			retire_preset_request(a, req);
 		}
 	}
 
@@ -425,17 +459,13 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 	 * blocking the callback. */
 	if (due || first || power_retry) {
 		if (a->dsp->tryPowerOn(power)) {
-			{
-				std::lock_guard<std::mutex> lk(a->preset_mtx);
-				a->power_dirty = false;
-			}
+			a->power_dirty.store(false, std::memory_order_release);
 			if (due)
 				log_info(a, "dsp powered on (with preset)");
 			else
 				log_info(a, "dsp powered on");
 		} else {
-			std::lock_guard<std::mutex> lk(a->preset_mtx);
-			a->power_dirty = true;
+			a->power_dirty.store(true, std::memory_order_release);
 		}
 	}
 }
@@ -1339,14 +1369,16 @@ static void session_teardown(FXPW *a)
 	a->route_retry_ms = 0.0;
 	a->port_retry_ms = 0.0;
 	a->render_retry_ms = 0.0;
-	/* preset_retry_ms is an absolute deadline on clock_ms, which
-	 * restarts from 0 below; a stale value from the previous session
-	 * would delay a still-pending preset push (and the powerOn inside
-	 * that branch) for many seconds after a reconnect. The field is
-	 * preset-cluster state, so the reset takes preset_mtx. */
+	/* retry_ms is an absolute deadline on clock_ms, which restarts from 0
+	 * below; a stale value from the previous session would delay a
+	 * still-pending preset push (and the powerOn inside that branch) for
+	 * many seconds after a reconnect. dsp_setup() and this reset both
+	 * run on the loop thread. */
 	{
-		std::lock_guard<std::mutex> lk(a->preset_mtx);
-		a->preset_retry_ms = 0.0;
+		PresetRequest *pending_preset =
+			a->pending_preset_request.load(std::memory_order_acquire);
+		if (pending_preset != NULL)
+			pending_preset->retry_ms = 0.0;
 	}
 	a->clock_ms = 0.0;
 	a->timer = NULL; /* destroyed with the loop */
@@ -1489,19 +1521,16 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	a->bypass = bypass != 0;
 	a->stats = stats != 0;
 	a->quiet = quiet != 0;
-	a->power_on = true;
-	a->power_dirty = false;
+	a->power_on.store(true, std::memory_order_relaxed);
+	a->power_dirty.store(false, std::memory_order_relaxed);
 	a->state.store(FXPW_STATE_WAIT, std::memory_order_release);
 	a->make_default = make_default != 0;
 	/* Pre-spawn cluster writes (power_on and power_dirty above, the
-	 * pending path and flag here): no other thread exists yet and the
-	 * worker is created below, so thread-create's happens-before orders
-	 * them ahead of every dsp_setup() read; preset_mtx only guards the
-	 * post-start handoff. */
+	 * pending path here): no other thread exists yet and the worker is
+	 * created below, so thread-create's happens-before orders them
+	 * ahead of every dsp_setup() read. */
 	if (preset_path != NULL)
 		a->pending_preset_path.assign(preset_path);
-	if (!a->pending_preset_path.empty())
-		a->pending_preset = true;
 
 	a->dsp = new DfxDsp;
 	a->outputs = std::make_unique<saucefx::OutputMonitor>(a->sink_name);
@@ -1526,10 +1555,24 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	/* Parse the startup preset here, on the caller thread, so the audio
 	 * worker's first dsp_setup() only installs the processed snapshot
 	 * and never opens the .fac file from the audio callback. The worker
-	 * does not exist yet, so no lock is needed. */
-	if (a->pending_preset)
-		a->pending_preset_snapshot =
+	 * does not exist yet, so no lock is needed. A failed prefetch is
+	 * logged once and NOT queued: the audio path cannot retry file I/O,
+	 * and recovery is a caller reload (fxpw_load_preset). */
+	if (!a->pending_preset_path.empty()) {
+		DfxPresetSnapshot *startup =
 			a->dsp->prefetchPreset(a->pending_preset_path);
+		if (startup == NULL) {
+			log_info(a, "prefetchPreset FAILED for startup preset; continuing without it (reload once the file exists)");
+		} else {
+			PresetRequest *req =
+				new (std::nothrow) PresetRequest{startup, 0, 0, 0.0};
+			if (req == NULL) {
+				a->dsp->freePresetSnapshot(startup);
+			} else {
+				a->pending_preset_request.store(req, std::memory_order_release);
+			}
+		}
+	}
 
 	a->worker = std::thread(bridge_thread_main, a);
 
@@ -1661,21 +1704,10 @@ extern "C" void fxpw_stop(FXPW *h)
 	/* Free any prefetched preset snapshots on the caller thread; the
 	 * worker is already joined, so no audio callback can touch them. */
 	{
-		DfxPresetSnapshot *pending = NULL;
-		DfxPresetSnapshot *retired0 = NULL;
-		DfxPresetSnapshot *retired1 = NULL;
-		{
-			std::lock_guard<std::mutex> lk(h->preset_mtx);
-			pending = h->pending_preset_snapshot;
-			h->pending_preset_snapshot = NULL;
-			retired0 = h->retired_preset_snapshots[0];
-			h->retired_preset_snapshots[0] = NULL;
-			retired1 = h->retired_preset_snapshots[1];
-			h->retired_preset_snapshots[1] = NULL;
-		}
-		h->dsp->freePresetSnapshot(pending);
-		h->dsp->freePresetSnapshot(retired0);
-		h->dsp->freePresetSnapshot(retired1);
+		PresetRequest *pending = h->pending_preset_request.exchange(
+			NULL, std::memory_order_acq_rel);
+		free_preset_request(h, pending);
+		free_retired_preset_requests(h);
 	}
 	delete h->dsp;
 	delete h;
@@ -1686,62 +1718,68 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 	if (h == NULL || path == NULL)
 		return -1;
 
-	/* Release snapshots the audio worker retired since the last call,
+	/* Release requests the audio worker retired since the last call,
 	 * on this caller thread. */
-	free_retired_preset_snapshots(h);
+	free_retired_preset_requests(h);
 
 	/* Read and parse the .fac here, on the caller thread: the RT path
 	 * only installs this immutable snapshot, never the file. */
 	std::wstring local(path);
 	DfxPresetSnapshot *snapshot = h->dsp->prefetchPreset(local);
 
+	/* Bump the epoch BEFORE withdrawing the old request or applying
+	 * anything: an in-flight audio attempt captured with an older epoch
+	 * is rejected inside tryApplyPreset() after it takes the engine
+	 * lock, and the queued request (if any) is withdrawn below. */
+	unsigned long epoch =
+		h->preset_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+	PresetRequest *superseded =
+		h->pending_preset_request.exchange(NULL, std::memory_order_acq_rel);
+	free_preset_request(h, superseded);
+
 	bool inited;
-	DfxPresetSnapshot *superseded = NULL;
 	{
 		std::lock_guard<std::mutex> lk(h->preset_mtx);
 		h->pending_preset_path.assign(path);
-		inited = h->dsp_inited;
-		/* Withdraw any queued request before applying the new one;
-		 * a superseded prefetched snapshot is freed on this caller
-		 * thread below. */
-		superseded = h->pending_preset_snapshot;
-		h->pending_preset_snapshot = NULL;
-		h->pending_preset = false;
-		h->preset_epoch++;
+		inited = h->dsp_inited.load(std::memory_order_acquire);
 	}
-	h->dsp->freePresetSnapshot(superseded);
+
+	if (snapshot == NULL) {
+		/* Prefetch failed: do not queue a NULL snapshot for the audio
+		 * worker to retry forever (it cannot re-read the .fac there,
+		 * so it could never recover and would log every 500 ms). Keep
+		 * the previous preset in effect, log once here, and let the
+		 * user/UI recover by loading the preset again once the file
+		 * exists. */
+		log_info(h, "prefetchPreset FAILED; preset unchanged (reload once the file exists)");
+		invalidate_gate(h);
+		return -1;
+	}
 
 	if (inited) {
 		/* The engine is already running in the normal GUI case. Applying
-		 * the preset now is enough; leaving pending_preset set would make
+		 * the preset now is enough; leaving a request queued would make
 		 * dsp_setup() push the preset a second time on the next buffer
-		 * and overwrite restored session values. Only queue for the
-		 * first buffer when the DSP has not been initialized yet. */
-		/* RESIDUAL WINDOW: this caller-thread push and the worker's
-		 * dsp_setup() retry push can still enter the engine at the
-		 * same time (fxpw.h single-mutator contract; serializing the
-		 * two is a separate decision). */
+		 * and overwrite restored session values. Only queue when the
+		 * immediate apply did not land. */
 		int rc = push_preset(h, snapshot);
 		if (rc != 0) {
-			DfxPresetSnapshot *replaced = NULL;
-			{
-				std::lock_guard<std::mutex> lk(h->preset_mtx);
-				replaced = h->pending_preset_snapshot;
-				h->pending_preset_snapshot = snapshot;
-				h->pending_preset = true;
-				h->preset_retry_ms = h->clock_ms + 500.0;
+			/* Busy or failed: hand the parsed snapshot to the audio
+			 * worker (no file I/O there) to retry on a 500 ms
+			 * cadence. */
+			PresetRequest *req = new (std::nothrow) PresetRequest{
+				snapshot, epoch, 0, h->clock_ms + 500.0
+			};
+			if (req == NULL) {
+				h->dsp->freePresetSnapshot(snapshot);
+				invalidate_gate(h);
+				return -1;
 			}
-			if (replaced != snapshot)
-				h->dsp->freePresetSnapshot(replaced);
+			PresetRequest *replaced =
+				h->pending_preset_request.exchange(
+					req, std::memory_order_acq_rel);
+			free_preset_request(h, replaced);
 		} else {
-			DfxPresetSnapshot *stale = NULL;
-			{
-				std::lock_guard<std::mutex> lk(h->preset_mtx);
-				stale = h->pending_preset_snapshot;
-				h->pending_preset_snapshot = NULL;
-				h->pending_preset = false;
-			}
-			h->dsp->freePresetSnapshot(stale);
 			h->dsp->freePresetSnapshot(snapshot);
 		}
 		invalidate_gate(h);
@@ -1749,22 +1787,26 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 	}
 
 	/* Not initialized yet: try immediately (the call no-ops engine-side
-	 * when not ready), and leave the parsed snapshot queued so the next
-	 * dsp_setup() applies it without any file access. */
+	 * when not ready). If it applied, do not queue the same snapshot --
+	 * dsp_setup() would apply it a second time. Otherwise leave the
+	 * parsed snapshot queued for the next buffer without file access. */
 	int rc = push_preset(h, snapshot);
-	DfxPresetSnapshot *replaced = NULL;
-	{
-		std::lock_guard<std::mutex> lk(h->preset_mtx);
-		replaced = h->pending_preset_snapshot;
-		h->pending_preset_snapshot = snapshot;
-		h->pending_preset = true;
-		if (rc != 0)
-			h->preset_retry_ms = h->clock_ms + 500.0;
-		else
-			h->preset_retry_ms = h->clock_ms;
+	if (rc == 0) {
+		h->dsp->freePresetSnapshot(snapshot);
+		invalidate_gate(h);
+		return 0;
 	}
-	if (replaced != snapshot)
-		h->dsp->freePresetSnapshot(replaced);
+	PresetRequest *req = new (std::nothrow) PresetRequest{
+		snapshot, epoch, 0, h->clock_ms
+	};
+	if (req == NULL) {
+		h->dsp->freePresetSnapshot(snapshot);
+		invalidate_gate(h);
+		return -1;
+	}
+	PresetRequest *replaced =
+		h->pending_preset_request.exchange(req, std::memory_order_acq_rel);
+	free_preset_request(h, replaced);
 	invalidate_gate(h);
 	return rc;
 }
@@ -1773,15 +1815,8 @@ extern "C" void fxpw_set_power(FXPW *h, int on)
 {
 	if (h == NULL)
 		return;
-	/* power_on is cluster state: write and read it under preset_mtx,
-	 * then run the engine call on the local with no lock held (same
-	 * copy-then-release shape as the preset handoff). */
-	bool power;
-	{
-		std::lock_guard<std::mutex> lk(h->preset_mtx);
-		h->power_on = on != 0;
-		power = h->power_on;
-	}
+	bool power = on != 0;
+	h->power_on.store(power, std::memory_order_release);
 	h->dsp->powerOn(power);
 	invalidate_gate(h);
 }
@@ -1790,9 +1825,7 @@ extern "C" int fxpw_get_power(FXPW *h)
 {
 	if (h == NULL)
 		return 0;
-	/* Cluster read: guarded like the write in fxpw_set_power(). */
-	std::lock_guard<std::mutex> lk(h->preset_mtx);
-	return h->power_on;
+	return h->power_on.load(std::memory_order_acquire);
 }
 
 extern "C" void fxpw_set_effect_value(FXPW *h, int effect, float value)

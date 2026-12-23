@@ -321,13 +321,24 @@ int main(int argc, char **argv)
 					} else {
 						std::array<float, kMaxBands> changed{};
 						setPattern(dsp, &changed, bands, iterations + 73);
-						if (dsp.tryApplyPreset(snapshot) != 0) {
+						std::atomic<unsigned long> epoch{5};
+						int stale_rc =
+							dsp.tryApplyPreset(snapshot, &epoch, 4);
+						if (stale_rc != 2) {
+							std::fprintf(stderr,
+								"FAIL superseded tryApplyPreset returned %d "
+								"(expected 2)\n", stale_rc);
+							result = 1;
+						} else if (!checkGains(dsp, changed, bands,
+								   "superseded preset", 0)) {
+							result = 1;
+						} else if (dsp.tryApplyPreset(snapshot, &epoch, 5) != 0) {
 							std::fprintf(stderr,
 								"FAIL tryApplyPreset on a prefetched "
 								"snapshot failed after deleting the .fac\n");
 							result = 1;
 						} else if (!checkGains(dsp, expected, bands,
-									   "prefetched preset", 0)) {
+								   "prefetched preset", 0)) {
 							result = 1;
 						} else if (!dsp.tryPowerOn(true)) {
 							std::fprintf(stderr,

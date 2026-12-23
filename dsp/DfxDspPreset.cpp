@@ -203,12 +203,16 @@ int DfxDspPrivate::applyPreset(DfxPresetSnapshot *snapshot)
 * for a GUI-side control update (the processTimer contract), and performs
 * no file read or parse: the .fac was read by prefetchPreset() on the
 * caller thread. Returns OKAY when applied, 1 when the control lock was
-* busy and the caller should defer with the same snapshot, or -1 when the
-* snapshot is missing/invalid or applying it failed; -1 rather than
-* NOT_OKAY keeps the outcomes distinguishable. The caller keeps ownership
-* of the snapshot for all return codes.
+* busy and the caller should defer with the same snapshot, 2 when the
+* request was superseded (expected_epoch no longer matches *epoch, checked
+* after the lock is acquired so a stale in-flight apply cannot overwrite a
+* newer request), or -1 when the snapshot is missing/invalid or applying
+* it failed; -1 rather than NOT_OKAY keeps the outcomes distinguishable.
+* The caller keeps ownership of the snapshot for all return codes.
 */
-int DfxDspPrivate::tryApplyPreset(DfxPresetSnapshot *snapshot)
+int DfxDspPrivate::tryApplyPreset(DfxPresetSnapshot *snapshot,
+				  const std::atomic<unsigned long> *epoch,
+				  unsigned long expected_epoch)
 {
 	if (snapshot == NULL || snapshot->vals == NULL)
 		return(-1);
@@ -219,6 +223,14 @@ int DfxDspPrivate::tryApplyPreset(DfxPresetSnapshot *snapshot)
 	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
 	if (!lock.owns_lock())
 		return(1);
+
+	/* The caller bumps the epoch before it takes eq_control_mutex_ to
+	 * apply a newer preset, so re-checking it here -- after the lock is
+	 * held, before mutating anything -- rejects a snapshot that was
+	 * captured before that newer request. */
+	if (epoch != NULL &&
+	    epoch->load(std::memory_order_acquire) != expected_epoch)
+		return(2);
 
 	return applyPresetLocked(snapshot);
 }

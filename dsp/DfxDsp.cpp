@@ -77,9 +77,11 @@ int DfxDsp::applyPreset(DfxPresetSnapshot *snapshot)
 	return data_->applyPreset(snapshot);
 }
 
-int DfxDsp::tryApplyPreset(DfxPresetSnapshot *snapshot)
+int DfxDsp::tryApplyPreset(DfxPresetSnapshot *snapshot,
+			   const std::atomic<unsigned long> *epoch,
+			   unsigned long expected_epoch)
 {
-	return data_->tryApplyPreset(snapshot);
+	return data_->tryApplyPreset(snapshot, epoch, expected_epoch);
 }
 
 int DfxDsp::savePreset(std::wstring preset_name, std::wstring preset_file_full_path)

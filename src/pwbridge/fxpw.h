@@ -52,6 +52,10 @@ void fxpw_stop(FXPW *h);
 
 /* Engine control. effect indices follow DfxDsp::Effect (0..4). Value
  * scale is the UI's 0..10 like the Windows GUI (pushed *10 internally). */
+/* Load and apply a preset. 0 = ok. On a prefetch/parse failure returns -1,
+ * leaves the previous preset active, logs once, and queues nothing; call
+ * again (e.g. after the file appears) to recover. The .fac is read on the
+ * calling thread, never on the audio path. */
 int fxpw_load_preset(FXPW *h, const wchar_t *path);   /* 0 = ok */
 void fxpw_set_power(FXPW *h, int on);
 int fxpw_get_power(FXPW *h);

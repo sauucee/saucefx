@@ -25,8 +25,10 @@ int main(int argc, char **argv)
     FXPW bridge{};
     bridge.dsp = &dsp;
     bridge.pending_preset_path = std::filesystem::path(argv[1]).wstring();
-    bridge.pending_preset_snapshot = dsp.prefetchPreset(bridge.pending_preset_path);
-    bridge.pending_preset = true;
+    DfxPresetSnapshot *startup = dsp.prefetchPreset(bridge.pending_preset_path);
+    if (startup == nullptr) return 1;
+    bridge.pending_preset_request.store(new PresetRequest{startup, 0, 0, 0.0},
+                                        std::memory_order_release);
     bridge.power_on = true;
     std::array<float, frames * channels> samples{};
     bridge.rate = rate;
@@ -73,5 +75,8 @@ int main(int argc, char **argv)
         std::printf("DSP_RESIDUE phase=%s exact_zero_blocks=%d/%d skipped=%d peak=%.10e\n", phase==0 ? "cold" : phase == 1 ? "tone" : phase == 2 ? "after_playback" : "quiet_wake", exact_zero_blocks, rate/frames, skipped, peak);
         if ((phase == 1 && peak < 0.01) || (phase == 3 && peak < 1e-7)) return 1;
     }
+    free_preset_request(&bridge, bridge.pending_preset_request.exchange(
+                                        nullptr, std::memory_order_acq_rel));
+    free_retired_preset_requests(&bridge);
     return waveform && std::fclose(waveform) != 0 ? 1 : 0;
 }

@@ -92,7 +92,9 @@ public:
 	DfxPresetSnapshot *prefetchPreset(const std::wstring &preset_file_full_path);
 	void freePresetSnapshot(DfxPresetSnapshot *snapshot);
 	int applyPreset(DfxPresetSnapshot *snapshot);
-	int tryApplyPreset(DfxPresetSnapshot *snapshot);
+	int tryApplyPreset(DfxPresetSnapshot *snapshot,
+			   const std::atomic<unsigned long> *epoch = nullptr,
+			   unsigned long expected_epoch = 0);
 	int savePreset(std::wstring preset_name, std::wstring preset_file_full_path);
 	int exportPreset(std::wstring preset_source_file_full_path, std::wstring preset_name, std::wstring preset_export_path);
 	int resetEQ();

@@ -24,6 +24,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef _DFX_DSP_H_
 #define _DFX_DSP_H_
 
+#include <atomic>
 #include <string>
 
 struct DfxPreset {
@@ -52,7 +53,9 @@ public:
 	DfxPresetSnapshot *prefetchPreset(const std::wstring &preset_file_full_path);
 	void freePresetSnapshot(DfxPresetSnapshot *snapshot);
 	int applyPreset(DfxPresetSnapshot *snapshot);
-	int tryApplyPreset(DfxPresetSnapshot *snapshot);
+	int tryApplyPreset(DfxPresetSnapshot *snapshot,
+			   const std::atomic<unsigned long> *epoch = nullptr,
+			   unsigned long expected_epoch = 0);
 	int savePreset(std::wstring preset_name, std::wstring preset_file_full_path);
 	int exportPreset(std::wstring preset_source_file_full_path, std::wstring preset_name, std::wstring preset_export_path);
 	void eqOn(bool on);
