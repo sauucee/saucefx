@@ -608,8 +608,16 @@ void drainDeferredWrites()
 	std::wstring path = regFile();
 	std::string sp(path.begin(), path.end());
 	std::vector<RegEntry> *entries = NULL;
-	if (!loadStore(path, &entries) || entries == NULL)
+	if (!loadStore(path, &entries) || entries == NULL) {
+		/* The drain already cleared the dirty flags; re-arm them so a
+		 * transient store read failure cannot drop deferred writes
+		 * (same recovery as the writeStore failure path below). */
+		for (int i = 0; i < count; ++i)
+			g_hot[pending[i].idx].dirty.store(true,
+				std::memory_order_release);
+		g_flush_requested.store(true, std::memory_order_release);
 		return;
+	}
 
 	bool mirror_stale = false;
 	if (g_mirror_primed.load(std::memory_order_relaxed)) {
