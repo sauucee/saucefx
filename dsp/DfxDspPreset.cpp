@@ -178,7 +178,10 @@ int DfxDspPrivate::savePreset(std::wstring preset_name, std::wstring preset_file
 	{
 		std::lock_guard<std::mutex> lock(eq_control_mutex_);
 		if (createValsFromStateInfo(&preset_name[0], &vals_hdl) != OKAY)
+		{
+			valsFreeUp(&vals_hdl);
 			return(NOT_OKAY);
+		}
 	}
 
 	preset_name.append(L".fac");

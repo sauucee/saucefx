@@ -287,11 +287,13 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	realtype r_boost_cut;
 	int i_band_num;
     
-	if (wcp_file_path == NULL || hpp_vals == NULL)
+	if (hpp_vals == NULL)
 		return(NOT_OKAY);
 
 	/* Never leave the caller's pointer uninitialized on failure */
 	*hpp_vals = NULL;
+	if (wcp_file_path == NULL)
+		return(NOT_OKAY);
 
 	/* Allocate the handle */
 	cast_handle = (struct valsHdlType *)calloc(1,
@@ -514,7 +516,10 @@ cleanup:
 		fclose(stream);
 	if (wcp_utf8_comment != NULL)
 		free(wcp_utf8_comment);
-	valsFreeUp((PT_HANDLE **)&cast_handle);
+	{
+		PT_HANDLE *hdl_tmp = (PT_HANDLE *)cast_handle;
+		valsFreeUp(&hdl_tmp);
+	}
 	*hpp_vals = NULL;
 
 	return(NOT_OKAY);
