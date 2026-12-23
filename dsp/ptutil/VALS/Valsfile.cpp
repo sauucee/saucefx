@@ -25,6 +25,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <wctype.h>
 
 #include "slout.h"
 #include "File.h"
@@ -56,20 +57,40 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * loop bound. "%d"/"%g" without the old trailing "\n" parse the same lines
  * identically (the newline is only trailing whitespace).
  */
+/* After the numeric value the line must hold only whitespace and the
+ * "value: label" separator (or end the line). This rejects trailing junk
+ * such as "1x:" that swscanf() would otherwise silently truncate to 1. */
+static int valsLineEndsAfterValue(const wchar_t *wcp_buf, int consumed)
+{
+	const wchar_t *p = wcp_buf + consumed;
+
+	while (*p != L'\0' && iswspace(*p))
+		p++;
+	return(*p == L'\0' || *p == L':');
+}
+
 static int valsReadIntLine(FILE *stream, wchar_t *wcp_buf, int *ip_val)
 {
+	int consumed = 0;
+
 	if (fgetws(wcp_buf, LINE_LENGTH, stream) == NULL)
 		return(NOT_OKAY);
-	if (swscanf(wcp_buf, L"%d", ip_val) != 1)
+	if (swscanf(wcp_buf, L"%d%n", ip_val, &consumed) != 1)
+		return(NOT_OKAY);
+	if (!valsLineEndsAfterValue(wcp_buf, consumed))
 		return(NOT_OKAY);
 	return(OKAY);
 }
 
 static int valsReadRealLine(FILE *stream, wchar_t *wcp_buf, realtype *rp_val)
 {
+	int consumed = 0;
+
 	if (fgetws(wcp_buf, LINE_LENGTH, stream) == NULL)
 		return(NOT_OKAY);
-	if (swscanf(wcp_buf, L"%g", rp_val) != 1)
+	if (swscanf(wcp_buf, L"%g%n", rp_val, &consumed) != 1)
+		return(NOT_OKAY);
+	if (!valsLineEndsAfterValue(wcp_buf, consumed))
 		return(NOT_OKAY);
 	return(OKAY);
 }

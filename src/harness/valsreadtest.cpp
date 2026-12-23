@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <unistd.h>
+#include <dirent.h>
 
 namespace {
 
@@ -142,6 +143,12 @@ const char *kDoubleMain1 =
 	"  6: Param 5\n106: Param_2 5\n"
 	"  7: Param 6\n107: Param_2 6\n";
 
+const char *kDoubleHeader7 =
+	"CLASS1 : Effect Type\n"
+	"7: Version\n"
+	"Unit Test\n"
+	"1: Double Params Flag\n";
+
 const char *kV9Header =
 	"CLASS1 : Effect Type\n"
 	"9: Version\n"
@@ -150,7 +157,7 @@ const char *kV9Header =
 
 } /* namespace */
 
-int main(void)
+int main(int argc, char **argv)
 {
 	char tmpl[] = "/tmp/valsreadtestXXXXXX";
 	char *dir_buf = mkdtemp(tmpl);
@@ -162,11 +169,13 @@ int main(void)
 
 	const std::string header7(kHeader7), main1(kMain1),
 		app_counts(kAppCounts), app_body(kAppBody), eq_body(kEqBody),
-		double_main1(kDoubleMain1), v9_header(kV9Header);
+		double_header7(kDoubleHeader7), double_main1(kDoubleMain1),
+		v9_header(kV9Header);
 
 	const std::string good7 = header7 + main1 + app_counts + app_body;
 	const std::string good_v9 = v9_header + main1 + app_counts + app_body + eq_body;
-	const std::string good_double = header7 + double_main1 + app_counts + app_body;
+	const std::string good_double =
+		double_header7 + double_main1 + app_counts + app_body;
 
 	/* --- Truncated files: every whole-line prefix must be rejected. --- */
 	for (size_t pos = good7.find('\n'); pos != std::string::npos;
@@ -283,9 +292,62 @@ int main(void)
 	hdl = expectAccepted(dir, "good-double.fac", good_double);
 	if (hdl != NULL) {
 		int main1 = -1;
+		int double_set = 0;
+		check(valsGetDoubleSetType(hdl, &double_set) == OKAY &&
+		      double_set == 1, "good-double double-params flag");
+		check(valsGetMainParamValue(hdl, 1, &main1) == OKAY && main1 == 1,
+		      "good-double main param 1 (set 1)");
+		check(valsSetParamSet(hdl, VALS_PARAM_SET_2) == OKAY,
+		      "good-double select set 2");
+		main1 = -1;
 		check(valsGetMainParamValue(hdl, 1, &main1) == OKAY && main1 == 11,
 		      "good-double main param 1 (set 2)");
 		valsFreeUp(&hdl);
+	}
+
+	/*
+	 * Every shipped factory preset must still load: the hardening gates
+	 * must never reject a real file. Default path is relative to `make -C
+	 * src test-vals-read`; argv[1] overrides it.
+	 */
+	const char *presets_dir =
+		(argc > 1) ? argv[1] : "../presets/Factsoft";
+	DIR *pd = opendir(presets_dir);
+	if (pd == NULL) {
+		std::fprintf(stderr, "FAIL cannot open presets dir %s\n",
+		             presets_dir);
+		g_failures++;
+	} else {
+		int preset_count = 0;
+		struct dirent *entry;
+		while ((entry = readdir(pd)) != NULL) {
+			size_t len = std::strlen(entry->d_name);
+			if (len < 5 || std::strcmp(entry->d_name + len - 4, ".fac") != 0)
+				continue;
+			std::string path = std::string(presets_dir) + "/" + entry->d_name;
+			std::wstring wpath = widen(path);
+			PT_HANDLE *phdl = NULL;
+			int rc = valsRead(&wpath[0], IS_FALSE, NULL, &phdl);
+			if (rc != OKAY || phdl == NULL) {
+				std::fprintf(stderr, "FAIL shipped preset %s: rejected (rc=%d)\n",
+				             path.c_str(), rc);
+				g_failures++;
+				if (phdl != NULL)
+					valsFreeUp(&phdl);
+			} else {
+				valsFreeUp(&phdl);
+				preset_count++;
+			}
+		}
+		closedir(pd);
+		if (preset_count == 0) {
+			std::fprintf(stderr, "FAIL no shipped presets loaded from %s\n",
+			             presets_dir);
+			g_failures++;
+		} else {
+			std::printf("Loaded %d shipped preset(s) from %s\n",
+			            preset_count, presets_dir);
+		}
 	}
 
 	/* Clean up the temp files. */
