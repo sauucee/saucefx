@@ -176,9 +176,15 @@ read_cpu_ticks() {
 }
 # Renderer-excluded measurement for software-fallback runs: sum utime+stime
 # per thread from /proc/PID/task/*/stat over the process tree, but skip the
-# main thread (tid == pid) of the SauceFX process. Slint's software rasteriser
-# runs on that UI/event-loop thread; the DSP/audio worker and its helper
-# threads are the remaining threads, so a DSP busy loop still trips the cap.
+# main thread (tid == pid) of the SauceFX process and any Mesa llvmpipe
+# rasteriser worker (comm "llvmpipe-<n>"). The software paths rasterise on
+# those threads by design; the DSP/audio worker and its helper threads are
+# the remaining threads, so a DSP busy loop still trips the cap.
+is_llvmpipe_thread() {
+    local comm
+    comm=$(cat "$PROC/$1/task/$2/comm" 2>/dev/null) || return 1
+    case "$comm" in llvmpipe-*) return 0 ;; *) return 1 ;; esac
+}
 read_audio_cpu_ticks() {
     local pid task tid total=0 ticks
     for pid in $(tree_pids "$1"); do
@@ -186,6 +192,9 @@ read_audio_cpu_ticks() {
             [ -r "$task" ] || continue
             tid=${task%/stat}; tid=${tid##*/}
             if [ "$pid" = "$1" ] && [ "$tid" = "$1" ]; then
+                continue
+            fi
+            if is_llvmpipe_thread "$pid" "$tid"; then
                 continue
             fi
             ticks=$(awk '{sub(/^.*\) /, ""); print $12 + $13}' "$task" 2>/dev/null || echo 0)
