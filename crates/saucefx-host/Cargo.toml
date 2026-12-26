@@ -10,7 +10,7 @@ name = "saucefx"
 path = "src/main.rs"
 
 [dependencies]
-slint = { version = "=1.18.1", default-features = false, features = [
+slint = { version = "=1.19.1", default-features = false, features = [
     "std",
     "backend-winit",
     "accessibility",

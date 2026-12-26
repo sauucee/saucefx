@@ -23,6 +23,10 @@ const MONITOR: &str = "org.freedesktop.portal.Flatpak.UpdateMonitor";
 const METHOD_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the restart worker waits for the compositor's activation
+/// token before giving up and restarting without one (issue #41). Tokens
+/// normally arrive in milliseconds, so the wait only delays the rare miss.
+const TOKEN_WAIT: Duration = Duration::from_secs(2);
 const METADATA_LIMIT: usize = 64 * 1024;
 const METADATA_ERROR: &str = "Could not verify the installed SauceFX deployment. Try again.";
 const LATEST_VERSION: u32 = 2;
@@ -60,14 +64,30 @@ impl Updater {
     }
 
     pub fn start(&mut self) -> bool {
-        self.launch(false)
+        self.launch(false, None, None)
     }
 
     pub fn restart(&mut self) -> bool {
-        self.launch(true)
+        self.launch(true, None, None)
     }
 
-    fn launch(&mut self, restart: bool) -> bool {
+    /// Restarts into the updated version, handing the replacement a Wayland
+    /// activation token if one arrives in time (issue #41). The receiver is
+    /// fed by the window-event handler; without a token the restart proceeds
+    /// exactly as before. `ack_path` is the file the replacement writes once
+    /// its window is up: the old instance keeps its window — the token's
+    /// origin surface, which mutter refuses once destroyed (mutter#3811) —
+    /// alive until the ack lands.
+    pub fn restart_with_token(&mut self, token: Receiver<String>, ack_path: PathBuf) -> bool {
+        self.launch(true, Some(token), Some(ack_path))
+    }
+
+    fn launch(
+        &mut self,
+        restart: bool,
+        token: Option<Receiver<String>>,
+        ack_path: Option<PathBuf>,
+    ) -> bool {
         if self.pending_terminal.is_some()
             || self
                 .worker
@@ -97,7 +117,12 @@ impl Updater {
                     .await
                     .map_err(service_error)?;
                 if restart {
-                    restart_latest(&connection).await?;
+                    // Wait briefly for the activation token the UI thread
+                    // requested from the compositor. A missing or late token
+                    // must never block the restart: once the wait ends the
+                    // update proceeds exactly as before (issue #41).
+                    let activation = token.and_then(|rx| rx.recv_timeout(TOKEN_WAIT).ok());
+                    restart_latest(&connection, activation.as_deref(), ack_path.as_deref()).await?;
                     let _ = sender.send(Event::RestartLaunched);
                     Ok(())
                 } else {
@@ -891,7 +916,11 @@ fn classify_failure(detail: &str) -> UpdateStatus {
     }
 }
 
-async fn restart_latest(connection: &zbus::Connection) -> Result<(), String> {
+async fn restart_latest(
+    connection: &zbus::Connection,
+    activation_token: Option<&str>,
+    ack_path: Option<&Path>,
+) -> Result<(), String> {
     let portal = zbus::Proxy::new(connection, SERVICE, PATH, SERVICE)
         .await
         .map_err(service_error)?;
@@ -906,7 +935,7 @@ async fn restart_latest(connection: &zbus::Connection) -> Result<(), String> {
         HashMap::from([(1, Fd::from(stdout.as_fd())), (2, Fd::from(stderr.as_fd()))]);
     // Preserve only the app's data paths. Older portal versions do not
     // retain XDG_STATE_HOME when creating the replacement sandbox.
-    let envs: HashMap<String, String> = [
+    let mut envs: HashMap<String, String> = [
         "XDG_STATE_HOME",
         "XDG_DATA_HOME",
         "XDG_CONFIG_HOME",
@@ -920,6 +949,25 @@ async fn restart_latest(connection: &zbus::Connection) -> Result<(), String> {
             .map(|value| (name.to_string(), value))
     })
     .collect();
+    if let Some(token) = activation_token {
+        // Hand the replacement instance a Wayland activation token so the
+        // compositor focuses its window instead of mapping it unactivated
+        // (issue #41). Slint >= 1.19 consumes XDG_ACTIVATION_TOKEN at window creation;
+        // runtimes that do not know the variable simply ignore it.
+        envs.insert("XDG_ACTIVATION_TOKEN".to_string(), token.to_string());
+    }
+    if let Some(path) = ack_path {
+        // Tell the replacement where to acknowledge that its window is up
+        // (issue #41): the old instance keeps the activation token's origin
+        // surface — its own window — alive until the ack lands, because
+        // mutter refuses a token whose origin was destroyed (mutter#3811).
+        // The path is unique per restart; a failed ack write is harmless
+        // because the old instance's wait is bounded.
+        envs.insert(
+            "SAUCEFX_RESTART_ACK_PATH".to_string(),
+            path.to_string_lossy().into_owned(),
+        );
+    }
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let mut started = portal
         .receive_signal("SpawnStarted")
