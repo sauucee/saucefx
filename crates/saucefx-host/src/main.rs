@@ -375,6 +375,15 @@ fn main() {
                 eprintln!(
                     "saucefx: another SauceFX instance is running - asked it to show its window"
                 );
+                if std::env::var_os("SAUCEFX_TRACE_INPUT").is_some() {
+                    eprintln!(
+                        "saucefx: SAUCEFX_TRACE_INPUT is set but this launch deferred to the \
+                         running instance and exits here, so no input trace is installed. \
+                         Quit the running instance first (SauceFX tray icon -> Quit, or \
+                         `flatpak run io.github.sauucee.SauceFX --quit`), then relaunch with \
+                         SAUCEFX_TRACE_INPUT set."
+                    );
+                }
             } else {
                 eprintln!("saucefx: autostart launch ignored; another instance is running");
             }
