@@ -8,13 +8,10 @@
 #   - CPU use (delta of /proc/PID/stat ticks summed over the SauceFX process
 #     tree) stays under SOAK_CPU_PCT (default 25%) after SOAK_WARMUP seconds
 #     (default 20) of warm-up. The runner is headless and has no GPU; when the
-#     host reports `saucefx: renderer=software`, the gate stays active but
-#     measures only the non-UI threads of the process tree (the DSP/audio
-#     worker and helpers), excluding the main thread where the software
-#     renderer rasterises. The same fallback measurement applies to
-#     `renderer=opengl` on a runner with no GPU render node: Skia's OpenGL
-#     surface is then Mesa llvmpipe, i.e. software rasterisation on the UI
-#     thread that cannot stay under the cap even when idle. CPU_GATE is
+#     renderer=software, or to `renderer=opengl`/`renderer=wgpu` on a runner
+#     with no GPU render node: the surface is then software rasterisation
+#     (Mesa llvmpipe/lavapipe) that cannot stay under the cap even when idle.
+#     CPU_GATE is
 #     `checked_fallback` in both cases; other renderers measure the whole
 #     tree as `checked`. The renderer line is
 #     emitted by the active surface itself (Surface::name()), not parsed from
@@ -167,10 +164,20 @@ tree_pids() {
     done
 }
 read_cpu_ticks() {
-    local pid total=0 ticks
+    local pid task tid total=0 ticks
     for pid in $(tree_pids "$1"); do
-        ticks=$(awk '{sub(/^.*\) /, ""); print $12 + $13}' "$PROC/$pid/stat" 2>/dev/null || echo 0)
-        total=$((total + ticks))
+        # Mesa llvmpipe rasteriser workers are excluded unconditionally: they
+        # exist in every renderer mode where llvmpipe is the GL/Vulkan backend
+        # and are never DSP/audio work.
+        for task in "$PROC/$pid"/task/*/stat; do
+            [ -r "$task" ] || continue
+            tid=${task%/stat}; tid=${tid##*/}
+            if is_llvmpipe_thread "$pid" "$tid"; then
+                continue
+            fi
+            ticks=$(awk '{sub(/^.*\) /, ""); print $12 + $13}' "$task" 2>/dev/null || echo 0)
+            total=$((total + ticks))
+        done
     done
     echo "$total"
 }
@@ -253,17 +260,17 @@ case "$RENDERER" in
         CPU_GATE="checked_fallback"
         echo "soak: renderer=software; CPU gate active for DSP/audio threads (UI/renderer thread excluded), cap<=${SOAK_CPU_PCT}%"
         ;;
-    opengl)
-        # Skia's OpenGL surface on a GPU-less runner is Mesa llvmpipe: still
-        # software rasterisation on the UI/event-loop thread, so the same
+    opengl|wgpu)
+        # Skia's OpenGL or wgpu surface on a GPU-less runner is software
+        # rasterisation (Mesa llvmpipe / lavapipe), so the same
         # thread-excluded measurement as `renderer=software` applies. A real
         # GPU exposes a DRM render node; its absence is the "no GPU" signal.
         if [ ! -e /dev/dri/renderD128 ]; then
             CPU_GATE="checked_fallback"
-            echo "soak: renderer=opengl without a GPU render node (llvmpipe); CPU gate active for DSP/audio threads (UI/GL-rasteriser thread excluded), cap<=${SOAK_CPU_PCT}%"
+            echo "soak: renderer=${RENDERER} without a GPU render node (software rasterisation, e.g. Mesa llvmpipe/lavapipe); CPU gate active for DSP/audio threads (UI/rasteriser threads excluded), cap<=${SOAK_CPU_PCT}%"
         else
             CPU_GATE="checked"
-            echo "soak: renderer=opengl; CPU gate active for the full process tree, cap<=${SOAK_CPU_PCT}%"
+            echo "soak: renderer=${RENDERER}; CPU gate active for the full process tree, cap<=${SOAK_CPU_PCT}%"
         fi
         ;;
     *)
