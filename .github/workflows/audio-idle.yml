@@ -7,6 +7,8 @@ on:
       - src/harness/silencegatetest.cpp
       - src/harness/silencefloor.cpp
       - src/harness/eqregistrytest.cpp
+      - src/harness/valsreadtest.cpp
+      - dsp/ptutil/VALS/**
       - src/harness/idle_audio.py
       - src/harness/compare_idle_waveforms.py
       - presets/**
@@ -41,6 +43,8 @@ jobs:
           sha256sum "$RUNNER_TEMP/control/src/build/bin/saucefxrt" src/build/bin/saucefxrt
       - name: Run headless EQ registry and RT preset regression
         run: make -C src test-eq-registry
+      - name: Run valsRead(.fac) hardening regression
+        run: make -C src test-vals-read
 
       - name: Measure the actual capture callback on zero input
         id: probe

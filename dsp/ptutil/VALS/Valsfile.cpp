@@ -24,7 +24,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <time.h>
+#include <wctype.h>
 
 #include "slout.h"
 #include "File.h"
@@ -34,8 +36,80 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "pt_defs.h"
 #include "U_vals.h"
 #include "GraphicEq.h"
+#include "sos.h"
 
 #define LINE_LENGTH 128
+
+/*
+ * Sanity bounds for the counts read from a .fac file. The format has no
+ * explicit limit for the application-dependent arrays (they are allocated
+ * from the parsed counts), so cap them far above any real preset while a
+ * malformed file can no longer drive a wild calloc()/loop. Valid files are
+ * untouched: the writer only ever emits values within these bounds.
+ */
+#define VALS_MAX_NUM_APP_DEPEND_COUNTS 1024
+#define VALS_MAX_FILE_VERSION          100.0
+
+/*
+ * Helpers for valsRead(): each consumes one line and requires both the
+ * fgetws() and the swscanf() to succeed before the caller uses the value.
+ * A truncated file therefore bails to cleanup instead of feeding an
+ * uninitialised or stale value into the handle, an allocation size or a
+ * loop bound. "%d"/"%g" without the old trailing "\n" parse the same lines
+ * identically (the newline is only trailing whitespace).
+ */
+/* After the numeric value the line must hold only whitespace and the
+ * "value: label" separator. Every numeric line written by valsSave() is
+ * "<value>: <label>", so requiring the ':' also rejects trailing junk such
+ * as "1x:" and mid-line truncated values such as "11: Integer[0]" cut to
+ * "1" that swscanf() would otherwise silently truncate to a value.
+ * CRLF lines still pass: the check stops at the ':' before the label. */
+static int valsLineEndsAfterValue(const wchar_t *wcp_buf, int consumed)
+{
+	const wchar_t *p = wcp_buf + consumed;
+
+	while (*p != L'\0' && iswspace(*p))
+		p++;
+	return(*p == L':');
+}
+
+static int valsReadIntLine(FILE *stream, wchar_t *wcp_buf, int *ip_val)
+{
+	int consumed = 0;
+	long l_val = 0;
+
+	if (fgetws(wcp_buf, LINE_LENGTH, stream) == NULL)
+		return(NOT_OKAY);
+	/* Scan into long so an overflowing %d cannot silently wrap into
+	 * range; anything outside int rejects. */
+	if (swscanf(wcp_buf, L"%ld%n", &l_val, &consumed) != 1)
+		return(NOT_OKAY);
+	if (l_val < INT_MIN || l_val > INT_MAX)
+		return(NOT_OKAY);
+	if (!valsLineEndsAfterValue(wcp_buf, consumed))
+		return(NOT_OKAY);
+	*ip_val = (int)l_val;
+	return(OKAY);
+}
+
+static int valsReadRealLine(FILE *stream, wchar_t *wcp_buf, realtype *rp_val)
+{
+	int consumed = 0;
+	realtype r_val = 0;
+
+	if (fgetws(wcp_buf, LINE_LENGTH, stream) == NULL)
+		return(NOT_OKAY);
+	if (swscanf(wcp_buf, L"%g%n", &r_val, &consumed) != 1)
+		return(NOT_OKAY);
+	/* %g accepts nan, inf and overflowing forms like 1e999; none are
+	 * valid presets and non-finite values would poison the DSP state. */
+	if (!isfinite((double)r_val))
+		return(NOT_OKAY);
+	if (!valsLineEndsAfterValue(wcp_buf, consumed))
+		return(NOT_OKAY);
+	*rp_val = r_val;
+	return(OKAY);
+}
 
 /*
  * FUNCTION: valsSave()
@@ -272,19 +346,19 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	char cp_str_utf8[PT_MAX_GENERIC_STRLEN];
 	wchar_t wcp_str[PT_MAX_GENERIC_STRLEN];
 	wchar_t* wcp_utf8_comment = NULL;
-	int wcp_utf8_comment_length;
+	int wcp_utf8_comment_length = 0;
 	struct valsHdlType *cast_handle;
-	int str_length;
+	int str_length = 0;
 	int param_index;
 	int element_index;
-	int read_num;
-	int num_ints;
-	int num_reals;
-	int num_strings;
+	int read_num = 0;
+	int num_ints = 0;
+	int num_reals = 0;
+	int num_strings = 0;
 	int index;
-	int i_num_bands;
-	realtype r_center_freq;
-	realtype r_boost_cut;
+	int i_num_bands = 0;
+	realtype r_center_freq = 0;
+	realtype r_boost_cut = 0;
 	int i_band_num;
     
 	if (hpp_vals == NULL)
@@ -317,15 +391,21 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 		goto cleanup;
 
 	/* Get the Effect Type */
-	fgetws(wcp_str, LINE_LENGTH, stream);
+	if (fgetws(wcp_str, LINE_LENGTH, stream) == NULL)
+		goto cleanup;
 
 	/* Get the version number */
-	fgetws(wcp_str, LINE_LENGTH, stream);
-	swscanf(wcp_str, L"%g\n", &(cast_handle->file_version));
+	if (valsReadRealLine(stream, wcp_str, &(cast_handle->file_version)) != OKAY)
+		goto cleanup;
+	/* Reject NaN/Inf or a nonsense version: it selects the format branch. */
+	if (!(cast_handle->file_version >= 0.0) ||
+	    cast_handle->file_version > VALS_MAX_FILE_VERSION)
+		goto cleanup;
 
 	/* Get the Comment. The Comment can be Unicode encoded in UTF-8 so we can support
 	   international Preset names. */
-	fgets(cp_str_utf8, LINE_LENGTH, stream);
+	if (fgets(cp_str_utf8, LINE_LENGTH, stream) == NULL)
+		goto cleanup;
 	if (pstrCovertUTF8StringToWideCharString_WithAlloc(cp_str_utf8, &wcp_utf8_comment, &wcp_utf8_comment_length) != OKAY)
 		goto cleanup;
 	swprintf(wcp_str, L"%ls", wcp_utf8_comment);
@@ -354,8 +434,8 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	 */
 	if (cast_handle->file_version > 1.0)
     {
-	   fgetws(wcp_str, LINE_LENGTH, stream);
-	   swscanf(wcp_str, L"%d\n", &(cast_handle->double_params));
+	   if (valsReadIntLine(stream, wcp_str, &(cast_handle->double_params)) != OKAY)
+	      goto cleanup;
 	}
     else
     {    
@@ -366,19 +446,23 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
     cast_handle->param_set = VALS_PARAM_SET_1;   
        
 	/* Get the total number of possible elements */
-	fgetws(wcp_str, LINE_LENGTH, stream);
-	swscanf(wcp_str, L"%d\n", &(cast_handle->total_num_elements));
+	if (valsReadIntLine(stream, wcp_str, &(cast_handle->total_num_elements)) != OKAY)
+		goto cleanup;
+	/* The element arrays are fixed at VALS_MAX_NUM_ELEMENTS entries. */
+	if (cast_handle->total_num_elements < 0 ||
+	    cast_handle->total_num_elements > VALS_MAX_NUM_ELEMENTS)
+		goto cleanup;
 
 	/* Read the main parameters */
 	for (param_index = 0; param_index < VALS_NUM_MAIN_PARAMS; param_index++)
 	{
-	   fgetws(wcp_str, LINE_LENGTH, stream);
-	   swscanf(wcp_str, L"%d\n", &(cast_handle->main_params[param_index]));
+	   if (valsReadIntLine(stream, wcp_str, &(cast_handle->main_params[param_index])) != OKAY)
+	      goto cleanup;
 	   
 	   if (cast_handle->double_params)
 	   {
-	   	fgetws(wcp_str, LINE_LENGTH, stream);
-	      swscanf(wcp_str, L"%d\n", &(cast_handle->main_params_2[param_index]));
+	      if (valsReadIntLine(stream, wcp_str, &(cast_handle->main_params_2[param_index])) != OKAY)
+	         goto cleanup;
 	   }
 	}
 	
@@ -387,32 +471,36 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	     element_index++)
 	{
 		/* Read the element number */
-		fgetws(wcp_str, LINE_LENGTH, stream);
-		swscanf(wcp_str, L"%d\n", &read_num);
+		if (valsReadIntLine(stream, wcp_str, &read_num) != OKAY)
+			goto cleanup;
 		
 		if (read_num != element_index)
 			goto cleanup;
 
 		for (param_index = 0; param_index < VALS_NUM_ELEMENT_PARAMS; param_index++)
 		{
-			fgetws(wcp_str, LINE_LENGTH, stream);
-			swscanf(wcp_str, L"%d\n", &(cast_handle->element_params[element_index][param_index]));
+			if (valsReadIntLine(stream, wcp_str, &(cast_handle->element_params[element_index][param_index])) != OKAY)
+				goto cleanup;
 	       
 			if (cast_handle->double_params)
 			{
-				fgetws(wcp_str, LINE_LENGTH, stream);
-				swscanf(wcp_str, L"%d\n", &(cast_handle->element_params_2[element_index][param_index]));	       
+				if (valsReadIntLine(stream, wcp_str, &(cast_handle->element_params_2[element_index][param_index])) != OKAY)
+					goto cleanup;
 			}
 		}
 	} 
 	
 	/* Read number of application dependent variables */
-	fgetws(wcp_str, LINE_LENGTH, stream);
-	swscanf(wcp_str, L"%d", &num_ints);	
-	fgetws(wcp_str, LINE_LENGTH, stream);
-	swscanf(wcp_str, L"%d", &num_reals);	
-	fgetws(wcp_str, LINE_LENGTH, stream);
-	swscanf(wcp_str, L"%d", &num_strings);		
+	if (valsReadIntLine(stream, wcp_str, &num_ints) != OKAY ||
+	    valsReadIntLine(stream, wcp_str, &num_reals) != OKAY ||
+	    valsReadIntLine(stream, wcp_str, &num_strings) != OKAY)
+		goto cleanup;
+
+	/* Clamp the counts before they size the allocations and the read loops. */
+	if (num_ints < 0 || num_ints > VALS_MAX_NUM_APP_DEPEND_COUNTS ||
+	    num_reals < 0 || num_reals > VALS_MAX_NUM_APP_DEPEND_COUNTS ||
+	    num_strings < 0 || num_strings > VALS_MAX_NUM_APP_DEPEND_COUNTS)
+		goto cleanup;
     
 	/* Allocate the application dependent variables */
 	if (valsInitAppDependentInfo((PT_HANDLE *)cast_handle, num_ints, num_reals, 
@@ -422,23 +510,25 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	/* Read the ints */
 	for (index = 0; index < num_ints; index++)
 	{
-		fgetws(wcp_str, LINE_LENGTH, stream);
-	   swscanf(wcp_str, L"%d", &(cast_handle->app_depend.int_vals[index]));   
+		if (valsReadIntLine(stream, wcp_str, &(cast_handle->app_depend.int_vals[index])) != OKAY)
+			goto cleanup;
 	} 
     
 	/* Read the reals */
 	for (index = 0; index < num_reals; index++)
 	{
-		fgetws(wcp_str, LINE_LENGTH, stream);
-	   swscanf(wcp_str, L"%g", &(cast_handle->app_depend.real_vals[index]));   
+		if (valsReadRealLine(stream, wcp_str, &(cast_handle->app_depend.real_vals[index])) != OKAY)
+			goto cleanup;
 	} 
     
 	/* Read the strings */
 	for (index = 0; index < num_strings; index++)
 	{
 		/* Get the string, (Note: We skip the line which says the index) */
-		fgetws(wcp_str, LINE_LENGTH, stream);
-		fgetws(wcp_str, LINE_LENGTH, stream);
+		if (fgetws(wcp_str, LINE_LENGTH, stream) == NULL)
+			goto cleanup;
+		if (fgetws(wcp_str, LINE_LENGTH, stream) == NULL)
+			goto cleanup;
 		str_length = (int)wcslen(wcp_str);
 	   if (str_length > 0)
 	   {
@@ -471,12 +561,16 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 		}
 
 		/* Read the number of bands */
-		fgetws(wcp_str, LINE_LENGTH, stream);
-	   swscanf(wcp_str, L"%d", &i_num_bands);   
+		if (valsReadIntLine(stream, wcp_str, &i_num_bands) != OKAY)
+			goto cleanup;
+		/* GraphicEqNew() accepts 1..SOS_MAX_NUM_SOS_SECTIONS; check before
+		 * the band loop and handle allocation rely on it. */
+		if (i_num_bands < 1 || i_num_bands > SOS_MAX_NUM_SOS_SECTIONS)
+			goto cleanup;
 
 		/* Read the eq on/off flag */
-		fgetws(wcp_str, LINE_LENGTH, stream);
-		swscanf(wcp_str, L"%d", &(cast_handle->i_eq_on));
+		if (valsReadIntLine(stream, wcp_str, &(cast_handle->i_eq_on)) != OKAY)
+			goto cleanup;
 
 		/* Create the graphicEq handle */
 		if (GraphicEqNew(&cast_handle->hp_graphicEq, i_num_bands, i_trace_mode, hp_slout) != OKAY)
@@ -486,15 +580,16 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 		for (i_band_num = 1; i_band_num <= i_num_bands; i_band_num++)
 		{
 			/* Skip the band number line */
-			fgetws(wcp_str, LINE_LENGTH, stream);
+			if (fgetws(wcp_str, LINE_LENGTH, stream) == NULL)
+				goto cleanup;
 
 			/* Read the center freq */
-			fgetws(wcp_str, LINE_LENGTH, stream);
-			swscanf(wcp_str, L"%g", &r_center_freq);  
+			if (valsReadRealLine(stream, wcp_str, &r_center_freq) != OKAY)
+				goto cleanup;
 
 			/* Read the boost/cut */
-			fgetws(wcp_str, LINE_LENGTH, stream);
-			swscanf(wcp_str, L"%g", &r_boost_cut); 
+			if (valsReadRealLine(stream, wcp_str, &r_boost_cut) != OKAY)
+				goto cleanup;
 
 			/* Store the band settings */
 			if (GraphicEqSetBandBoostCut(cast_handle->hp_graphicEq, i_band_num, r_boost_cut) != OKAY)
