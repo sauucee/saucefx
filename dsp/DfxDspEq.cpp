@@ -468,16 +468,21 @@ float DfxDspPrivate::getEqBandFrequency(int band_num)
 	return band_freq;
 }
 
-void DfxDspPrivate::setEqBandFrequency(int band_num, float freq)
+void DfxDspPrivate::setEqBandFrequencyUnlocked(int band_num, float freq)
 {
     PT_HANDLE* graphic_eq_handle;
 
-	std::lock_guard<std::mutex> lock(eq_control_mutex_);
 	update_from_registry_.store(true, std::memory_order_release);
 
     dfxpEqGetGraphicEqHdl(dfxp_handle_, &graphic_eq_handle);
 
     GraphicEqSetBandFreq(graphic_eq_handle, band_num + 1, freq);
+}
+
+void DfxDspPrivate::setEqBandFrequency(int band_num, float freq)
+{
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+	setEqBandFrequencyUnlocked(band_num, freq);
 }
 
 void DfxDspPrivate::getEqBandFrequencyRange(int band_num, float* min_freq, float* max_freq)
@@ -505,10 +510,15 @@ float DfxDspPrivate::getEqBandBoostCut(int band_num)
 	return band_boost_cut;
 }
 
-void DfxDspPrivate::setEqBandBoostCut(int band_num, float boost)
+void DfxDspPrivate::setEqBandBoostCutUnlocked(int band_num, float boost)
 {
-	std::lock_guard<std::mutex> lock(eq_control_mutex_);
 	update_from_registry_.store(true, std::memory_order_release);
 
 	dfxpEqSetBandBoostCut(dfxp_handle_, DFXP_STORAGE_TYPE_ALL, band_num + 1, boost);
+}
+
+void DfxDspPrivate::setEqBandBoostCut(int band_num, float boost)
+{
+	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+	setEqBandBoostCutUnlocked(band_num, boost);
 }

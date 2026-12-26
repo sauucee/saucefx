@@ -37,6 +37,11 @@ void DfxDsp::powerOn(bool on)
 	data_->powerOn(on);
 }
 
+bool DfxDsp::tryPowerOn(bool on)
+{
+	return data_->tryPowerOn(on);
+}
+
 bool DfxDsp::isPowerOn()
 {
 	return data_->isPowerOn();
@@ -55,6 +60,11 @@ void DfxDsp::setEffectValue(Effect effect, float value)
 int DfxDsp::loadPreset(std::wstring preset_file_full_path)
 {
 	return data_->loadPreset(preset_file_full_path);
+}
+
+int DfxDsp::tryApplyPreset(std::wstring preset_file_full_path)
+{
+	return data_->tryApplyPreset(preset_file_full_path);
 }
 
 int DfxDsp::savePreset(std::wstring preset_name, std::wstring preset_file_full_path)

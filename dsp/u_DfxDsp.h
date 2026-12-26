@@ -85,6 +85,7 @@ public:
 	int processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers);
 	int setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits);
 	int loadPreset(std::wstring preset_file_full_path);
+	int tryApplyPreset(const std::wstring &preset_file_full_path);
 	int savePreset(std::wstring preset_name, std::wstring preset_file_full_path);
 	int exportPreset(std::wstring preset_source_file_full_path, std::wstring preset_name, std::wstring preset_export_path);
 	int resetEQ();
@@ -107,9 +108,11 @@ public:
 	float getEqBandBoostCut(int band_num);
 	void setEqBandBoostCut(int band_num, float boost);
 	void powerOn(bool on);
+	bool tryPowerOn(bool on);
 	bool isPowerOn();
 	float getEffectValue(DfxDsp::Effect effect);
 	void setEffectValue(DfxDsp::Effect effect, float value);
+	bool trySetEffectValue(DfxDsp::Effect effect, float value);
 	DfxPreset getPresetInfo(std::wstring preset_file_full_path);
 	unsigned long getTotalAudioProcessedTime();
 	void resetTotalAudioProcessedTime();
@@ -122,6 +125,17 @@ private:
 	int getStateInfoFromVals(PT_HANDLE *hp_vals, bool b_include_eq = true);
 	int getGraphicEqInfoFromVals(PT_HANDLE *hp_vals);
 	int createValsFromStateInfo(wchar_t *preset_name, PT_HANDLE **hpp_vals);
+
+	/* Control-mutation bodies that run with eq_control_mutex_ already
+	 * held by the caller: the blocking public wrapper, the matching
+	 * try* variant, or tryApplyPreset's single locked region. They must
+	 * never take the lock themselves, so the real-time audio callback
+	 * can apply a whole preset without any nested acquisition. */
+	void powerOnUnlocked(bool on);
+	void setEffectValueUnlocked(DfxDsp::Effect effect, float value);
+	int getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_include_eq = true);
+	void setEqBandFrequencyUnlocked(int band_num, float freq);
+	void setEqBandBoostCutUnlocked(int band_num, float boost);
 
 	// DfxDspPrivate.cpp
 	int dfxpFreeAll();
