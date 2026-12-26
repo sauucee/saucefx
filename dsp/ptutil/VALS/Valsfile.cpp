@@ -268,10 +268,10 @@ int PT_DECLSPEC valsCalcDateStrings(wchar_t *wcp_filename, wchar_t *wcp_formatte
  */
 int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_slout, PT_HANDLE **hpp_vals)
 {
-	FILE *stream;
+	FILE *stream = NULL;
 	char cp_str_utf8[PT_MAX_GENERIC_STRLEN];
 	wchar_t wcp_str[PT_MAX_GENERIC_STRLEN];
-	wchar_t* wcp_utf8_comment;
+	wchar_t* wcp_utf8_comment = NULL;
 	int wcp_utf8_comment_length;
 	struct valsHdlType *cast_handle;
 	int str_length;
@@ -287,6 +287,11 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	realtype r_boost_cut;
 	int i_band_num;
     
+	if (hpp_vals == NULL)
+		return(NOT_OKAY);
+
+	/* Never leave the caller's pointer uninitialized on failure */
+	*hpp_vals = NULL;
 	if (wcp_file_path == NULL)
 		return(NOT_OKAY);
 
@@ -309,7 +314,7 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	/* Open the file for reading */
 	stream = fileOpen_Wide(wcp_file_path, L"r", hp_slout);
 	if (stream == NULL)
-		return(NOT_OKAY);
+		goto cleanup;
 
 	/* Get the Effect Type */
 	fgetws(wcp_str, LINE_LENGTH, stream);
@@ -322,7 +327,7 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	   international Preset names. */
 	fgets(cp_str_utf8, LINE_LENGTH, stream);
 	if (pstrCovertUTF8StringToWideCharString_WithAlloc(cp_str_utf8, &wcp_utf8_comment, &wcp_utf8_comment_length) != OKAY)
-		return(NOT_OKAY);
+		goto cleanup;
 	swprintf(wcp_str, L"%ls", wcp_utf8_comment);
 	free(wcp_utf8_comment);
 	wcp_utf8_comment = NULL;
@@ -336,10 +341,7 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 		/* Save comment in structure */
 		cast_handle->wcp_comment = (wchar_t *)calloc(1, ((wcslen(wcp_str) + 1)*(sizeof(wchar_t))));
 		if (cast_handle->wcp_comment == NULL)
-		{
-			fclose(stream);
-			return(NOT_OKAY);
-		}
+			goto cleanup;
 		swprintf(cast_handle->wcp_comment, L"%ls", wcp_str);
 	}
 	else
@@ -389,7 +391,7 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 		swscanf(wcp_str, L"%d\n", &read_num);
 		
 		if (read_num != element_index)
-			return(NOT_OKAY);
+			goto cleanup;
 
 		for (param_index = 0; param_index < VALS_NUM_ELEMENT_PARAMS; param_index++)
 		{
@@ -415,7 +417,7 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 	/* Allocate the application dependent variables */
 	if (valsInitAppDependentInfo((PT_HANDLE *)cast_handle, num_ints, num_reals, 
 	                             num_strings) != OKAY)
-	   return(NOT_OKAY);
+	   goto cleanup;
     
 	/* Read the ints */
 	for (index = 0; index < num_ints; index++)
@@ -446,7 +448,7 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 			/* Store the string */          
 	      if (valsSetAppDependentString((PT_HANDLE *)cast_handle, index, 
 	                                    wcp_str) != OKAY)
-				return(NOT_OKAY);
+				goto cleanup;
 		}
 		else
 	      cast_handle->app_depend.wcpp_strings[index] = NULL;
@@ -465,7 +467,7 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 			}
 
 			if (GraphicEqFreeUp(&cast_handle->hp_graphicEq) != OKAY)
-				return(NOT_OKAY);
+				goto cleanup;
 		}
 
 		/* Read the number of bands */
@@ -478,7 +480,7 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 
 		/* Create the graphicEq handle */
 		if (GraphicEqNew(&cast_handle->hp_graphicEq, i_num_bands, i_trace_mode, hp_slout) != OKAY)
-			return(NOT_OKAY);
+			goto cleanup;
 
 		/* Read all the bands */
 		for (i_band_num = 1; i_band_num <= i_num_bands; i_band_num++)
@@ -496,17 +498,31 @@ int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_sl
 
 			/* Store the band settings */
 			if (GraphicEqSetBandBoostCut(cast_handle->hp_graphicEq, i_band_num, r_boost_cut) != OKAY)
-				return(NOT_OKAY);
+				goto cleanup;
 			if (GraphicEqSetBandFreq(cast_handle->hp_graphicEq, i_band_num, r_center_freq) != OKAY)
-				return(NOT_OKAY);
+				goto cleanup;
 		}
 	}
 
 	fclose(stream);
+	stream = NULL;
 
 	*hpp_vals = (PT_HANDLE *)cast_handle;
 
 	return(OKAY);
+
+cleanup:
+	if (stream != NULL)
+		fclose(stream);
+	if (wcp_utf8_comment != NULL)
+		free(wcp_utf8_comment);
+	{
+		PT_HANDLE *hdl_tmp = (PT_HANDLE *)cast_handle;
+		valsFreeUp(&hdl_tmp);
+	}
+	*hpp_vals = NULL;
+
+	return(NOT_OKAY);
 }
 
 /*
