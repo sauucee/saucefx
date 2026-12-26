@@ -11,8 +11,12 @@
 #     host reports `saucefx: renderer=software`, the gate stays active but
 #     measures only the non-UI threads of the process tree (the DSP/audio
 #     worker and helpers), excluding the main thread where the software
-#     renderer rasterises. CPU_GATE is then `checked_fallback`; other
-#     renderers measure the whole tree as `checked`. The renderer line is
+#     renderer rasterises. The same fallback measurement applies to
+#     `renderer=opengl` on a runner with no GPU render node: Skia's OpenGL
+#     surface is then Mesa llvmpipe, i.e. software rasterisation on the UI
+#     thread that cannot stay under the cap even when idle. CPU_GATE is
+#     `checked_fallback` in both cases; other renderers measure the whole
+#     tree as `checked`. The renderer line is
 #     emitted by the active surface itself (Surface::name()), not parsed from
 #     third-party fallback log wording;
 #   - the SauceFX window is still mapped and answers xdotool getwindowname;
@@ -199,8 +203,8 @@ active_renderer() {
          END { print name }' "$WORK/app.log" 2>/dev/null || true
 }
 read_measured_ticks() {
-    case "$RENDERER" in
-        software) read_audio_cpu_ticks "$1" ;;
+    case "$CPU_GATE" in
+        checked_fallback) read_audio_cpu_ticks "$1" ;;
         *) read_cpu_ticks "$1" ;;
     esac
 }
@@ -239,6 +243,19 @@ case "$RENDERER" in
     software)
         CPU_GATE="checked_fallback"
         echo "soak: renderer=software; CPU gate active for DSP/audio threads (UI/renderer thread excluded), cap<=${SOAK_CPU_PCT}%"
+        ;;
+    opengl)
+        # Skia's OpenGL surface on a GPU-less runner is Mesa llvmpipe: still
+        # software rasterisation on the UI/event-loop thread, so the same
+        # thread-excluded measurement as `renderer=software` applies. A real
+        # GPU exposes a DRM render node; its absence is the "no GPU" signal.
+        if [ ! -e /dev/dri/renderD128 ]; then
+            CPU_GATE="checked_fallback"
+            echo "soak: renderer=opengl without a GPU render node (llvmpipe); CPU gate active for DSP/audio threads (UI/GL-rasteriser thread excluded), cap<=${SOAK_CPU_PCT}%"
+        else
+            CPU_GATE="checked"
+            echo "soak: renderer=opengl; CPU gate active for the full process tree, cap<=${SOAK_CPU_PCT}%"
+        fi
         ;;
     *)
         CPU_GATE="checked"
