@@ -934,12 +934,17 @@ async fn restart_latest(
     let fds: HashMap<u32, Fd<'_>> =
         HashMap::from([(1, Fd::from(stdout.as_fd())), (2, Fd::from(stderr.as_fd()))]);
     // Preserve only the app's data paths. Older portal versions do not
-    // retain XDG_STATE_HOME when creating the replacement sandbox.
+    // retain XDG_STATE_HOME when creating the replacement sandbox. The
+    // portal replaces the environment wholesale from this map, so anything
+    // diagnostic we want the replacement to keep (the input trace) must be
+    // forwarded here explicitly — a traced old instance otherwise spawns a
+    // silent replacement (issue #41 follow-up).
     let mut envs: HashMap<String, String> = [
         "XDG_STATE_HOME",
         "XDG_DATA_HOME",
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
+        "SAUCEFX_TRACE_INPUT",
     ]
     .into_iter()
     .filter_map(|name| {
