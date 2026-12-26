@@ -7,10 +7,14 @@
 #   - the process is alive and its RSS stays under SOAK_RSS_MB (default 400);
 #   - CPU use (delta of /proc/PID/stat ticks summed over the SauceFX process
 #     tree) stays under SOAK_CPU_PCT (default 25%) after SOAK_WARMUP seconds
-#     (default 20) of warm-up. The runner is headless and has no GPU, so when
-#     Skia cannot create its wgpu surface and falls back to a software
-#     renderer that busy-spins, the CPU gate is skipped with an explicit log
-#     line instead of failing; every functional check below stays mandatory;
+#     (default 20) of warm-up. The runner is headless and has no GPU; when the
+#     host reports `saucefx: renderer=software`, the gate stays active but
+#     measures only the non-UI threads of the process tree (the DSP/audio
+#     worker and helpers), excluding the main thread where the software
+#     renderer rasterises. CPU_GATE is then `checked_fallback`; other
+#     renderers measure the whole tree as `checked`. The renderer line is
+#     emitted by the active surface itself (Surface::name()), not parsed from
+#     third-party fallback log wording;
 #   - the SauceFX window is still mapped and answers xdotool getwindowname;
 #   - the SauceFX sink is still present in the private PulseAudio server.
 # Prints a PASS/FAIL summary and exits non-zero on any failure.
@@ -142,14 +146,16 @@ FEED_PID=$!
 PIDS+=("$FEED_PID")
 
 CLK_TCK=$(getconf CLK_TCK)
+# Overridable only for the synthetic-/proc unit test; production uses /proc.
+PROC=${SOAK_PROC_ROOT:-/proc}
 # Sum utime+stime over the SauceFX process tree: AppRun execs the host, which
 # may spawn helper children (audio, renderer). Measuring only $APP_PID misses
 # CPU burned by children and can split ticks across an exec.
 tree_pids() {
     local child stat
     echo "$1"
-    for stat in /proc/[0-9]*/stat; do
-        child=${stat#/proc/}; child=${child%/stat}
+    for stat in "$PROC"/[0-9]*/stat; do
+        child=${stat#"$PROC"/}; child=${child%/stat}
         # Fields after the parenthesized comm: state ppid ... (field 4 overall).
         if [ "$(awk '{sub(/^.*\) /, ""); print $2}' "$stat" 2>/dev/null)" = "$1" ]; then
             tree_pids "$child"
@@ -159,21 +165,47 @@ tree_pids() {
 read_cpu_ticks() {
     local pid total=0 ticks
     for pid in $(tree_pids "$1"); do
-        ticks=$(awk '{sub(/^.*\) /, ""); print $12 + $13}' "/proc/$pid/stat" 2>/dev/null || echo 0)
+        ticks=$(awk '{sub(/^.*\) /, ""); print $12 + $13}' "$PROC/$pid/stat" 2>/dev/null || echo 0)
         total=$((total + ticks))
     done
     echo "$total"
 }
-# Skia logs each surface candidate it tried; when the wgpu surface fails the
-# only remaining backend on a GPU-less runner is the software (softbuffer)
-# renderer, which busy-spins at ~100% CPU by design. Detect that fallback so
-# the CPU gate can be skipped rather than reporting a false regression.
-software_renderer_fallback() {
-    grep -q 'Failed to initialize Skia wgpu surface' "$WORK/app.log" 2>/dev/null &&
-        grep -q 'Falling back to the next surface candidate' "$WORK/app.log" 2>/dev/null
+# Renderer-excluded measurement for software-fallback runs: sum utime+stime
+# per thread from /proc/PID/task/*/stat over the process tree, but skip the
+# main thread (tid == pid) of the SauceFX process. Slint's software rasteriser
+# runs on that UI/event-loop thread; the DSP/audio worker and its helper
+# threads are the remaining threads, so a DSP busy loop still trips the cap.
+read_audio_cpu_ticks() {
+    local pid task tid total=0 ticks
+    for pid in $(tree_pids "$1"); do
+        for task in "$PROC/$pid"/task/*/stat; do
+            [ -r "$task" ] || continue
+            tid=${task%/stat}; tid=${tid##*/}
+            if [ "$pid" = "$1" ] && [ "$tid" = "$1" ]; then
+                continue
+            fi
+            ticks=$(awk '{sub(/^.*\) /, ""); print $12 + $13}' "$task" 2>/dev/null || echo 0)
+            total=$((total + ticks))
+        done
+    done
+    echo "$total"
+}
+# The host prints one explicit line naming the installed rendering surface
+# (`saucefx: renderer=software`, `=wgpu`, `=opengl`, ...). Read the last one;
+# this is a structural signal emitted once the surface is chosen, not a grep
+# for vendored Skia fallback log text.
+active_renderer() {
+    awk '/^saucefx: renderer=/ { sub(/^saucefx: renderer=/, ""); name=$0 }
+         END { print name }' "$WORK/app.log" 2>/dev/null || true
+}
+read_measured_ticks() {
+    case "$RENDERER" in
+        software) read_audio_cpu_ticks "$1" ;;
+        *) read_cpu_ticks "$1" ;;
+    esac
 }
 read_rss_kb() {
-    awk '/^VmRSS:/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0
+    awk '/^VmRSS:/ {print $2}' "$PROC/$1/status" 2>/dev/null || echo 0
 }
 window_ok() {
     local id name
@@ -191,14 +223,31 @@ fail() {
     FAILURES+=("$1")
     echo "FAIL: $1" >&2
 }
-CPU_GATE=checked
-skip_cpu_gate() {
-    CPU_GATE="skipped"
-    echo "SKIPPED (software renderer fallback): CPU gate disabled; Skia wgpu surface failed and the software renderer busy-spins on this GPU-less runner. Functional checks (window, audio sink, RSS) remain mandatory."
-}
+
+# Wait (bounded) for the renderer signal emitted when the surface is installed.
+RENDERER=
+for ((i=0; i<300; ++i)); do
+    RENDERER=$(active_renderer)
+    [ -n "$RENDERER" ] && break
+    sleep 0.1
+done
+if [ -z "$RENDERER" ]; then
+    echo "FAIL: renderer signal missing from app.log (expected 'saucefx: renderer=<name>')" >&2
+    exit 1
+fi
+case "$RENDERER" in
+    software)
+        CPU_GATE="checked_fallback"
+        echo "soak: renderer=software; CPU gate active for DSP/audio threads (UI/renderer thread excluded), cap<=${SOAK_CPU_PCT}%"
+        ;;
+    *)
+        CPU_GATE="checked"
+        echo "soak: renderer=${RENDERER}; CPU gate active for the full process tree, cap<=${SOAK_CPU_PCT}%"
+        ;;
+esac
 
 START=$SECONDS
-PREV_TICKS=$(read_cpu_ticks "$APP_PID")
+PREV_TICKS=$(read_measured_ticks "$APP_PID")
 PREV_TIME=$SECONDS
 SAMPLE=0
 MAX_RSS=0
@@ -221,7 +270,7 @@ while :; do
         fail "t=${ELAPSED}s process exited"
         break
     fi
-    NOW_TICKS=$(read_cpu_ticks "$APP_PID")
+    NOW_TICKS=$(read_measured_ticks "$APP_PID")
     NOW_TIME=$SECONDS
     DT=$((NOW_TIME - PREV_TIME))
     [ "$DT" -gt 0 ] || DT=1
@@ -239,16 +288,13 @@ while :; do
     fi
 
     if [ "$ELAPSED" -gt "$SOAK_WARMUP" ]; then
-        # Decide once, after warm-up, whether the CPU gate is meaningful.
-        if [ "$CPU_GATE" = checked ] && software_renderer_fallback; then skip_cpu_gate; fi
         CPU_N=$((CPU_N + 1))
         CPU_SUM=$(awk -v s="$CPU_SUM" -v c="$CPU" 'BEGIN { printf "%.1f", s + c }')
         if awk -v m="$MAX_CPU" -v c="$CPU" 'BEGIN { exit !(c > m) }'; then
             MAX_CPU=$CPU
         fi
-        if [ "$CPU_GATE" = checked ] &&
-            awk -v c="$CPU" -v cap="$SOAK_CPU_PCT" 'BEGIN { exit !(c > cap) }'; then
-            fail "t=${ELAPSED}s CPU ${CPU}% exceeds ${SOAK_CPU_PCT}%"
+        if awk -v c="$CPU" -v cap="$SOAK_CPU_PCT" 'BEGIN { exit !(c > cap) }'; then
+            fail "t=${ELAPSED}s CPU ${CPU}% exceeds ${SOAK_CPU_PCT}% (renderer=${RENDERER}, gate=${CPU_GATE})"
         fi
     fi
 
@@ -267,7 +313,7 @@ while :; do
 done
 
 AVG_CPU=$(awk -v s="$CPU_SUM" -v n="$CPU_N" 'BEGIN { if (n > 0) printf "%.1f", s / n; else print "n/a" }')
-echo "soak summary: samples=${SAMPLE} max_rss=${MAX_RSS}MB max_cpu=${MAX_CPU}% avg_cpu=${AVG_CPU}% cpu_gate=${CPU_GATE}"
+echo "soak summary: samples=${SAMPLE} max_rss=${MAX_RSS}MB max_cpu=${MAX_CPU}% avg_cpu=${AVG_CPU}% renderer=${RENDERER} cpu_gate=${CPU_GATE}"
 if [ "${#FAILURES[@]}" -eq 0 ]; then
     echo "PASS: AppImage stayed alive, responsive and audio-connected for ${SOAK_SECONDS}s"
 else
