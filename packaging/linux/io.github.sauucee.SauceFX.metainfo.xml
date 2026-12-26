@@ -67,6 +67,19 @@
     <display_length compare="ge">768</display_length>
   </requires>
   <releases>
+    <release version="0.3.11" date="2026-12-26">
+      <description>
+        <p>Thread-safety and reliability round: the audio thread no longer
+        blocks on the registry lock (lock-free registry mirror, deferred
+        preset writes), preset errors now surface in the UI instead of
+        failing silently, spectrum initialisation and visualizer idle
+        redraw are fixed, the vals file is leak- and corruption-hardened,
+        and the updater restart path keeps the window interactive on
+        Wayland. Adds an opt-in input trace (SAUCEFX_TRACE_INPUT=1) for
+        diagnosing compositor-side input bugs, and a hard CPU/memory soak
+        gate for the AppImage packaging.</p>
+      </description>
+    </release>
     <release version="0.3.10" date="2026-12-22">
       <description>
         <p>Complete the 0.3.9 audit round: switching presets while audio is
