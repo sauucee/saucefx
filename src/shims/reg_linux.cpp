@@ -17,7 +17,9 @@
 #include "reg_linux.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <errno.h>
 #include <cstdio>
@@ -32,6 +34,7 @@
 #include <sstream>
 #include <mutex>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -220,10 +223,15 @@ constexpr int64_t kNegZeroState = INT64_MIN + 2; /* float2 "-0.00" */
 struct HotSlot {
 	const wchar_t *suffix;
 	std::atomic<int64_t> state;
-	const bool is_float2; /* format as %.2f (EQ\BandN) */
+	const bool is_float2; /* format as %.2f (band keys) */
+	/* Phase 2: set when the RT thread updated this slot's mirror value but
+	 * has not yet persisted it to the store file. The flusher clears it,
+	 * then reads the slot's CURRENT state (never a stale RT-side copy). */
+	std::atomic<bool> dirty;
 
 	HotSlot(const wchar_t *s, bool float_key)
-		: suffix(s), state(kAbsentState), is_float2(float_key)
+		: suffix(s), state(kAbsentState), is_float2(float_key),
+		  dirty(false)
 	{
 	}
 };
@@ -501,11 +509,15 @@ void primeHotMirrorLocked(const std::vector<RegEntry> &entries, bool first)
 		if (idx < 0)
 			continue;
 		seen[idx] = true;
+		/* A deferred RT write newer than the file must not be rolled
+		 * back by a prime; its dirty flag keeps it pending. */
+		if (g_hot[idx].dirty.load(std::memory_order_acquire))
+			continue;
 		slotStoreValue(idx, e.value.c_str());
 	}
 	if (!first) {
 		for (int i = 0; i < kHotKeyCount; ++i) {
-			if (!seen[i])
+			if (!seen[i] && !g_hot[i].dirty.load(std::memory_order_acquire))
 				slotStoreState(i, kAbsentState);
 		}
 	}
@@ -518,8 +530,214 @@ void primeHotMirrorLocked(const std::vector<RegEntry> &entries, bool first)
 
 std::atomic<bool> g_mirror_primed{false};
 
+/* --- Deferred RT writes + flusher -------------------------------------
+ * A real-time thread that writes a hot key updates the slot's mirror value
+ * immediately (so the next RT read sees it) and sets slot.dirty instead of
+ * taking storeMutex()/rewriting the file. A shim-owned non-RT flusher
+ * thread drains every dirty slot into ONE loadStore+writeStore+rename
+ * under storeMutex(), reading each slot's CURRENT state so concurrent GUI
+ * writes converge last-writer-wins and whole-file rewrites coalesce.
+ *
+ * Lock protocol:
+ *  - RT writer: state.store(release); dirty.store(true, release);
+ *    g_flush_requested.exchange(true, release); cv.notify_one (only when the
+ *    flag changed false->true, so a preset burst wakes the flusher once).
+ *  - Flusher: dirty.exchange(false, acq_rel); state.load(acquire). If the
+ *    RT writer stores a newer value between the exchange and the load, the
+ *    newer value is persisted (and its dirty flag stays set for a harmless
+ *    extra write); if it stores after the load, its dirty flag is set and
+ *    the next drain persists it. No update is lost and no stale copy can
+ *    overwrite a newer mirror value.
+ *  - Notification uses a condition variable the RT thread never locks
+ *    (std::condition_variable::notify_one is legal without the mutex); a
+ *    lost wakeup is bounded by the flusher's short timed wait.
+ *  - g_flush_mtx serializes drains between the flusher and regShimFlush().
+ */
+std::mutex g_flush_mtx;
+std::mutex g_flusher_mtx;
+std::condition_variable g_flusher_cv;
+std::thread g_flusher_thread;
+bool g_flusher_started = false;
+std::atomic<bool> g_flusher_stop{false};
+std::atomic<bool> g_flush_requested{false};
+
+bool anyHotDirty()
+{
+	for (int i = 0; i < kHotKeyCount; ++i) {
+		if (g_hot[i].dirty.load(std::memory_order_acquire))
+			return true;
+	}
+	return false;
+}
+
+/* RT-safe: no lock, no allocation (caller already parsed the value). */
+void deferHotWrite(int idx, int64_t raw)
+{
+	HotSlot &slot = g_hot[idx];
+	slot.state.store(raw, std::memory_order_release);
+	slot.dirty.store(true, std::memory_order_release);
+	if (!g_flush_requested.exchange(true, std::memory_order_acq_rel))
+		g_flusher_cv.notify_one();
+}
+
+void drainDeferredWrites()
+{
+	std::lock_guard<std::mutex> drain_lock(g_flush_mtx);
+	struct PendingWrite {
+		int idx;
+		int64_t state;
+	};
+	PendingWrite pending[kHotKeyCount];
+	int count = 0;
+	for (int i = 0; i < kHotKeyCount; ++i) {
+		if (!g_hot[i].dirty.exchange(false, std::memory_order_acq_rel))
+			continue;
+		int64_t state = g_hot[i].state.load(std::memory_order_acquire);
+		/* Canonical values only; an invalid/absent slot has no
+		 * canonical file representation (RT writes only canonical). */
+		if (state == kInvalidState || state == kAbsentState)
+			continue;
+		pending[count].idx = i;
+		pending[count].state = state;
+		++count;
+	}
+	if (count == 0)
+		return;
+
+	StoreLock lock;
+	std::wstring path = regFile();
+	std::string sp(path.begin(), path.end());
+	std::vector<RegEntry> *entries = NULL;
+	if (!loadStore(path, &entries) || entries == NULL) {
+		/* The drain already cleared the dirty flags; re-arm them so a
+		 * transient store read failure cannot drop deferred writes
+		 * (same recovery as the writeStore failure path below). */
+		for (int i = 0; i < count; ++i)
+			g_hot[pending[i].idx].dirty.store(true,
+				std::memory_order_release);
+		g_flush_requested.store(true, std::memory_order_release);
+		return;
+	}
+
+	bool mirror_stale = false;
+	if (g_mirror_primed.load(std::memory_order_relaxed)) {
+		struct stat st_before;
+		mirror_stale = stat(sp.c_str(), &st_before) != 0 ||
+			       !statMatchesIdentity(sp, st_before, g_mirror_identity);
+	}
+
+	/* The DSP's hot keys live under this exact path; update in place if
+	 * present, append otherwise. One file rewrite for the whole batch. */
+	static const wchar_t kHotPrefix[] =
+		L"4|SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
+	for (int i = 0; i < count; ++i) {
+		int idx = pending[i].idx;
+		wchar_t value_buf[48];
+		formatHotValue(pending[i].state, g_hot[idx].is_float2,
+			       value_buf, sizeof(value_buf) / sizeof(value_buf[0]));
+		std::wstring full = std::wstring(kHotPrefix) + g_hot[idx].suffix;
+		std::wstring value = value_buf;
+		bool found = false;
+		for (RegEntry &e : *entries) {
+			if (e.key == full) {
+				e.value = value;
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			entries->push_back({full, value});
+	}
+
+	if (!writeStore(path, *entries)) {
+		storeCache().valid = false;
+		for (int i = 0; i < count; ++i)
+			g_hot[pending[i].idx].dirty.store(true,
+				std::memory_order_release);
+		g_flush_requested.store(true, std::memory_order_release);
+		return;
+	}
+	struct stat st;
+	if (stat(sp.c_str(), &st) == 0) {
+		StoreCache &cache = storeCache();
+		cache.path = sp;
+		cache.mtime = st.st_mtim;
+		cache.size = st.st_size;
+		cache.valid = true;
+	} else {
+		storeCache().valid = false;
+	}
+	/* Keep the mirror's file identity in step only when the file matched
+	 * it before the write. If the file had changed externally, leave the
+	 * identity stale so the next non-RT sync/upsert re-primes the table
+	 * from the merged store (external edits plus these deferred values). */
+	if (!mirror_stale)
+		recordMirrorIdentityLocked(path);
+}
+
+void flusherThreadMain()
+{
+	for (;;) {
+		drainDeferredWrites();
+		std::unique_lock<std::mutex> lk(g_flusher_mtx);
+		g_flush_requested.store(false, std::memory_order_release);
+		if (g_flusher_stop.load(std::memory_order_acquire))
+			return;
+		if (anyHotDirty())
+			continue;
+		g_flusher_cv.wait_for(lk, std::chrono::milliseconds(20), [] {
+			return g_flusher_stop.load(std::memory_order_acquire) ||
+			       g_flush_requested.load(std::memory_order_acquire);
+		});
+	}
+}
+
+void flushAndJoinFlusher()
+{
+	bool join = false;
+	{
+		std::lock_guard<std::mutex> lk(g_flusher_mtx);
+		if (g_flusher_started) {
+			g_flusher_stop.store(true, std::memory_order_release);
+			g_flusher_cv.notify_all();
+			join = true;
+		}
+	}
+	/* Join WITHOUT holding g_flusher_mtx: the flusher takes that same mutex
+	 * between drains, so joining under it would deadlock at shutdown. */
+	if (join && g_flusher_thread.joinable())
+		g_flusher_thread.join();
+	if (join) {
+		std::lock_guard<std::mutex> lk(g_flusher_mtx);
+		g_flusher_started = false;
+		g_flusher_stop.store(false, std::memory_order_release);
+	}
+	/* Final drain on this (non-RT) thread so shutdown is durable even for
+	 * a write that raced the worker's join. */
+	drainDeferredWrites();
+}
+
+void ensureFlusherStarted()
+{
+	std::lock_guard<std::mutex> lk(g_flusher_mtx);
+	if (g_flusher_started)
+		return;
+	static bool atexit_registered = false;
+	if (!atexit_registered) {
+		/* A joinable std::thread static would std::terminate at exit;
+		 * stop and drain the flusher before static destruction. */
+		std::atexit(flushAndJoinFlusher);
+		atexit_registered = true;
+	}
+	g_flusher_stop.store(false, std::memory_order_release);
+	g_flush_requested.store(false, std::memory_order_release);
+	g_flusher_thread = std::thread(flusherThreadMain);
+	g_flusher_started = true;
+}
+
 void ensureMirrorPrimed()
 {
+	ensureFlusherStarted();
 	if (g_mirror_primed.load(std::memory_order_acquire))
 		return;
 	StoreLock lock;
@@ -631,6 +849,23 @@ int PT_DECLSPEC regCreateKey_Wide(int root, wchar_t *wcp_key_path, wchar_t *wcp_
 {
 	if (wcp_key_path == NULL)
 		return NOT_OKAY;
+	/* Phase 2: on the RT audio thread, a write to a primed hot key updates
+	 * the mirror slot atomically and marks it dirty for the non-RT flusher
+	 * -- no storeMutex(), no file I/O, no allocation. The next RT read sees
+	 * the new value immediately. Non-canonical values (never produced by
+	 * the DSP) and non-hot keys keep the synchronous locked path so exact
+	 * strings and unknown keys stay correct. */
+	if (g_rt_thread && root == REG_CURRENT_USER &&
+	    g_mirror_primed.load(std::memory_order_acquire)) {
+		int idx = matchHotKey(wcp_key_path);
+		if (idx >= 0) {
+			int64_t raw = 0;
+			if (parseHotValue(idx, wcp_value ? wcp_value : L"", &raw)) {
+				deferHotWrite(idx, raw);
+				return OKAY;
+			}
+		}
+	}
 	return upsertOne(root, std::wstring(wcp_key_path), wcp_value ? std::wstring(wcp_value) : L"");
 }
 
@@ -723,6 +958,11 @@ extern "C" void regShimPrimeHotMirror(void)
 
 extern "C" void regShimSyncHotMirror(void)
 {
+	ensureFlusherStarted();
+	/* Flush any deferred RT write first: it is newer than the file, and the
+	 * re-prime below must see it already merged (otherwise the old file
+	 * value would be loaded over the pending mirror value). */
+	drainDeferredWrites();
 	StoreLock lock;
 	std::wstring path = regFile();
 	std::string sp(path.begin(), path.end());
@@ -756,6 +996,17 @@ extern "C" unsigned long long regShimRtLockCount(void)
 extern "C" void regShimResetRtLockCount(void)
 {
 	g_rt_locked_entries.store(0, std::memory_order_relaxed);
+}
+
+extern "C" void regShimFlush(void)
+{
+	ensureFlusherStarted();
+	drainDeferredWrites();
+}
+
+extern "C" void regShimFlushAndJoin(void)
+{
+	flushAndJoinFlusher();
 }
 
 extern "C" int regShimHotKeyCount(void)

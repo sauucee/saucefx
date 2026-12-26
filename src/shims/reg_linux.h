@@ -27,6 +27,15 @@ void regShimSetRtThread(int on);
 unsigned long long regShimRtLockCount(void);
 void regShimResetRtLockCount(void);
 
+/* Phase 2: force a synchronous coalesced drain of all deferred RT writes
+ * (one file rewrite under storeMutex). Non-RT callers only; tests and
+ * fxpw shutdown use it. */
+void regShimFlush(void);
+
+/* Stop the flusher thread and perform a final drain so shutdown is durable.
+ * Call after the audio worker has joined (non-RT); idempotent. */
+void regShimFlushAndJoin(void);
+
 /* Introspection for tests: slot count and suffix match for a full key. */
 int regShimHotKeyCount(void);
 int regShimIsHotKey(const wchar_t *key);
