@@ -1102,6 +1102,41 @@ fn run_ui(
     window.show().expect("show the SauceFX window");
     prepare_visible_window(&window, auto_start_launch);
 
+    // Restart input recovery (issue #41): the updater-spawned replacement
+    // window can come up rendering but receiving no input — the 0.3.11 field
+    // report shows the window visible and drawing with every click dead, and
+    // the compositor journal shows the cure: the next show request recreated
+    // the native winit window (a second `renderer=` line) and input worked
+    // instantly. Do that cure automatically: after the old instance has
+    // exited (it leaves within RESTART_ACK_TIMEOUT of this map), hide and
+    // re-show once so Slint builds a fresh native window on a clean
+    // compositor surface state. Slint keeps all property state on the
+    // logical window across the recreate; the visualizer's Destroyed arm
+    // resets its per-native-window caches.
+    let restart_launch = std::env::args().any(|arg| arg == "--restart-wait");
+    if restart_launch {
+        let window = window.as_weak();
+        let remap = Timer::default();
+        remap.start(
+            TimerMode::SingleShot,
+            RESTART_ACK_TIMEOUT + Duration::from_secs(2),
+            move || {
+                if let Some(window) = window.upgrade() {
+                    eprintln!(
+                        "saucefx: restart window re-mapped (issue #41 input recovery)"
+                    );
+                    window.window().hide().expect("hide the SauceFX window");
+                    window.show().expect("re-show the SauceFX window");
+                    prepare_visible_window(&window, true);
+                }
+            },
+        );
+        // Keep the timer handle alive for the process lifetime without
+        // dropping its callbacks: the event loop owns started timers, but a
+        // dropped Timer stops it, so leak it deliberately (one-shot, tiny).
+        std::mem::forget(remap);
+    }
+
     // Keep the device menu current without applying routing again.
     let output_timer = Timer::default();
     // Last host-reported link state, so only a change repaints the window.

@@ -47,6 +47,8 @@ fn input_trace(event: &WindowEvent) -> Option<String> {
                 "activation-token-received".into()
             })
         }
+        WindowEvent::Destroyed => Some("window-destroyed".into()),
+        WindowEvent::CloseRequested => Some("close-requested".into()),
         _ => None,
     }
 }
@@ -236,6 +238,13 @@ mod tests {
         assert_eq!(
             input_trace(&WindowEvent::Occluded(false)).as_deref(),
             Some("exposed")
+        );
+        assert_eq!(
+            input_trace(&WindowEvent::Destroyed).as_deref(),
+            Some("window-destroyed"),
+            "a destroyed native window must be visible in the trace: Slint recreates \
+             it on the next show(), and that recreation is the observed cure for the \
+             dead restart window"
         );
         assert_eq!(
             input_trace(&WindowEvent::RedrawRequested).as_deref(),
