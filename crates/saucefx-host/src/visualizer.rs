@@ -14,6 +14,43 @@ const INTERVAL: Duration = Duration::from_millis(50);
 /// 20 fps, quick enough to catch the next audio frame promptly.
 const IDLE_INTERVAL: Duration = Duration::from_millis(500);
 
+/// `SAUCEFX_TRACE_INPUT=1` enables stderr traces of the window-level events
+/// that decide whether a window accepts pointer input at all: activation
+/// (Focused), occlusion, cursor entry and button presses. Collected so a user
+/// report of "visible window, dead buttons" (issue #41, KDE Wayland variant)
+/// shows which side never delivered the event: the compositor (no lines),
+/// winit (Focused without presses) or Slint (presses, no clicks).
+fn input_trace(event: &WindowEvent) -> Option<String> {
+    let focus = |gained: bool| {
+        Some(if gained {
+            "focus-gained".into()
+        } else {
+            "focus-lost".into()
+        })
+    };
+    match event {
+        WindowEvent::Focused(gained) => focus(*gained),
+        WindowEvent::Occluded(covered) => Some(if *covered {
+            "occluded".into()
+        } else {
+            "exposed".into()
+        }),
+        WindowEvent::CursorEntered { .. } => Some("cursor-entered".into()),
+        WindowEvent::CursorLeft { .. } => Some("cursor-left".into()),
+        WindowEvent::MouseInput { state, button, .. } => {
+            Some(format!("mouse-{state:?}-{button:?}"))
+        }
+        WindowEvent::ActivationTokenDone { token, .. } => {
+            Some(if token.clone().into_raw().is_empty() {
+                "activation-token-empty".into()
+            } else {
+                "activation-token-received".into()
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Shared sink for the Wayland activation token (issue #41). The restart path
 /// installs a handler here and asks the compositor for a token; this module's
 /// window-event handler forwards `ActivationTokenDone` into it. One filter,
@@ -67,7 +104,16 @@ pub fn install(
     let wake = Timer::default();
     let mut occluded = false;
     let mut last_frame: Option<Instant> = None;
+    let trace_input = std::env::var_os("SAUCEFX_TRACE_INPUT").is_some();
+    if trace_input {
+        eprintln!("saucefx: input trace ready");
+    }
     window.window().on_winit_window_event(move |native, event| {
+        if trace_input {
+            if let Some(line) = input_trace(event) {
+                eprintln!("saucefx: input {line}");
+            }
+        }
         match event {
             WindowEvent::ActivationTokenDone { token, .. } => {
                 // Hand the raw token to whoever asked for it (the updater, so
@@ -163,6 +209,38 @@ mod tests {
         assert_eq!(
             frame_cadence(&bands, &bars, SPECTRUM_IDLE_ALPHA),
             Cadence::Active
+        );
+    }
+
+    // The trace classifier is the evidence contract for the KDE Wayland
+    // dead-input report (issue #41 follow-up): each event class that decides
+    // whether a window can receive clicks must map to exactly one line, and
+    // unknown events must stay silent so the log stays readable. Only the
+    // events constructible without a live event loop are covered here:
+    // winit's DeviceId (cursor/mouse events) and ActivationTokenDone's
+    // opaque token/serial cannot be built in a unit test.
+    #[test]
+    fn input_trace_covers_the_click_path_event_classes() {
+        assert_eq!(
+            input_trace(&WindowEvent::Focused(true)).as_deref(),
+            Some("focus-gained")
+        );
+        assert_eq!(
+            input_trace(&WindowEvent::Focused(false)).as_deref(),
+            Some("focus-lost")
+        );
+        assert_eq!(
+            input_trace(&WindowEvent::Occluded(true)).as_deref(),
+            Some("occluded")
+        );
+        assert_eq!(
+            input_trace(&WindowEvent::Occluded(false)).as_deref(),
+            Some("exposed")
+        );
+        assert_eq!(
+            input_trace(&WindowEvent::RedrawRequested).as_deref(),
+            None,
+            "per-frame events must not flood the trace"
         );
     }
 }
