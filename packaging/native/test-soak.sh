@@ -11,8 +11,12 @@
 #     host reports `saucefx: renderer=software`, the gate stays active but
 #     measures only the non-UI threads of the process tree (the DSP/audio
 #     worker and helpers), excluding the main thread where the software
-#     renderer rasterises. CPU_GATE is then `checked_fallback`; other
-#     renderers measure the whole tree as `checked`. The renderer line is
+#     renderer rasterises. The same fallback measurement applies to
+#     `renderer=opengl` on a runner with no GPU render node: Skia's OpenGL
+#     surface is then Mesa llvmpipe, i.e. software rasterisation on the UI
+#     thread that cannot stay under the cap even when idle. CPU_GATE is
+#     `checked_fallback` in both cases; other renderers measure the whole
+#     tree as `checked`. The renderer line is
 #     emitted by the active surface itself (Surface::name()), not parsed from
 #     third-party fallback log wording;
 #   - the SauceFX window is still mapped and answers xdotool getwindowname;
@@ -172,9 +176,15 @@ read_cpu_ticks() {
 }
 # Renderer-excluded measurement for software-fallback runs: sum utime+stime
 # per thread from /proc/PID/task/*/stat over the process tree, but skip the
-# main thread (tid == pid) of the SauceFX process. Slint's software rasteriser
-# runs on that UI/event-loop thread; the DSP/audio worker and its helper
-# threads are the remaining threads, so a DSP busy loop still trips the cap.
+# main thread (tid == pid) of the SauceFX process and any Mesa llvmpipe
+# rasteriser worker (comm "llvmpipe-<n>"). The software paths rasterise on
+# those threads by design; the DSP/audio worker and its helper threads are
+# the remaining threads, so a DSP busy loop still trips the cap.
+is_llvmpipe_thread() {
+    local comm
+    comm=$(cat "$PROC/$1/task/$2/comm" 2>/dev/null) || return 1
+    case "$comm" in llvmpipe-*) return 0 ;; *) return 1 ;; esac
+}
 read_audio_cpu_ticks() {
     local pid task tid total=0 ticks
     for pid in $(tree_pids "$1"); do
@@ -182,6 +192,9 @@ read_audio_cpu_ticks() {
             [ -r "$task" ] || continue
             tid=${task%/stat}; tid=${tid##*/}
             if [ "$pid" = "$1" ] && [ "$tid" = "$1" ]; then
+                continue
+            fi
+            if is_llvmpipe_thread "$pid" "$tid"; then
                 continue
             fi
             ticks=$(awk '{sub(/^.*\) /, ""); print $12 + $13}' "$task" 2>/dev/null || echo 0)
@@ -199,8 +212,8 @@ active_renderer() {
          END { print name }' "$WORK/app.log" 2>/dev/null || true
 }
 read_measured_ticks() {
-    case "$RENDERER" in
-        software) read_audio_cpu_ticks "$1" ;;
+    case "$CPU_GATE" in
+        checked_fallback) read_audio_cpu_ticks "$1" ;;
         *) read_cpu_ticks "$1" ;;
     esac
 }
@@ -239,6 +252,19 @@ case "$RENDERER" in
     software)
         CPU_GATE="checked_fallback"
         echo "soak: renderer=software; CPU gate active for DSP/audio threads (UI/renderer thread excluded), cap<=${SOAK_CPU_PCT}%"
+        ;;
+    opengl)
+        # Skia's OpenGL surface on a GPU-less runner is Mesa llvmpipe: still
+        # software rasterisation on the UI/event-loop thread, so the same
+        # thread-excluded measurement as `renderer=software` applies. A real
+        # GPU exposes a DRM render node; its absence is the "no GPU" signal.
+        if [ ! -e /dev/dri/renderD128 ]; then
+            CPU_GATE="checked_fallback"
+            echo "soak: renderer=opengl without a GPU render node (llvmpipe); CPU gate active for DSP/audio threads (UI/GL-rasteriser thread excluded), cap<=${SOAK_CPU_PCT}%"
+        else
+            CPU_GATE="checked"
+            echo "soak: renderer=opengl; CPU gate active for the full process tree, cap<=${SOAK_CPU_PCT}%"
+        fi
         ;;
     *)
         CPU_GATE="checked"
