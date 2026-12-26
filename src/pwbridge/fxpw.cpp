@@ -2092,13 +2092,21 @@ extern "C" int fxpw_set_output(FXPW *h, const char *name, const char *port)
 
 extern "C" void fxpw_get_spectrum(FXPW *h, float *bands, int count)
 {
-	if (h == NULL || bands == NULL || count <= 0)
+	if (bands == NULL || count <= 0)
 		return;
+	if (h == NULL)
+	{
+		for (int i = 0; i < count; i++)
+			bands[i] = 0.0f;
+		return;
+	}
 
 	/* The engine's analyzer requires the array size to match its
 	 * configured band count exactly (spectrumGetBandValues returns
-	 * NOT_OKAY otherwise), so stage internally with the real size. */
-	float stage[DFXP_SPECTRUM_NUM_BANDS];
+	 * NOT_OKAY otherwise), so stage internally with the real size.
+	 * Zero-init so a missing engine/handle yields silence, not stack
+	 * garbage, to the visualizer. */
+	float stage[DFXP_SPECTRUM_NUM_BANDS] = {};
 	h->dsp->getSpectrumBandValues(stage, DFXP_SPECTRUM_NUM_BANDS);
 
 	int n = count < DFXP_SPECTRUM_NUM_BANDS ? count : DFXP_SPECTRUM_NUM_BANDS;

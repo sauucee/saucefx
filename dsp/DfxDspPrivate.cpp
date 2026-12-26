@@ -602,5 +602,12 @@ int DfxDspPrivate::dfxpFreeAll()
 
 void DfxDspPrivate::getSpectrumBandValues(float* rp_band_values, int i_array_size)
 {
-    dfxpSpectrumGetBandValues(dfxp_handle_, rp_band_values, i_array_size);
+    if (rp_band_values == NULL || i_array_size <= 0)
+        return;
+
+    if (dfxpSpectrumGetBandValues(dfxp_handle_, rp_band_values, i_array_size) != OKAY)
+    {
+        for (int index = 0; index < i_array_size; index++)
+            rp_band_values[index] = 0.0f;
+    }
 }
