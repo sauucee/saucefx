@@ -6,6 +6,7 @@ on:
       - src/pwbridge/**
       - src/harness/silencegatetest.cpp
       - src/harness/silencefloor.cpp
+      - src/harness/eqregistrytest.cpp
       - src/harness/idle_audio.py
       - src/harness/compare_idle_waveforms.py
       - presets/**
@@ -38,6 +39,9 @@ jobs:
           make -C "$RUNNER_TEMP/control/src" -j2 rt > "$RUNNER_TEMP/control-build.log" || { tail -40 "$RUNNER_TEMP/control-build.log"; exit 1; }
           make -C src -j2 rt > "$RUNNER_TEMP/candidate-build.log" || { tail -40 "$RUNNER_TEMP/candidate-build.log"; exit 1; }
           sha256sum "$RUNNER_TEMP/control/src/build/bin/saucefxrt" src/build/bin/saucefxrt
+      - name: Run headless EQ registry and RT preset regression
+        run: make -C src test-eq-registry
+
       - name: Measure the actual capture callback on zero input
         id: probe
         run: |

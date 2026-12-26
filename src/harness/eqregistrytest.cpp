@@ -4,9 +4,10 @@
  * This test deliberately needs no PipeWire server: one thread drives the
  * real DfxDsp audio callback while the main thread performs the same 31-band
  * updates used by the GUI. It also verifies that an immediately saved preset
- * round-trips the current (not previously selected) EQ gains, and that the
+ * round-trips the current (not previously selected) EQ gains, that the
  * RT-side try* entry points defer instead of blocking while GUI-style threads
- * hammer the engine control lock.
+ * hammer the engine control lock, and that a prefetched preset snapshot still
+ * applies after its .fac file has been deleted (no file access on the RT path).
  */
 
 #include <DfxDsp.h>
@@ -289,139 +290,186 @@ int main(int argc, char **argv)
 			if (dsp.savePreset(rt_preset_name, rt_dir) != 0) {
 				std::fprintf(stderr, "FAIL savePreset for the rt lock probe\n");
 				result = 1;
-			} else if (dsp.tryApplyPreset(wide_missing) != -1) {
+			} else if (dsp.prefetchPreset(wide_missing) != NULL) {
 				std::fprintf(stderr,
-					"FAIL tryApplyPreset on a missing preset did not report -1\n");
+					"FAIL prefetchPreset on a missing preset did not fail\n");
 				result = 1;
-			} else if (dsp.tryApplyPreset(wide_rt_path) != 0) {
+			} else if (dsp.tryApplyPreset(NULL) != -1) {
 				std::fprintf(stderr,
-					"FAIL tryApplyPreset on a valid preset did not apply\n");
-				result = 1;
-			} else if (!dsp.tryPowerOn(true)) {
-				std::fprintf(stderr, "FAIL tryPowerOn failed while uncontended\n");
+					"FAIL tryApplyPreset(NULL) did not report -1\n");
 				result = 1;
 			} else {
-				std::atomic<bool> hammer_stop{false};
-				auto hammer = [&]() {
-					while (!hammer_stop.load(std::memory_order_relaxed)) {
-						for (int band = 0; band < bands; ++band)
-							dsp.setEqBandBoostCut(band, 0.25f);
-						for (int effect = 0;
-						     effect < static_cast<int>(DfxDsp::Effect::NumEffects);
-						     ++effect)
-							dsp.setEffectValue(
-								static_cast<DfxDsp::Effect>(effect), 2.0f);
-					}
-				};
-				std::thread gui1(hammer), gui2(hammer);
-
-				bool saw_busy_power = false;
-				bool saw_busy_preset = false;
-				unsigned long power_tries = 0, power_busy = 0;
-				unsigned long preset_tries = 0, preset_busy = 0;
-				long long worst_busy_power_us = 0;
-				long long worst_power_us = 0;
-				long long worst_preset_ms = 0;
-				auto deadline = std::chrono::steady_clock::now() + 10s;
-				while ((!saw_busy_power || !saw_busy_preset) &&
-				       std::chrono::steady_clock::now() < deadline) {
-					auto t0 = std::chrono::steady_clock::now();
-					bool powered = dsp.tryPowerOn(true);
-					long long power_us = std::chrono::duration_cast<
-						std::chrono::microseconds>(
-						std::chrono::steady_clock::now() - t0).count();
-					++power_tries;
-					if (power_us > worst_power_us)
-						worst_power_us = power_us;
-					if (!powered) {
-						saw_busy_power = true;
-						++power_busy;
-						if (power_us > worst_busy_power_us)
-							worst_busy_power_us = power_us;
-					}
-
-					t0 = std::chrono::steady_clock::now();
-					int rc = dsp.tryApplyPreset(wide_rt_path);
-					long long preset_ms = std::chrono::duration_cast<
-						std::chrono::milliseconds>(
-						std::chrono::steady_clock::now() - t0).count();
-					++preset_tries;
-					if (preset_ms > worst_preset_ms)
-						worst_preset_ms = preset_ms;
-					if (rc == 1) {
-						saw_busy_preset = true;
-						++preset_busy;
-					} else if (rc != 0) {
-						std::fprintf(stderr,
-							"FAIL tryApplyPreset under contention returned %d\n",
-							rc);
-						result = 1;
-						break;
-					}
-				}
-
-				hammer_stop.store(true, std::memory_order_release);
-				gui1.join();
-				gui2.join();
-
-				if (!saw_busy_power || !saw_busy_preset) {
+				DfxPresetSnapshot *snapshot = dsp.prefetchPreset(wide_rt_path);
+				if (snapshot == NULL) {
 					std::fprintf(stderr,
-						"FAIL rt lock deferral never observed the busy code "
-						"(power %lu/%lu, preset %lu/%lu)\n",
-						power_busy, power_tries, preset_busy, preset_tries);
-					result = 1;
-				} else if (worst_busy_power_us > 5000) {
-					std::fprintf(stderr,
-						"FAIL a busy tryPowerOn took %lld us\n",
-						worst_busy_power_us);
-					result = 1;
-				} else if (worst_power_us > 1000000 || worst_preset_ms > 1000) {
-					std::fprintf(stderr,
-						"FAIL an rt try* call blocked (power %lld us, "
-						"preset %lld ms)\n",
-						worst_power_us, worst_preset_ms);
+						"FAIL prefetchPreset on a valid preset failed\n");
 					result = 1;
 				} else {
-					/* With the hammers gone the deferred operations must
-					 * land; the resumed pump's registry poll can still
-					 * hold the lock briefly, so retry within a bound. */
-					pump.resume();
-					bool power_landed = false;
-					bool preset_landed = false;
-					auto land_deadline = std::chrono::steady_clock::now() + 5s;
-					while (std::chrono::steady_clock::now() < land_deadline &&
-					       (!power_landed || !preset_landed)) {
-						if (!power_landed && dsp.tryPowerOn(true))
-							power_landed = true;
-						if (!preset_landed) {
-							int rc = dsp.tryApplyPreset(wide_rt_path);
-							if (rc == 0)
-								preset_landed = true;
-							else if (rc == -1) {
+					/* Pin "no file access on the RT path": parse the
+					 * preset on this (caller) thread, then delete the
+					 * .fac before every tryApplyPreset() call. The RT
+					 * entry point only receives the parsed snapshot,
+					 * so a surviving apply proves it never reopened the
+					 * file. */
+					std::error_code ec;
+					fs::remove(rt_preset_path, ec);
+					if (ec || fs::exists(rt_preset_path)) {
+						std::fprintf(stderr,
+							"FAIL could not delete the preset before the "
+							"rt apply (%s)\n", ec.message().c_str());
+						result = 1;
+					} else {
+						std::array<float, kMaxBands> changed{};
+						setPattern(dsp, &changed, bands, iterations + 73);
+						std::atomic<unsigned long> epoch{5};
+						int stale_rc =
+							dsp.tryApplyPreset(snapshot, &epoch, 4);
+						if (stale_rc != 2) {
+							std::fprintf(stderr,
+								"FAIL superseded tryApplyPreset returned %d "
+								"(expected 2)\n", stale_rc);
+							result = 1;
+						} else if (!checkGains(dsp, changed, bands,
+								   "superseded preset", 0)) {
+							result = 1;
+						} else if (dsp.tryApplyPreset(snapshot, &epoch, 5) != 0) {
+							std::fprintf(stderr,
+								"FAIL tryApplyPreset on a prefetched "
+								"snapshot failed after deleting the .fac\n");
+							result = 1;
+						} else if (!checkGains(dsp, expected, bands,
+								   "prefetched preset", 0)) {
+							result = 1;
+						} else if (!dsp.tryPowerOn(true)) {
+							std::fprintf(stderr,
+								"FAIL tryPowerOn failed while uncontended\n");
+							result = 1;
+						} else {
+							std::atomic<bool> hammer_stop{false};
+							auto hammer = [&]() {
+								while (!hammer_stop.load(std::memory_order_relaxed)) {
+									for (int band = 0; band < bands; ++band)
+										dsp.setEqBandBoostCut(band, 0.25f);
+									for (int effect = 0;
+									     effect < static_cast<int>(DfxDsp::Effect::NumEffects);
+									     ++effect)
+										dsp.setEffectValue(
+											static_cast<DfxDsp::Effect>(effect), 2.0f);
+								}
+							};
+							std::thread gui1(hammer), gui2(hammer);
+
+							bool saw_busy_power = false;
+							bool saw_busy_preset = false;
+							unsigned long power_tries = 0, power_busy = 0;
+							unsigned long preset_tries = 0, preset_busy = 0;
+							long long worst_busy_power_us = 0;
+							long long worst_power_us = 0;
+							long long worst_preset_ms = 0;
+							auto deadline = std::chrono::steady_clock::now() + 10s;
+							while ((!saw_busy_power || !saw_busy_preset) &&
+							       std::chrono::steady_clock::now() < deadline) {
+								auto t0 = std::chrono::steady_clock::now();
+								bool powered = dsp.tryPowerOn(true);
+								long long power_us = std::chrono::duration_cast<
+									std::chrono::microseconds>(
+									std::chrono::steady_clock::now() - t0).count();
+								++power_tries;
+								if (power_us > worst_power_us)
+									worst_power_us = power_us;
+								if (!powered) {
+									saw_busy_power = true;
+									++power_busy;
+									if (power_us > worst_busy_power_us)
+										worst_busy_power_us = power_us;
+								}
+
+								t0 = std::chrono::steady_clock::now();
+								int rc = dsp.tryApplyPreset(snapshot);
+								long long preset_ms = std::chrono::duration_cast<
+									std::chrono::milliseconds>(
+									std::chrono::steady_clock::now() - t0).count();
+								++preset_tries;
+								if (preset_ms > worst_preset_ms)
+									worst_preset_ms = preset_ms;
+								if (rc == 1) {
+									saw_busy_preset = true;
+									++preset_busy;
+								} else if (rc != 0) {
+									std::fprintf(stderr,
+										"FAIL tryApplyPreset under contention returned %d\n",
+										rc);
+									result = 1;
+									break;
+								}
+							}
+
+							hammer_stop.store(true, std::memory_order_release);
+							gui1.join();
+							gui2.join();
+
+							if (!saw_busy_power || !saw_busy_preset) {
 								std::fprintf(stderr,
-									"FAIL tryApplyPreset failed after "
-									"contention\n");
+									"FAIL rt lock deferral never observed the busy code "
+									"(power %lu/%lu, preset %lu/%lu)\n",
+									power_busy, power_tries, preset_busy, preset_tries);
 								result = 1;
-								break;
+							} else if (worst_busy_power_us > 5000) {
+								std::fprintf(stderr,
+									"FAIL a busy tryPowerOn took %lld us\n",
+									worst_busy_power_us);
+								result = 1;
+							} else if (worst_power_us > 1000000 || worst_preset_ms > 1000) {
+								std::fprintf(stderr,
+									"FAIL an rt try* call blocked (power %lld us, "
+									"preset %lld ms)\n",
+									worst_power_us, worst_preset_ms);
+								result = 1;
+							} else {
+								/* With the hammers gone the deferred operations must
+								 * land; the resumed pump's registry poll can still
+								 * hold the lock briefly, so retry within a bound. */
+								pump.resume();
+								bool power_landed = false;
+								bool preset_landed = false;
+								auto land_deadline = std::chrono::steady_clock::now() + 5s;
+								while (std::chrono::steady_clock::now() < land_deadline &&
+								       (!power_landed || !preset_landed)) {
+									if (!power_landed && dsp.tryPowerOn(true))
+										power_landed = true;
+									if (!preset_landed) {
+										int rc = dsp.tryApplyPreset(snapshot);
+										if (rc == 0)
+											preset_landed = true;
+										else if (rc == -1) {
+											std::fprintf(stderr,
+												"FAIL tryApplyPreset failed after "
+												"contention\n");
+											result = 1;
+											break;
+										}
+									}
+									if (!power_landed || !preset_landed)
+										std::this_thread::sleep_for(1ms);
+								}
+								if (!power_landed || !preset_landed) {
+									if (result == 0) {
+										std::fprintf(stderr,
+											"FAIL deferred rt operations never "
+											"landed\n");
+										result = 1;
+									}
+								} else if (result == 0) {
+									std::printf("PASS rt lock deferral: %lu busy power "
+										"and %lu busy preset deferrals observed, "
+										"worst %lld us busy / %lld ms preset\n",
+										power_busy, preset_busy,
+										worst_busy_power_us, worst_preset_ms);
+								}
 							}
 						}
-						if (!power_landed || !preset_landed)
-							std::this_thread::sleep_for(1ms);
 					}
-					if (!power_landed || !preset_landed) {
-						if (result == 0) {
-							std::fprintf(stderr,
-								"FAIL deferred rt operations never "
-								"landed\n");
-							result = 1;
-						}
-					} else if (result == 0) {
-						std::printf("PASS rt lock deferral: %lu busy power "
-							"and %lu busy preset deferrals observed, "
-							"worst %lld us busy / %lld ms preset\n",
-							power_busy, preset_busy,
-							worst_busy_power_us, worst_preset_ms);
-					}
+					dsp.freePresetSnapshot(snapshot);
 				}
 			}
 		}

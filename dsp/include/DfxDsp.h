@@ -24,12 +24,19 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef _DFX_DSP_H_
 #define _DFX_DSP_H_
 
+#include <atomic>
 #include <string>
 
 struct DfxPreset {
 	std::wstring full_path;
 	std::wstring name;
 };
+
+/* Opaque parsed .fac snapshot, produced by DfxDsp::prefetchPreset() on a
+ * caller thread and installed by applyPreset()/tryApplyPreset() without
+ * touching the filesystem again. The caller owns it and releases it with
+ * freePresetSnapshot(). */
+struct DfxPresetSnapshot;
 
 class DfxDspPrivate;
 class DfxDsp
@@ -43,7 +50,12 @@ public:
 	int setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits);
 	int processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers);
 	int loadPreset(std::wstring preset_file_full_path);
-	int tryApplyPreset(std::wstring preset_file_full_path);
+	DfxPresetSnapshot *prefetchPreset(const std::wstring &preset_file_full_path);
+	void freePresetSnapshot(DfxPresetSnapshot *snapshot);
+	int applyPreset(DfxPresetSnapshot *snapshot);
+	int tryApplyPreset(DfxPresetSnapshot *snapshot,
+			   const std::atomic<unsigned long> *epoch = nullptr,
+			   unsigned long expected_epoch = 0);
 	int savePreset(std::wstring preset_name, std::wstring preset_file_full_path);
 	int exportPreset(std::wstring preset_source_file_full_path, std::wstring preset_name, std::wstring preset_export_path);
 	void eqOn(bool on);
