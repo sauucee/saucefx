@@ -21,6 +21,7 @@
 #include "fxpw.h"
 #include "outputs.h"
 #include "silence_gate.h"
+#include "../shims/reg_linux.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -1602,6 +1603,10 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 		}
 	}
 
+	/* Prime the lock-free registry mirror explicitly before the audio
+	 * worker exists, so RT reads never depend on lazy-prime ordering. */
+	regShimPrimeHotMirror();
+
 	a->worker = std::thread(bridge_thread_main, a);
 
 	/* Wait for the pipeline to reach the running state (or fail), polling
@@ -1745,6 +1750,9 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 {
 	if (h == NULL || path == NULL)
 		return -1;
+	/* Non-RT refresh before the preset apply: the DSP reads hot keys
+	 * through the mirror, so pick up any external registry edits first. */
+	regShimSyncHotMirror();
 
 	/* Release requests the audio worker retired since the last call,
 	 * on this caller thread. */
@@ -1848,6 +1856,9 @@ extern "C" void fxpw_set_power(FXPW *h, int on)
 {
 	if (h == NULL)
 		return;
+	/* Non-RT refresh of the hot-key mirror: stat() short-circuits when the
+	 * store file is unchanged, so external edits stay visible. */
+	regShimSyncHotMirror();
 	bool power = on != 0;
 	h->power_on.store(power, std::memory_order_release);
 	h->dsp->powerOn(power);
@@ -1865,6 +1876,7 @@ extern "C" void fxpw_set_effect_value(FXPW *h, int effect, float value)
 {
 	if (h == NULL || effect < 0 || effect >= (int)DfxDsp::Effect::NumEffects)
 		return;
+	regShimSyncHotMirror();
 	if (value < 0.0f)
 		value = 0.0f;
 	if (value > 10.0f)
@@ -1900,6 +1912,7 @@ extern "C" void fxpw_set_eq_band(FXPW *h, int band, float freq, float gain)
 {
 	if (h == NULL)
 		return;
+	regShimSyncHotMirror();
 	h->dsp->setEqBandFrequency(band, freq);
 	h->dsp->setEqBandBoostCut(band, gain);
 	invalidate_gate(h);
