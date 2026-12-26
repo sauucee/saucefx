@@ -61,6 +61,8 @@ jobs:
           CC: clang-18
           CXX: clang++-18
           LIBCLANG_PATH: /usr/lib/llvm-18/lib
+          # Authenticate the pinned type2-runtime asset fetch (api.github.com).
+          GITHUB_TOKEN: ${{ github.token }}
         run: packaging/native/appimage/build-appimage.sh
 
       - name: Test workspace including host regressions

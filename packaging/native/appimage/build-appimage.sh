@@ -48,9 +48,15 @@ fetch appimagetool-x86_64.AppImage \
     https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
     ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
 
-# Pin the runtime asset, not the moving continuous release tag.
+# Pin the runtime asset, not the moving continuous release tag. The asset API
+# shares GitHub's 60 req/h unauthenticated IP limit across hosted runners, so
+# auth with the job token when CI provides one; local builds stay anonymous.
 if [ ! -f "$TOOLS/runtime-x86_64" ]; then
-    curl -fL --retry 3 -H 'Accept: application/octet-stream' \
+    runtime_curl_args=(-H 'Accept: application/octet-stream')
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        runtime_curl_args+=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    fi
+    curl -fL --retry 3 "${runtime_curl_args[@]}" \
         -o "$TOOLS/runtime-x86_64" \
         https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641
 fi
