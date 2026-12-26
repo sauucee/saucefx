@@ -1122,9 +1122,7 @@ fn run_ui(
             RESTART_ACK_TIMEOUT + Duration::from_secs(2),
             move || {
                 if let Some(window) = window.upgrade() {
-                    eprintln!(
-                        "saucefx: restart window re-mapped (issue #41 input recovery)"
-                    );
+                    eprintln!("saucefx: restart window re-mapped (issue #41 input recovery)");
                     window.window().hide().expect("hide the SauceFX window");
                     window.show().expect("re-show the SauceFX window");
                     prepare_visible_window(&window, true);
