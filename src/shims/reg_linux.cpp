@@ -13,9 +13,13 @@
 
 #include "reg.h"
 #include "codedefs.h"
+#include "dfxpDefs.h"
+#include "mth.h"
+#include "pt_defs.h"
 
 #include "reg_linux.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -30,14 +34,22 @@
 #include <time.h>
 #include <string>
 #include <vector>
-#include <fstream>
-#include <sstream>
+#include <fcntl.h>
 #include <mutex>
+#include <semaphore.h>
 #include <sys/stat.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 
 namespace {
+
+/* A normal profile has about 50 short rows. Give legacy values and other
+ * entries ample room without letting a damaged file dictate allocations
+ * or the time spent holding StoreLock. */
+constexpr size_t kMaxStoreBytes = 1024 * 1024;
+constexpr size_t kMaxStoreRows = 4096;
+constexpr size_t kMaxStoreRowBytes = 16 * 1024; // includes trailing LF
 
 struct RegEntry {
 	std::wstring key;
@@ -47,36 +59,92 @@ struct RegEntry {
 std::wstring regFile()
 {
 	const char *env = getenv("FXSOUND_REG_FILE");
-	if (env != NULL)
+	if (env && *env)
 		return std::wstring(env, env + strlen(env));
 
 	std::string dir;
 	env = getenv("XDG_STATE_HOME");
-	if (env != NULL)
+	if (env && *env == '/')
 		dir = env;
 	else {
 		env = getenv("HOME");
-		dir = (env != NULL) ? env : ".";
+		dir = (env && *env) ? env : ".";
 		dir += "/.local/state";
 	}
 	return std::wstring(dir.begin(), dir.end()) + L"/saucefx/registry.txt";
 }
 
-bool readStore(const std::wstring &path, std::vector<RegEntry> *entries)
-{
-	std::ifstream in(std::string(path.begin(), path.end()));
-	entries->clear();
-	std::string line;
-	while (std::getline(in, line)) {
-		size_t tab = line.find('\t');
-		if (tab == std::string::npos)
-			continue;
-		std::string ukey = line.substr(0, tab);
-		std::string uval = line.substr(tab + 1);
-		entries->push_back({std::wstring(ukey.begin(), ukey.end()),
-		                    std::wstring(uval.begin(), uval.end())});
+/* Track replacements as well as edits, even when a replacement has exactly
+ * the same mtime and size. Permission changes also invalidate a cached read. */
+struct StoreIdentity {
+	std::string path;
+	struct stat info{};
+
+	bool matches(const std::string &sp, const struct stat &st) const
+	{
+		return !path.empty() && path == sp && info.st_dev == st.st_dev &&
+		       info.st_ino == st.st_ino && info.st_size == st.st_size &&
+		       info.st_mtim.tv_sec == st.st_mtim.tv_sec &&
+		       info.st_mtim.tv_nsec == st.st_mtim.tv_nsec &&
+		       info.st_ctim.tv_sec == st.st_ctim.tv_sec &&
+		       info.st_ctim.tv_nsec == st.st_ctim.tv_nsec;
 	}
-	return true;
+};
+
+enum class StoreRead { complete, retry, invalid };
+
+StoreRead readStore(const StoreIdentity &expected, std::vector<RegEntry> *entries)
+{
+	if (expected.info.st_size > static_cast<off_t>(kMaxStoreBytes))
+		return StoreRead::invalid;
+	/* A file can be replaced between lstat and open. Never wait for a FIFO
+	 * writer or accept a different descriptor as the cached file. */
+	int fd = open(expected.path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY);
+	if (fd < 0)
+		return StoreRead::retry;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !expected.matches(expected.path, st)) {
+		close(fd);
+		return StoreRead::retry;
+	}
+	FILE *in = fdopen(fd, "r");
+	if (!in) {
+		close(fd);
+		return StoreRead::retry;
+	}
+	/* Read only the validated size, even if another process keeps appending.
+	 * A one-byte probe checks EOF so a truncated prefix is never published. */
+	std::string text(static_cast<size_t>(st.st_size), '\0');
+	const bool complete = fread(text.data(), 1, text.size(), in) == text.size() &&
+	                      fgetc(in) == EOF && !ferror(in) && fstat(fd, &st) == 0 &&
+	                      expected.matches(expected.path, st);
+	if (fclose(in) != 0 || !complete)
+		return StoreRead::retry;
+
+	if (text.find('\0') != std::string::npos)
+		return StoreRead::invalid;
+	std::vector<RegEntry> parsed;
+	size_t rows = 0;
+	for (size_t at = 0; at < text.size();) {
+		const size_t end = std::min(text.find('\n', at), text.size());
+		const size_t len = end - at;
+		/* A missing final newline is valid, but its row must still fit
+		 * when normalized on the next save. */
+		if (len >= kMaxStoreRowBytes || ++rows > kMaxStoreRows)
+			return StoreRead::invalid;
+		const char *first = text.data() + at;
+		const auto *tab = static_cast<const char *>(memchr(first, '\t', len));
+		if (tab) {
+			parsed.push_back({std::wstring(first, tab), std::wstring(tab + 1, first + len)});
+		} else if (len != 0 && !(len == 1 && *first == '\r')) {
+			/* A missing delimiter can indicate corruption. Do not
+			 * discard an unrecognized row when saving other values. */
+			return StoreRead::invalid;
+		}
+		at = end + 1;
+	}
+	entries->swap(parsed);
+	return StoreRead::complete;
 }
 
 /* mkdir only creates one level, and $HOME/.local/state may not exist yet on
@@ -95,36 +163,65 @@ void mkdirs(const std::string &path)
 	}
 }
 
-bool writeStore(const std::wstring &path, const std::vector<RegEntry> &entries)
+bool writeStore(const std::string &path, const StoreIdentity &expected,
+                const std::vector<RegEntry> &entries, StoreIdentity *saved)
 {
-	std::string sp(path.begin(), path.end());
-	size_t slash = sp.find_last_of('/');
-	if (slash != std::string::npos) {
-		mkdirs(sp.substr(0, slash));
-	}
-
-	/* Write a sibling file and rename it over the real one. The rename is
-	 * atomic, so a reader (the DSP audio thread calls this via
-	 * eqUpdateFromRegistry()) sees either the old complete file or the new
-	 * complete file, never a truncated one. An in-place truncate/rewrite
-	 * used to let a concurrent read miss every band still to be written;
-	 * dfxpEqGetBandBoostCut_FromRegistry() treats a missing key as 0 dB and
-	 * then clobbers the live gains. */
-	std::string tmp = sp + ".tmp." + std::to_string((long)getpid());
-	std::ofstream out(tmp, std::ios::trunc);
-	if (!out.is_open())
+	/* Validate before creating the temporary file, including the bytes
+	 * introduced by framing each row. A file we save must be readable. */
+	if (entries.size() > kMaxStoreRows)
 		return false;
-	for (const RegEntry &e : entries) {
-		out << std::string(e.key.begin(), e.key.end()) << '\t'
-		    << std::string(e.value.begin(), e.value.end()) << '\n';
+	size_t size = 0;
+	for (const auto &entry : entries) {
+		if (entry.key.size() > kMaxStoreRowBytes - 2 ||
+		    entry.value.size() > kMaxStoreRowBytes - 2 - entry.key.size())
+			return false;
+		const size_t len = entry.key.size() + entry.value.size() + 2;
+		if (len > kMaxStoreBytes - size)
+			return false;
+		size += len;
 	}
-	out.flush();
-	bool written = out.good();
-	out.close();
-	if (!written || std::rename(tmp.c_str(), sp.c_str()) != 0) {
+	const size_t slash = path.find_last_of('/');
+	if (slash != std::string::npos)
+		mkdirs(path.substr(0, slash));
+
+	/* An exclusive sibling avoids truncating an existing file or blocking
+	 * on a stale FIFO. A rename exposes only a complete registry to readers. */
+	std::string tmp = path.substr(0, slash == std::string::npos ? 0 : slash + 1) + ".saucefx-XXXXXX";
+	int fd = mkostemp(tmp.data(), O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	FILE *out = fdopen(fd, "w");
+	if (!out) {
+		close(fd);
 		std::remove(tmp.c_str());
 		return false;
 	}
+	bool complete = true;
+	std::string line;
+	for (const auto &entry : entries) {
+		line.assign(entry.key.begin(), entry.key.end());
+		line += '\t';
+		line.append(entry.value.begin(), entry.value.end());
+		line += '\n';
+		if (fwrite(line.data(), 1, line.size(), out) != line.size()) {
+			complete = false;
+			break;
+		}
+	}
+	struct stat staged, current;
+	complete = complete && fflush(out) == 0 && !ferror(out) && fstat(fd, &staged) == 0;
+	/* If the store changed while preparing this write, retry with its new
+	 * contents. A recovered store may have settings the old one lacked. */
+	if (fclose(out) != 0 || !complete ||
+	    (lstat(path.c_str(), &current) == 0 ? !expected.matches(path, current) :
+	        (errno != ENOENT || !expected.path.empty())) ||
+	    std::rename(tmp.c_str(), path.c_str()) != 0) {
+		std::remove(tmp.c_str());
+		return false;
+	}
+	if (lstat(path.c_str(), &current) == 0 && current.st_dev == staged.st_dev &&
+	    current.st_ino == staged.st_ino)
+		*saved = {path, current};
 	return true;
 }
 
@@ -132,74 +229,96 @@ bool writeStore(const std::wstring &path, const std::vector<RegEntry> &entries)
  * the PipeWire audio thread, and each write is a read-modify-write of the
  * whole file. Serialize the store so those threads cannot lose each other's
  * updates. */
-std::mutex &storeMutex()
-{
-	static std::mutex mutex;
-	return mutex;
-}
+std::mutex g_store_mutex;
+
+/* Only the calling GUI thread defers its synchronous writes. A startup or
+ * RT notification can wake the flusher during preset application, so it too
+ * must wait for the outermost drain. Never hold StoreLock across DSP calls. */
+thread_local unsigned g_batch_depth = 0;
+unsigned g_open_batches = 0; // protected by StoreLock
 
 /* Test/diagnostic marker for the real-time audio thread. While set, every
- * storeMutex() acquisition is counted so the harness can assert that the RT
+ * StoreLock acquisition is counted so the harness can assert that the RT
  * callback never reaches the locked store path. Cheap (one TLS bool). */
 thread_local bool g_rt_thread = false;
 std::atomic<unsigned long long> g_rt_locked_entries{0};
 
 struct StoreLock {
 	std::lock_guard<std::mutex> guard;
-	StoreLock() : guard(storeMutex())
+	StoreLock() : guard(g_store_mutex)
 	{
 		if (g_rt_thread)
 			g_rt_locked_entries.fetch_add(1, std::memory_order_relaxed);
 	}
 };
 
+/* These objects must outlive the flusher's atexit callback. A function-local
+ * cache first constructed after registration is destroyed before that drain. */
 struct StoreCache {
+	StoreIdentity identity;
+	StoreIdentity rejected;
 	std::vector<RegEntry> entries;
-	bool valid = false;
-	std::string path;
-	struct timespec mtime{};
-	off_t size = 0;
 };
+StoreCache g_store;
+StoreIdentity g_mirror_identity;
 
-StoreCache &storeCache()
+/* All accesses to the parsed store and both identities hold StoreLock. */
+bool loadStore(const std::wstring &path)
 {
-	static StoreCache cache;
-	return cache;
-}
-
-/* Per-key registry reads happen on the audio thread inside the DSP's
- * processTimer (the EQ refresh re-reads about 33 keys at once), so a lookup
- * that re-parses the whole file also serializes the audio thread against
- * GUI-thread writes for far longer than the mutex itself needs. Cache the
- * parsed store and validate it against the file's mtime and size, so a
- * write from another process still invalidates it. */
-bool loadStore(const std::wstring &path, std::vector<RegEntry> **entries)
-{
-	StoreCache &cache = storeCache();
 	std::string sp(path.begin(), path.end());
 	struct stat st;
-	if (stat(sp.c_str(), &st) != 0) {
-		/* A missing file is an empty store; the next successful write
-		 * refreshes the identity. */
-		cache.valid = false;
-		cache.entries.clear();
-		*entries = &cache.entries;
+	if (lstat(sp.c_str(), &st) != 0) {
+		if (errno != ENOENT)
+			return false;
+		g_store.identity = {};
+		g_store.rejected = {};
+		g_store.entries.clear();
 		return true;
 	}
-	if (cache.valid && cache.path == sp &&
-	    st.st_mtim.tv_sec == cache.mtime.tv_sec &&
-	    st.st_mtim.tv_nsec == cache.mtime.tv_nsec &&
-	    st.st_size == cache.size) {
-		*entries = &cache.entries;
-		return true;
-	}
-	if (!readStore(path, &cache.entries))
+	if (!S_ISREG(st.st_mode))
 		return false;
-	cache.path = sp;
-	cache.mtime = st.st_mtim;
-	cache.size = st.st_size;
-	cache.valid = true;
-	*entries = &cache.entries;
+	if (g_store.identity.matches(sp, st))
+		return true;
+	if (g_store.rejected.matches(sp, st))
+		return false;
+	switch (readStore({sp, st}, &g_store.entries)) {
+	case StoreRead::retry:
+		// File replacement, permission errors and I/O failures can clear.
+		return false;
+	case StoreRead::invalid:
+		std::fprintf(stderr, "saucefx: preserving invalid or oversized registry %s\n", sp.c_str());
+		g_store.rejected = {std::move(sp), st};
+		return false;
+	case StoreRead::complete:
+		break;
+	}
+	g_store.rejected = {};
+	g_store.identity = {std::move(sp), st};
+	return true;
+}
+
+bool saveStore(const std::wstring &path)
+{
+	/* The entries have already been modified. Force a reload on failure. */
+	const auto expected = std::move(g_store.identity);
+	g_store.identity = {};
+	return writeStore(std::string(path.begin(), path.end()), expected,
+	                  g_store.entries, &g_store.identity);
+}
+
+/* Compare against the revalidated store, never just the in-memory controls:
+ * another process may have changed or replaced the file since the last edit. */
+bool putEntry(const std::wstring &key, const std::wstring &value)
+{
+	for (RegEntry &entry : g_store.entries) {
+		if (entry.key == key) {
+			if (entry.value == value)
+				return false;
+			entry.value = value;
+			return true;
+		}
+	}
+	g_store.entries.push_back({key, value});
 	return true;
 }
 
@@ -207,7 +326,7 @@ bool loadStore(const std::wstring &path, std::vector<RegEntry> **entries)
  * The audio callback and its try-locked timer body only read the handful of
  * keys in g_hot[] (2 per buffer, 32 in the EQ poll, 8 in communicate, plus
  * 4 write-only val* keys touched by preset apply). Serving them from a fixed
- * atomic table keeps storeMutex()/loadStore()/stat()/std::wstring allocation
+ * atomic table keeps StoreLock/loadStore()/stat()/std::wstring allocation
  * out of the real-time path. The mirror is keyed by the suffix after
  * LASTUSED_DFXP\, so a product-version bump does not invalidate it. */
 
@@ -222,75 +341,39 @@ constexpr int64_t kNegZeroState = INT64_MIN + 2; /* float2 "-0.00" */
 
 struct HotSlot {
 	const wchar_t *suffix;
-	std::atomic<int64_t> state;
+	std::atomic<int64_t> state[2];
 	const bool is_float2; /* format as %.2f (band keys) */
-	/* Phase 2: set when the RT thread updated this slot's mirror value but
-	 * has not yet persisted it to the store file. The flusher clears it,
-	 * then reads the slot's CURRENT state (never a stale RT-side copy). */
-	std::atomic<bool> dirty;
+	/* A pending value takes precedence over the saved value, even while a
+	 * refresh is publishing disk contents or a retry is still in flight. */
+	std::atomic<int64_t> pending{kAbsentState};
 
 	HotSlot(const wchar_t *s, bool float_key)
-		: suffix(s), state(kAbsentState), is_float2(float_key),
-		  dirty(false)
-	{
-	}
+		: suffix(s), state{kAbsentState, kAbsentState}, is_float2(float_key) {}
 };
 
-/* Multi-slot prime publication: odd while a prime is writing the table,
- * even when stable. An RT reader loads a slot between matching even values
- * so a cross-key snapshot is never mixed. Single-slot updates (upsertOne)
- * change only their own slot word and do not need the generation. */
-std::atomic<uint64_t> g_mirror_gen{0};
+/* A full refresh fills the inactive bank before publishing it. Readers
+ * can keep using the previous complete bank even if a refresh is preempted.
+ * All writers of the banked values are serialized by StoreLock. */
+std::atomic<unsigned> g_active_bank{0};
 
-/* File identity the mirror was last primed from. Guarded by storeMutex()
- * (every writer/reader of it holds StoreLock). Comparing the live file
- * against THIS identity, not against the parsed store cache's identity,
- * lets a sync/upsert detect an external edit even after a direct write
- * refreshed the cache identity. */
-struct MirrorIdentity {
-	bool valid = false;
-	std::string path;
-	dev_t dev = 0;
-	ino_t ino = 0;
-	struct timespec mtime{};
-	off_t size = 0;
-};
-
-MirrorIdentity g_mirror_identity;
-
-bool statMatchesIdentity(const std::string &sp, const struct stat &st,
-			 const MirrorIdentity &id)
-{
-	return id.valid && id.path == sp && id.dev == st.st_dev &&
-	       id.ino == st.st_ino &&
-	       id.mtime.tv_sec == st.st_mtim.tv_sec &&
-	       id.mtime.tv_nsec == st.st_mtim.tv_nsec &&
-	       id.size == st.st_size;
-}
-
-/* Caller holds storeMutex(). */
-void recordMirrorIdentityLocked(const std::wstring &path)
-{
-	std::string sp(path.begin(), path.end());
-	struct stat st;
-	MirrorIdentity &id = g_mirror_identity;
-	if (stat(sp.c_str(), &st) != 0) {
-		id.valid = false;
-		return;
-	}
-	id.valid = true;
-	id.path = sp;
-	id.dev = st.st_dev;
-	id.ino = st.st_ino;
-	id.mtime = st.st_mtim;
-	id.size = st.st_size;
-}
+// Retain parsed values of noncanonical controls alongside their banks.
+// The public string API still returns the exact original spelling.
+constexpr int kTunedTrack = 1;
+constexpr int kEqOn = 2;
+constexpr int kFirstBand = 3;
+constexpr int kNumBands = 31;
+std::atomic<int> g_parsed_track[2]{};
+std::atomic<int> g_parsed_eq_on[2]{};
+std::atomic<float> g_parsed_band[kNumBands][2]{};
+static_assert(std::atomic<int>::is_always_lock_free &&
+              std::atomic<float>::is_always_lock_free &&
+              std::atomic<int64_t>::is_always_lock_free);
 
 HotSlot g_hot[] = {
 	{L"byAll", false},
-	{L"dfxTunedTrackPlaying", false},
-	{L"EQ\\on", false},
-	{L"EQ\\Band1", true},
+	{DFXP_REGISTRY_DFX_TUNED_TRACK_PLAYING_WIDE, false}, // kTunedTrack
+	{L"EQ\\on", false}, // kEqOn
+	{L"EQ\\Band1", true}, // kFirstBand
 	{L"EQ\\Band2", true},
 	{L"EQ\\Band3", true},
 	{L"EQ\\Band4", true},
@@ -448,7 +531,7 @@ bool parseFloat2Value(const wchar_t *s, int64_t *out)
 		return true;
 	}
 	double hundredths = v * 100.0;
-	if (hundredths > 9e15 || hundredths < -9e15)
+	if (!std::isfinite(hundredths) || hundredths > 9e15 || hundredths < -9e15)
 		return false;
 	int64_t raw = (int64_t)llround(hundredths);
 	/* Verify the round-trip: non-canonical input (e.g. "3.505", "3.5")
@@ -469,102 +552,130 @@ bool parseHotValue(int idx, const wchar_t *value, int64_t *raw)
 	return parseIntegerValue(value, raw);
 }
 
-void slotStoreState(int idx, int64_t state)
-{
-	g_hot[idx].state.store(state, std::memory_order_release);
-}
-
-void slotStoreValue(int idx, const wchar_t *value)
+void slotStoreValue(int idx, const wchar_t *value, unsigned bank)
 {
 	int64_t raw = 0;
 	int64_t state = parseHotValue(idx, value, &raw) ? raw : kInvalidState;
-	slotStoreState(idx, state);
-}
-
-/* Caller holds storeMutex(). first=true resets every slot before loading;
- * otherwise only keys present in the store are updated and missing hot keys
- * are cleared afterwards, so a resync never exposes a transient absence for
- * a key that still exists. */
-void primeHotMirrorLocked(const std::vector<RegEntry> &entries, bool first)
-{
-	/* Mark the table in flux (odd generation) while slot words are
-	 * published one by one, so an RT reader sees either the whole old
-	 * table or the whole new one, not a cross-key mix. */
-	g_mirror_gen.fetch_add(1, std::memory_order_acq_rel);
-	std::atomic_thread_fence(std::memory_order_seq_cst);
-
-	bool seen[kHotKeyCount];
-	for (int i = 0; i < kHotKeyCount; ++i)
-		seen[i] = false;
-	if (first) {
-		for (int i = 0; i < kHotKeyCount; ++i)
-			slotStoreState(i, kAbsentState);
-	}
-	for (const RegEntry &e : entries) {
-		/* The DSP hot keys all live under HKCU (root 4); entries are
-		 * stored as "root|full\\path", so filter on the root prefix. */
-		if (e.key.size() < 2 || e.key.compare(0, 2, L"4|") != 0)
-			continue;
-		int idx = matchHotKey(e.key.c_str());
-		if (idx < 0)
-			continue;
-		seen[idx] = true;
-		/* A deferred RT write newer than the file must not be rolled
-		 * back by a prime; its dirty flag keeps it pending. */
-		if (g_hot[idx].dirty.load(std::memory_order_acquire))
-			continue;
-		slotStoreValue(idx, e.value.c_str());
-	}
-	if (!first) {
-		for (int i = 0; i < kHotKeyCount; ++i) {
-			if (!seen[i] && !g_hot[i].dirty.load(std::memory_order_acquire))
-				slotStoreState(i, kAbsentState);
+	const bool is_band = idx >= kFirstBand && idx < kFirstBand + kNumBands;
+	if (state == kInvalidState && (idx == kTunedTrack || idx == kEqOn || is_band)) {
+		// Match the fixed-size buffers, parsers and defaults used by
+		// dfxp_SessionReadIntegerValue and the legacy EQ registry readers.
+		wchar_t text[DFXP_REGISTRY_BUFFER_LENGTH];
+		const size_t n = wcsnlen(value, DFXP_REGISTRY_BUFFER_LENGTH - 1);
+		wmemcpy(text, value, n);
+		text[n] = 0;
+		if (is_band) {
+			float gain;
+			if (swscanf(text, L"%g\n", &gain) != 1 || !std::isfinite(gain))
+				gain = 0;
+			g_parsed_band[idx - kFirstBand][bank].store(gain, std::memory_order_release);
+		} else {
+			int valid = 0;
+			const int fallback = idx == kEqOn ? 1 : 0;
+			const int parsed = mthIsLong_Wide(text, &valid) == OKAY && valid ? _wtoi(text) : fallback;
+			auto &slot = idx == kEqOn ? g_parsed_eq_on : g_parsed_track;
+			slot[bank].store(parsed, std::memory_order_release);
 		}
 	}
+	g_hot[idx].state[bank].store(state, std::memory_order_release);
+}
 
-	std::atomic_thread_fence(std::memory_order_seq_cst);
-	g_mirror_gen.fetch_add(1, std::memory_order_release);
-	/* Remember the file identity these slots were built from. */
-	recordMirrorIdentityLocked(regFile());
+struct LiveState {
+	int64_t value;
+	unsigned bank; // only needed for a noncanonical saved value
+};
+
+LiveState liveState(int idx)
+{
+	const auto &slot = g_hot[idx];
+	const auto pending = slot.pending.load(std::memory_order_acquire);
+	if (pending != kAbsentState)
+		return {pending, 0};
+	const auto bank = g_active_bank.load(std::memory_order_acquire);
+	return {slot.state[bank].load(std::memory_order_acquire), bank};
+}
+
+int liveInteger(int idx, const std::atomic<int> parsed[2], int fallback)
+{
+	const auto [state, bank] = liveState(idx);
+	if (state == kInvalidState)
+		return parsed[bank].load(std::memory_order_acquire);
+	return state == kAbsentState ? fallback : static_cast<int>(state);
+}
+
+/* Pending controls are separate from the disk snapshot so even an RT edit
+ * made during the refresh remains visible. */
+void primeHotMirrorLocked()
+{
+	const unsigned next = 1 - g_active_bank.load(std::memory_order_relaxed);
+	bool seen[kHotKeyCount]{};
+	for (const auto &entry : g_store.entries) {
+		if (entry.key.compare(0, 2, L"4|") != 0)
+			continue;
+		int idx = matchHotKey(entry.key.c_str());
+		if (idx >= 0) {
+			seen[idx] = true;
+			slotStoreValue(idx, entry.value.c_str(), next);
+		}
+	}
+	for (int i = 0; i < kHotKeyCount; ++i)
+		if (!seen[i])
+			g_hot[i].state[next].store(kAbsentState, std::memory_order_release);
+	g_active_bank.store(next, std::memory_order_release);
+	g_mirror_identity = g_store.identity;
 }
 
 std::atomic<bool> g_mirror_primed{false};
 
-/* --- Deferred RT writes + flusher -------------------------------------
- * A real-time thread that writes a hot key updates the slot's mirror value
- * immediately (so the next RT read sees it) and sets slot.dirty instead of
- * taking storeMutex()/rewriting the file. A shim-owned non-RT flusher
- * thread drains every dirty slot into ONE loadStore+writeStore+rename
- * under storeMutex(), reading each slot's CURRENT state so concurrent GUI
- * writes converge last-writer-wins and whole-file rewrites coalesce.
- *
- * Lock protocol:
- *  - RT writer: state.store(release); dirty.store(true, release);
- *    g_flush_requested.exchange(true, release); cv.notify_one (only when the
- *    flag changed false->true, so a preset burst wakes the flusher once).
- *  - Flusher: dirty.exchange(false, acq_rel); state.load(acquire). If the
- *    RT writer stores a newer value between the exchange and the load, the
- *    newer value is persisted (and its dirty flag stays set for a harmless
- *    extra write); if it stores after the load, its dirty flag is set and
- *    the next drain persists it. No update is lost and no stale copy can
- *    overwrite a newer mirror value.
- *  - Notification uses a condition variable the RT thread never locks
- *    (std::condition_variable::notify_one is legal without the mutex); a
- *    lost wakeup is bounded by the flusher's short timed wait.
- *  - g_flush_mtx serializes drains between the flusher and regShimFlush().
- */
-std::mutex g_flush_mtx;
+/* Canonical DSP controls can run entirely from memory when the store is
+ * unavailable. On recovery the writer merges them with the newly read file. */
+constexpr wchar_t kHotPrefix[] = L"4|SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
 std::mutex g_flusher_mtx;
 std::condition_variable g_flusher_cv;
 std::thread g_flusher_thread;
-bool g_flusher_started = false;
+std::mutex g_flusher_lifecycle;
 std::atomic<bool> g_flusher_stop{false};
-std::atomic<bool> g_flush_requested{false};
+std::atomic<bool> g_retrying{false};
+
+/* The audio callback cannot take the worker's mutex. A condition variable
+ * alone can lose a notification between the last check and entering wait.
+ * A semaphore retains the notification across that gap, so a clean store
+ * can sleep indefinitely. At most one token is outstanding across restarts. */
+struct FlushSignal {
+	sem_t token;
+	const bool initialized = sem_init(&token, 0, 0) == 0;
+	std::atomic<bool> posted{false};
+
+	~FlushSignal()
+	{
+		if (initialized)
+			sem_destroy(&token);
+	}
+
+	void post()
+	{
+		if (initialized && !posted.exchange(true, std::memory_order_acq_rel))
+			sem_post(&token);
+	}
+
+	void wait()
+	{
+		if (!initialized) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			return;
+		}
+		while (sem_wait(&token) < 0 && errno == EINTR) {}
+		// Acquire edits coalesced after sem_post, including those made
+		// between consuming the token and clearing the posted flag.
+		posted.exchange(false, std::memory_order_acq_rel);
+	}
+};
+FlushSignal g_flush_signal;
 
 bool anyHotDirty()
 {
 	for (int i = 0; i < kHotKeyCount; ++i) {
-		if (g_hot[i].dirty.load(std::memory_order_acquire))
+		if (g_hot[i].pending.load(std::memory_order_acquire) != kAbsentState)
 			return true;
 	}
 	return false;
@@ -573,166 +684,130 @@ bool anyHotDirty()
 /* RT-safe: no lock, no allocation (caller already parsed the value). */
 void deferHotWrite(int idx, int64_t raw)
 {
-	HotSlot &slot = g_hot[idx];
-	slot.state.store(raw, std::memory_order_release);
-	slot.dirty.store(true, std::memory_order_release);
-	if (!g_flush_requested.exchange(true, std::memory_order_acq_rel))
-		g_flusher_cv.notify_one();
+	g_hot[idx].pending.store(raw, std::memory_order_release);
+	g_flush_signal.post();
 }
 
-void drainDeferredWrites()
+bool drainDeferredWrites(bool background = false)
 {
-	std::lock_guard<std::mutex> drain_lock(g_flush_mtx);
-	struct PendingWrite {
-		int idx;
-		int64_t state;
-	};
-	PendingWrite pending[kHotKeyCount];
-	int count = 0;
-	for (int i = 0; i < kHotKeyCount; ++i) {
-		if (!g_hot[i].dirty.exchange(false, std::memory_order_acq_rel))
-			continue;
-		int64_t state = g_hot[i].state.load(std::memory_order_acquire);
-		/* Canonical values only; an invalid/absent slot has no
-		 * canonical file representation (RT writes only canonical). */
-		if (state == kInvalidState || state == kAbsentState)
-			continue;
-		pending[count].idx = i;
-		pending[count].state = state;
-		++count;
-	}
-	if (count == 0)
-		return;
-
+	if (!anyHotDirty())
+		return true;
+	/* Serialize the snapshot with GUI writes and other drains. RT writers
+	 * can keep replacing a pending value throughout the disk operation. */
 	StoreLock lock;
-	std::wstring path = regFile();
-	std::string sp(path.begin(), path.end());
-	std::vector<RegEntry> *entries = NULL;
-	if (!loadStore(path, &entries) || entries == NULL) {
-		/* The drain already cleared the dirty flags; re-arm them so a
-		 * transient store read failure cannot drop deferred writes
-		 * (same recovery as the writeStore failure path below). */
-		for (int i = 0; i < count; ++i)
-			g_hot[pending[i].idx].dirty.store(true,
-				std::memory_order_release);
-		g_flush_requested.store(true, std::memory_order_release);
-		return;
+	if ((background && g_open_batches) || !anyHotDirty())
+		return true;
+	// Mark failures before releasing StoreLock so a successful GUI save
+	// cannot race past the worker's transition into its retry wait.
+	auto failed = [background] {
+		if (background)
+			g_retrying.store(true, std::memory_order_release);
+		return false;
+	};
+	const auto path = regFile();
+	if (!loadStore(path))
+		return failed();
+	const bool changed = !g_mirror_identity.matches(g_store.identity.path,
+		g_store.identity.info);
+	bool modified = false;
+	int64_t pending[kHotKeyCount];
+	for (int i = 0; i < kHotKeyCount; ++i) {
+		pending[i] = g_hot[i].pending.load(std::memory_order_acquire);
+		if (pending[i] == kAbsentState)
+			continue;
+		wchar_t value[48];
+		formatHotValue(pending[i], g_hot[i].is_float2, value, 48);
+		modified |= putEntry(std::wstring(kHotPrefix) + g_hot[i].suffix, value);
 	}
-
-	bool mirror_stale = false;
-	if (g_mirror_primed.load(std::memory_order_relaxed)) {
-		struct stat st_before;
-		mirror_stale = stat(sp.c_str(), &st_before) != 0 ||
-			       !statMatchesIdentity(sp, st_before, g_mirror_identity);
+	if (modified && !saveStore(path))
+		return failed();
+	/* Recovery may have brought back a different registry. Refresh its
+	 * other controls too, without overwriting newer in-memory edits. */
+	if (changed)
+		primeHotMirrorLocked();
+	else
+		g_mirror_identity = g_store.identity;
+	for (int i = 0; i < kHotKeyCount; ++i) {
+		if (pending[i] == kAbsentState)
+			continue;
+		const unsigned bank = g_active_bank.load(std::memory_order_relaxed);
+		g_hot[i].state[bank].store(pending[i], std::memory_order_release);
+		/* Only retire the exact value that reached disk. A newer write
+		 * remains visible and will be included in the next drain. */
+		g_hot[i].pending.compare_exchange_strong(pending[i], kAbsentState,
+			std::memory_order_acq_rel);
 	}
-
-	/* The DSP's hot keys live under this exact path; update in place if
-	 * present, append otherwise. One file rewrite for the whole batch. */
-	static const wchar_t kHotPrefix[] =
-		L"4|SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
-	for (int i = 0; i < count; ++i) {
-		int idx = pending[i].idx;
-		wchar_t value_buf[48];
-		formatHotValue(pending[i].state, g_hot[idx].is_float2,
-			       value_buf, sizeof(value_buf) / sizeof(value_buf[0]));
-		std::wstring full = std::wstring(kHotPrefix) + g_hot[idx].suffix;
-		std::wstring value = value_buf;
-		bool found = false;
-		for (RegEntry &e : *entries) {
-			if (e.key == full) {
-				e.value = value;
-				found = true;
-				break;
-			}
-		}
-		if (!found)
-			entries->push_back({full, value});
+	if (!background && g_retrying.load(std::memory_order_acquire)) {
+		// A synchronous control edit has already recovered the store.
+		// Let the next audio edit wake the worker immediately.
+		std::lock_guard<std::mutex> lk(g_flusher_mtx);
+		g_retrying.store(false, std::memory_order_release);
+		g_flusher_cv.notify_one();
 	}
-
-	if (!writeStore(path, *entries)) {
-		storeCache().valid = false;
-		for (int i = 0; i < count; ++i)
-			g_hot[pending[i].idx].dirty.store(true,
-				std::memory_order_release);
-		g_flush_requested.store(true, std::memory_order_release);
-		return;
-	}
-	struct stat st;
-	if (stat(sp.c_str(), &st) == 0) {
-		StoreCache &cache = storeCache();
-		cache.path = sp;
-		cache.mtime = st.st_mtim;
-		cache.size = st.st_size;
-		cache.valid = true;
-	} else {
-		storeCache().valid = false;
-	}
-	/* Keep the mirror's file identity in step only when the file matched
-	 * it before the write. If the file had changed externally, leave the
-	 * identity stale so the next non-RT sync/upsert re-primes the table
-	 * from the merged store (external edits plus these deferred values). */
-	if (!mirror_stale)
-		recordMirrorIdentityLocked(path);
+	return true;
 }
 
 void flusherThreadMain()
 {
-	for (;;) {
-		drainDeferredWrites();
-		std::unique_lock<std::mutex> lk(g_flusher_mtx);
-		g_flush_requested.store(false, std::memory_order_release);
-		if (g_flusher_stop.load(std::memory_order_acquire))
-			return;
-		if (anyHotDirty())
-			continue;
-		g_flusher_cv.wait_for(lk, std::chrono::milliseconds(20), [] {
-			return g_flusher_stop.load(std::memory_order_acquire) ||
-			       g_flush_requested.load(std::memory_order_acquire);
-		});
+	constexpr auto first_retry = std::chrono::milliseconds(500);
+	constexpr auto max_retry = std::chrono::milliseconds(30000);
+	auto delay = first_retry;
+	while (!g_flusher_stop.load(std::memory_order_acquire)) {
+		if (drainDeferredWrites(true)) {
+			g_retrying.store(false, std::memory_order_release);
+			delay = first_retry;
+			g_flush_signal.wait();
+		} else {
+			// A sustained outage should not wake twice per second all day.
+			// RT edits coalesce while waiting. Quit and GUI recovery wake us.
+			std::unique_lock<std::mutex> lk(g_flusher_mtx);
+			const bool reset = g_flusher_cv.wait_for(lk, delay, [] {
+				return g_flusher_stop.load(std::memory_order_acquire) ||
+				       !g_retrying.load(std::memory_order_acquire);
+			});
+			delay = reset ? first_retry : std::min(delay * 2, max_retry);
+		}
 	}
 }
 
 void flushAndJoinFlusher()
 {
-	bool join = false;
-	{
-		std::lock_guard<std::mutex> lk(g_flusher_mtx);
-		if (g_flusher_started) {
+	/* Serialize stop and restart without holding the worker's wait mutex
+	 * across the join. The exit callback may follow an explicit shutdown. */
+	std::lock_guard<std::mutex> lifecycle(g_flusher_lifecycle);
+	if (g_flusher_thread.joinable()) {
+		{
+			std::lock_guard<std::mutex> lk(g_flusher_mtx);
 			g_flusher_stop.store(true, std::memory_order_release);
-			g_flusher_cv.notify_all();
-			join = true;
+			g_flush_signal.post();
+			g_flusher_cv.notify_one();
 		}
-	}
-	/* Join WITHOUT holding g_flusher_mtx: the flusher takes that same mutex
-	 * between drains, so joining under it would deadlock at shutdown. */
-	if (join && g_flusher_thread.joinable())
 		g_flusher_thread.join();
-	if (join) {
-		std::lock_guard<std::mutex> lk(g_flusher_mtx);
-		g_flusher_started = false;
-		g_flusher_stop.store(false, std::memory_order_release);
 	}
-	/* Final drain on this (non-RT) thread so shutdown is durable even for
-	 * a write that raced the worker's join. */
+	/* RT edits can be pending even if no worker could start. */
 	drainDeferredWrites();
 }
 
 void ensureFlusherStarted()
 {
-	std::lock_guard<std::mutex> lk(g_flusher_mtx);
-	if (g_flusher_started)
+	std::lock_guard<std::mutex> lifecycle(g_flusher_lifecycle);
+	if (g_flusher_thread.joinable())
 		return;
 	static bool atexit_registered = false;
 	if (!atexit_registered) {
 		/* A joinable std::thread static would std::terminate at exit;
 		 * stop and drain the flusher before static destruction. */
-		std::atexit(flushAndJoinFlusher);
+		if (std::atexit(flushAndJoinFlusher) != 0)
+			return;
 		atexit_registered = true;
 	}
 	g_flusher_stop.store(false, std::memory_order_release);
-	g_flush_requested.store(false, std::memory_order_release);
-	g_flusher_thread = std::thread(flusherThreadMain);
-	g_flusher_started = true;
+	try {
+		g_flusher_thread = std::thread(flusherThreadMain);
+	} catch (const std::system_error &) {
+		/* Keep the mirror live and retry on the next non-RT start.
+		 * GUI saves and shutdown can drain edits synchronously. */
+	}
 }
 
 void ensureMirrorPrimed()
@@ -743,96 +818,75 @@ void ensureMirrorPrimed()
 	StoreLock lock;
 	if (g_mirror_primed.load(std::memory_order_relaxed))
 		return;
-	std::vector<RegEntry> *entries = NULL;
-	if (!loadStore(regFile(), &entries) || entries == NULL)
-		return;
-	primeHotMirrorLocked(*entries, true);
+	/* If startup cannot read the store, the empty mirror still lets the
+	 * audio thread run without file I/O. A later sync can retry the read. */
+	if (loadStore(regFile()))
+		primeHotMirrorLocked();
 	g_mirror_primed.store(true, std::memory_order_release);
 }
 
 int upsertOne(int root, const std::wstring &key, const std::wstring &value)
 {
+	const auto tag = std::to_wstring(root) + L"|";
+	if (key.size() > kMaxStoreRowBytes - 2 - tag.size() ||
+	    value.size() > kMaxStoreRowBytes - 2 - tag.size() - key.size())
+		return NOT_OKAY;
+	const std::wstring full = tag + key;
+	/* Preserve original file bytes while rejecting new strings whose
+	 * narrowed forms could split or invalidate a row. */
+	const auto disallowed = [](wchar_t ch) {
+		const auto byte = static_cast<char>(ch);
+		return byte == '\0' || byte == '\n';
+	};
+	if (std::any_of(key.begin(), key.end(), [&](wchar_t ch) {
+		    return disallowed(ch) || static_cast<char>(ch) == '\t';
+	    }) || std::any_of(value.begin(), value.end(), disallowed))
+		return NOT_OKAY;
+	const int idx = root == REG_CURRENT_USER ? matchHotKey(key.c_str()) : -1;
+	int64_t raw = 0;
+	if (!g_rt_thread && !g_batch_depth)
+		ensureMirrorPrimed();
+	/* Publish canonical GUI controls immediately and attempt a synchronous
+	 * save. Failure leaves the latest value queued for the background retry.
+	 * Unknown keys and noncanonical strings still report storage errors. */
+	if (!g_rt_thread && idx >= 0 && full == std::wstring(kHotPrefix) + g_hot[idx].suffix &&
+	    parseHotValue(idx, value.c_str(), &raw)) {
+		g_hot[idx].pending.store(raw, std::memory_order_release);
+		if (!g_batch_depth && !drainDeferredWrites())
+			g_flush_signal.post();
+		return OKAY;
+	}
 	StoreLock lock;
-	std::wstring path = regFile();
-	std::string sp(path.begin(), path.end());
-	std::vector<RegEntry> *entries;
-	if (!loadStore(path, &entries))
+	const auto path = regFile();
+	if (!loadStore(path))
+		return NOT_OKAY;
+	const bool refresh = !g_mirror_primed.load(std::memory_order_relaxed) ||
+		!g_mirror_identity.matches(g_store.identity.path, g_store.identity.info);
+	if (putEntry(full, value) && !saveStore(path))
 		return NOT_OKAY;
 
-	/* Did the file change outside the mirror since it was last primed?
-	 * Checked after loadStore() so a reloaded file is compared fairly. */
-	bool mirror_stale = false;
-	if (g_mirror_primed.load(std::memory_order_relaxed)) {
-		struct stat st_before;
-		mirror_stale = stat(sp.c_str(), &st_before) != 0 ||
-			       !statMatchesIdentity(sp, st_before, g_mirror_identity);
-	}
-
-	std::wstring full = std::to_wstring(root) + L"|" + key;
-	bool found = false;
-	for (RegEntry &e : *entries) {
-		if (e.key == full) {
-			e.value = value;
-			found = true;
-			break;
-		}
-	}
-	if (!found)
-		entries->push_back({full, value});
-	if (!writeStore(path, *entries)) {
-		/* The cache now differs from the file; force a reload. */
-		storeCache().valid = false;
-		return NOT_OKAY;
-	}
-	/* The file now holds exactly the cache content; refresh the stat
-	 * identity so subsequent lookups keep hitting the cache. */
-	struct stat st;
-	if (stat(sp.c_str(), &st) == 0) {
-		StoreCache &cache = storeCache();
-		cache.path = sp;
-		cache.mtime = st.st_mtim;
-		cache.size = st.st_size;
-		cache.valid = true;
-	} else {
-		storeCache().valid = false;
-	}
-
-	/* Write-through: a GUI/preset write becomes visible to the RT reader
-	 * immediately. When the file was unchanged under the mirror, only the
-	 * written key's slot needs updating; the other slots are refreshed by
-	 * the non-RT sync hook (fxpw setters) and start-up prime. first=true
-	 * builds the table for the first time. If the file HAD changed
-	 * externally, updating only our slot would strand the other keys'
-	 * edits forever (the cache identity was just refreshed, so later
-	 * syncs would short-circuit), so re-prime the whole table instead. */
-	bool first = !g_mirror_primed.load(std::memory_order_relaxed);
-	if (first) {
-		primeHotMirrorLocked(*entries, true);
+	if (refresh) {
+		primeHotMirrorLocked();
 		g_mirror_primed.store(true, std::memory_order_release);
-	} else if (mirror_stale) {
-		primeHotMirrorLocked(*entries, false);
 	} else {
-		if (root == REG_CURRENT_USER) {
-			int idx = matchHotKey(full.c_str());
-			if (idx >= 0)
-				slotStoreValue(idx, value.c_str());
-		}
-		/* Our own write advanced the file identity; keep the mirror's
-		 * identity in step so later syncs still short-circuit. */
-		recordMirrorIdentityLocked(path);
+		if (idx >= 0)
+			slotStoreValue(idx, value.c_str(), g_active_bank.load(std::memory_order_relaxed));
+		g_mirror_identity = g_store.identity;
 	}
+	/* The published GUI value supersedes a still-pending older value. */
+	if (idx >= 0)
+		g_hot[idx].pending.store(kAbsentState, std::memory_order_release);
 	return OKAY;
 }
 
 bool lookup(int root, const std::wstring &key, std::wstring *value)
 {
 	StoreLock lock;
-	std::vector<RegEntry> *entries;
-	if (!loadStore(regFile(), &entries))
+	if (!loadStore(regFile()))
 		return false;
 
 	std::wstring full = std::to_wstring(root) + L"|" + key;
-	for (const RegEntry &e : *entries) {
+	for (const RegEntry &e : g_store.entries) {
 		if (e.key == full) {
 			*value = e.value;
 			return true;
@@ -843,6 +897,30 @@ bool lookup(int root, const std::wstring &key, std::wstring *value)
 
 } /* namespace */
 
+extern "C" void regShimBeginWriteBatch(void)
+{
+	if (!g_batch_depth) {
+		regShimSyncHotMirror();
+		if (!g_mirror_primed.load(std::memory_order_acquire))
+			ensureMirrorPrimed();
+		StoreLock lock;
+		++g_open_batches;
+	}
+	++g_batch_depth;
+}
+
+extern "C" void regShimEndWriteBatch(void)
+{
+	if (!g_batch_depth || --g_batch_depth)
+		return;
+	{
+		StoreLock lock;
+		--g_open_batches;
+	}
+	if (!drainDeferredWrites())
+		g_flush_signal.post();
+}
+
 /* regWithoutKeyname.cpp */
 
 int PT_DECLSPEC regCreateKey_Wide(int root, wchar_t *wcp_key_path, wchar_t *wcp_value)
@@ -851,7 +929,7 @@ int PT_DECLSPEC regCreateKey_Wide(int root, wchar_t *wcp_key_path, wchar_t *wcp_
 		return NOT_OKAY;
 	/* Phase 2: on the RT audio thread, a write to a primed hot key updates
 	 * the mirror slot atomically and marks it dirty for the non-RT flusher
-	 * -- no storeMutex(), no file I/O, no allocation. The next RT read sees
+	 * -- no StoreLock, no file I/O, no allocation. The next RT read sees
 	 * the new value immediately. Non-canonical values (never produced by
 	 * the DSP) and non-hot keys keep the synchronous locked path so exact
 	 * strings and unknown keys stay correct. */
@@ -866,6 +944,9 @@ int PT_DECLSPEC regCreateKey_Wide(int root, wchar_t *wcp_key_path, wchar_t *wcp_
 			}
 		}
 	}
+	if (wcsnlen(wcp_key_path, kMaxStoreRowBytes) == kMaxStoreRowBytes ||
+	    (wcp_value && wcsnlen(wcp_value, kMaxStoreRowBytes) == kMaxStoreRowBytes))
+		return NOT_OKAY;
 	return upsertOne(root, std::wstring(wcp_key_path), wcp_value ? std::wstring(wcp_value) : L"");
 }
 
@@ -889,49 +970,26 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 	if (idx >= 0 && root != REG_CURRENT_USER)
 		idx = -1;
 	if (idx >= 0) {
-		HotSlot &slot = g_hot[idx];
-		/* Seqlock read: a slot word is individually atomic, and the
-		 * generation check around it rejects a cross-key torn snapshot
-		 * while a multi-slot prime is in flight. Bounded retries: a
-		 * writer preempted/stopped mid-prime leaves the generation odd,
-		 * and the RT thread must never spin forever; on exhaustion fall
-		 * through to the locked lookup (correctness over lock-freeness). */
-		constexpr int kMirrorSpinRetries = 16;
-		int64_t state = kInvalidState;
-		bool stable = false;
-		for (int attempt = 0; attempt < kMirrorSpinRetries; ++attempt) {
-			uint64_t gen = g_mirror_gen.load(std::memory_order_acquire);
-			if (gen & 1)
-				continue;
-			state = slot.state.load(std::memory_order_acquire);
-			std::atomic_thread_fence(std::memory_order_acquire);
-			if (g_mirror_gen.load(std::memory_order_acquire) == gen) {
-				stable = true;
-				break;
+		const auto state = liveState(idx).value;
+		if (state == kAbsentState)
+			return OKAY;
+		if (state != kInvalidState) {
+			wchar_t buf[64];
+			formatHotValue(state, g_hot[idx].is_float2,
+				       buf, sizeof(buf) / sizeof(buf[0]));
+			*ip_value_exists = TRUE;
+			if (wcp_value != NULL && ul_value_buffer_length > 0) {
+				unsigned long n = ul_value_buffer_length - 1;
+				size_t len = wcslen(buf);
+				if (n > len)
+					n = (unsigned long)len;
+				wmemcpy(wcp_value, buf, n);
+				wcp_value[n] = 0;
 			}
+			return OKAY;
 		}
-		if (stable) {
-			if (state == kAbsentState)
-				return OKAY;
-			if (state != kInvalidState) {
-				wchar_t buf[64];
-				formatHotValue(state, slot.is_float2,
-					       buf, sizeof(buf) / sizeof(buf[0]));
-				*ip_value_exists = TRUE;
-				if (wcp_value != NULL && ul_value_buffer_length > 0) {
-					unsigned long n = ul_value_buffer_length - 1;
-					size_t len = wcslen(buf);
-					if (n > len)
-						n = (unsigned long)len;
-					wmemcpy(wcp_value, buf, n);
-					wcp_value[n] = 0;
-				}
-				return OKAY;
-			}
-			/* Non-canonical external value: fall through to locked
-			 * lookup so the caller receives the exact stored string. */
-		}
-		/* Spin exhausted (prime stuck in flight): locked fallback. */
+		/* Non-canonical external value: fall through to locked
+		 * lookup so the caller receives the exact stored string. */
 	}
 
 	std::wstring value;
@@ -951,6 +1009,32 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 
 /* --- Shim hooks (reg_linux.h) ------------------------------------------ */
 
+extern "C" int regShimTunedTrackPlaying(void)
+{
+	return liveInteger(kTunedTrack, g_parsed_track, 0);
+}
+
+extern "C" int regShimEqOn(void)
+{
+	return liveInteger(kEqOn, g_parsed_eq_on, 1);
+}
+
+extern "C" float regShimEqBand(int band, float current)
+{
+	if (band < 1 || band > kNumBands)
+		return 0;
+	const auto [state, bank] = liveState(kFirstBand + band - 1);
+	if (state == kInvalidState)
+		return g_parsed_band[band - 1][bank].load(std::memory_order_acquire);
+	// Compare the same way as "%.2f", including "-0.00". Promoting the
+	// float before multiplication keeps ties at half a hundredth exact.
+	const auto hundredths = state == kAbsentState || state == kNegZeroState ? 0 : state;
+	if (std::nearbyint(static_cast<double>(current) * 100) == hundredths &&
+	    (hundredths != 0 || std::signbit(current) == (state == kNegZeroState)))
+		return current;
+	return state == kNegZeroState ? -0.0f : static_cast<float>(hundredths / 100.0);
+}
+
 extern "C" void regShimPrimeHotMirror(void)
 {
 	ensureMirrorPrimed();
@@ -958,28 +1042,22 @@ extern "C" void regShimPrimeHotMirror(void)
 
 extern "C" void regShimSyncHotMirror(void)
 {
+	// The outer batch already refreshed the mirror. A per-control sync
+	// here would write each intermediate state of a session to disk.
+	if (g_batch_depth)
+		return;
 	ensureFlusherStarted();
-	/* Flush any deferred RT write first: it is newer than the file, and the
-	 * re-prime below must see it already merged (otherwise the old file
-	 * value would be loaded over the pending mirror value). */
-	drainDeferredWrites();
+	/* A failed drain leaves the pending controls live. Avoid refreshing
+	 * from disk until we can merge them successfully. */
+	if (!drainDeferredWrites())
+		return;
 	StoreLock lock;
-	std::wstring path = regFile();
-	std::string sp(path.begin(), path.end());
-	struct stat st;
-	/* Short-circuit only when the live file identity matches the one the
-	 * mirror was last PRIMED from (not the parsed cache's identity: a
-	 * direct write refreshes the cache identity, which would otherwise
-	 * mask an earlier external edit and strand its key in the mirror).
-	 * The fxpw setters call this on every control update. */
-	if (g_mirror_primed.load(std::memory_order_acquire) &&
-	    stat(sp.c_str(), &st) == 0 &&
-	    statMatchesIdentity(sp, st, g_mirror_identity))
+	if (!loadStore(regFile()))
 		return;
-	std::vector<RegEntry> *entries = NULL;
-	if (!loadStore(path, &entries) || entries == NULL)
+	if (g_mirror_primed.load(std::memory_order_relaxed) &&
+	    g_mirror_identity.matches(g_store.identity.path, g_store.identity.info))
 		return;
-	primeHotMirrorLocked(*entries, false);
+	primeHotMirrorLocked();
 	g_mirror_primed.store(true, std::memory_order_release);
 }
 

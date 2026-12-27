@@ -16,9 +16,24 @@ extern "C" {
  * exposed so startup code / tests can force it before audio begins. */
 void regShimPrimeHotMirror(void);
 
+/* Parsed dfxTunedTrackPlaying after priming, including pending edits.
+ * No string conversions, disk access or locks in the audio callback. */
+int regShimTunedTrackPlaying(void);
+
+/* Parsed EQ controls for the audio thread, including pending edits.
+ * Band numbers are one-based. Preserve the full-precision live gain when
+ * it already matches the saved two-decimal representation. */
+int regShimEqOn(void);
+float regShimEqBand(int band, float current);
+
 /* Non-RT refresh: stat() the store like loadStore() and re-read every
  * mirrored slot. Never call from the RT audio thread. */
 void regShimSyncHotMirror(void);
+
+/* Non-RT, same-thread scopes, nestable across Rust and C++ callers.
+ * The first begin refreshes the mirror, the last end drains the batch. */
+void regShimBeginWriteBatch(void);
+void regShimEndWriteBatch(void);
 
 /* Mark the calling thread as the real-time audio thread. */
 void regShimSetRtThread(int on);
@@ -42,6 +57,17 @@ int regShimIsHotKey(const wchar_t *key);
 
 #ifdef __cplusplus
 }
+
+/* Group a non-RT preset's canonical control writes. Their live values are
+ * available immediately. The outermost scope flushes before returning and
+ * leaves any failed writes queued for the normal background retry. */
+class RegShimWriteBatch {
+public:
+	RegShimWriteBatch() { regShimBeginWriteBatch(); }
+	~RegShimWriteBatch() { regShimEndWriteBatch(); }
+	RegShimWriteBatch(const RegShimWriteBatch &) = delete;
+	RegShimWriteBatch &operator=(const RegShimWriteBatch &) = delete;
+};
 #endif
 
 #endif /* REG_LINUX_SHIM_H */
