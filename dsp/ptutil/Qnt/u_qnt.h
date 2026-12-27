@@ -29,7 +29,6 @@
 /* Function key list handle definition */
 struct qntHdlType {
 	CSlout *slout_hdl;
-	char msg1[1024]; /* String for messages */
 
 	int in_out_mode;  
     
@@ -60,6 +59,10 @@ struct qntHdlType {
    realtype r_scale_inv;
    realtype half_delta;
 }; 
+
+// The DSP constructs its tables before capture starts. A rate change
+// replaces their values in place without releasing or resizing storage.
+qntHdlType *qntPrepare(PT_HANDLE **slot, CSlout *slout, int mode, int first, int count);
 
 #endif // _U_QNT_H_
 

@@ -27,6 +27,48 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "qnt.h"
 #include "u_qnt.h"
 
+// All dynamic control ranges are fixed (128 MIDI values, or no table
+// for a real-to-long conversion). Reject a shape change instead of
+// silently reallocating or writing past a previously allocated table.
+qntHdlType *qntPrepare(PT_HANDLE **slot, CSlout *slout, int mode, int first, int count)
+{
+	if (!slot || (mode == QNT_REAL_TO_LONG ? count != 0 : count <= 0))
+		return nullptr;
+	auto *q = reinterpret_cast<qntHdlType *>(*slot);
+	if (q) {
+		if (q->in_out_mode != mode || q->array_size != count)
+			return nullptr;
+	} else {
+		q = static_cast<qntHdlType *>(calloc(1, sizeof(*q)));
+		if (!q)
+			return nullptr;
+		switch (mode) {
+		case QNT_INT_TO_REAL:
+			q->real_array = static_cast<realtype *>(calloc(count, sizeof(*q->real_array)));
+			break;
+		case QNT_INT_TO_LONG:
+			q->long_array = static_cast<long *>(calloc(count, sizeof(*q->long_array)));
+			break;
+		case QNT_INT_TO_BOOST_CUT:
+			q->filt_array = static_cast<filt2ndOrderBoostCutShelfFilterType *>(
+				calloc(count, sizeof(*q->filt_array)));
+			break;
+		}
+		if (count && !q->real_array && !q->long_array && !q->filt_array) {
+			free(q);
+			return nullptr;
+		}
+		q->in_out_mode = mode;
+		q->array_size = count;
+		*slot = reinterpret_cast<PT_HANDLE *>(q);
+	}
+	q->slout_hdl = slout;
+	q->min_int_input = first;
+	q->i_force_value_index = 0;
+	q->half_delta = 0;
+	return q;
+}
+
 /*
  * FUNCTION: qntFreeUp()
  * DESCRIPTION:
@@ -86,11 +128,12 @@ int PT_DECLSPEC qntFreeUp(PT_HANDLE **hpp_qnt)
 int PT_DECLSPEC qntDump(PT_HANDLE *hp_qnt)
 {
 	struct qntHdlType *cast_handle;
-    int index;
+	char msg1[1024];
+	int index;
 
 	cast_handle = (struct qntHdlType *)hp_qnt;
 
-	if (cast_handle == NULL)
+	if (cast_handle == NULL || !cast_handle->slout_hdl)
 		return(NOT_OKAY);
 	
 	cast_handle->slout_hdl->Message(FIRST_LINE, "QNT HDL:\n");	
@@ -98,36 +141,33 @@ int PT_DECLSPEC qntDump(PT_HANDLE *hp_qnt)
     if (cast_handle->in_out_mode == QNT_INT_TO_INT)
     {
 	   cast_handle->slout_hdl->Message(FIRST_LINE, "in_out_mode = QNT_INT_TO_INT\n");	
-       cast_handle->slout_hdl->Message(FIRST_LINE, cast_handle->msg1);
        for (index = 0; index < cast_handle->array_size; index++)
        {
-	      sprintf(cast_handle->msg1, "int_array[%d] = %d\n", index, 
+	      snprintf(msg1, sizeof(msg1), "int_array[%d] = %d\n", index,
 	              cast_handle->int_array[index]);
-          cast_handle->slout_hdl->Message(FIRST_LINE, cast_handle->msg1);         
+          cast_handle->slout_hdl->Message(FIRST_LINE, msg1);
        }
     } 
     
     if (cast_handle->in_out_mode == QNT_INT_TO_LONG)
     {
 	   cast_handle->slout_hdl->Message(FIRST_LINE, "in_out_mode = QNT_INT_TO_LONG\n");	
-       cast_handle->slout_hdl->Message(FIRST_LINE, cast_handle->msg1);
        for (index = 0; index < cast_handle->array_size; index++)
        {
-	      sprintf(cast_handle->msg1, "long_array[%d] = %ld\n", index, 
+	      snprintf(msg1, sizeof(msg1), "long_array[%d] = %ld\n", index,
 	              cast_handle->long_array[index]);	
-          cast_handle->slout_hdl->Message(FIRST_LINE, cast_handle->msg1);         
+          cast_handle->slout_hdl->Message(FIRST_LINE, msg1);
        }
     }
     
     if (cast_handle->in_out_mode == QNT_INT_TO_REAL)
     {
 	   cast_handle->slout_hdl->Message(FIRST_LINE, "in_out_mode = QNT_INT_TO_REAL\n");	
-       cast_handle->slout_hdl->Message(FIRST_LINE, cast_handle->msg1);
        for (index = 0; index < cast_handle->array_size; index++)
        {
-	      sprintf(cast_handle->msg1, "real_array[%d] = %g\n", index, 
+	      snprintf(msg1, sizeof(msg1), "real_array[%d] = %g\n", index,
 	              cast_handle->real_array[index]);	
-          cast_handle->slout_hdl->Message(FIRST_LINE, cast_handle->msg1);         
+          cast_handle->slout_hdl->Message(FIRST_LINE, msg1);
        }
     }    
 

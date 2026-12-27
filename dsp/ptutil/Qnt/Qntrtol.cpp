@@ -40,14 +40,9 @@ int PT_DECLSPEC qntRToLInit(PT_HANDLE **hpp_qnt, CSlout *hp_slout,
 {
 	struct qntHdlType *cast_handle;
 
-	/* Allocate the handle */
-	cast_handle = (struct qntHdlType *)calloc(1,
-						sizeof(struct qntHdlType));
-	if (cast_handle == NULL)
-		return(NOT_OKAY);
-
-	cast_handle->slout_hdl = hp_slout;
-	cast_handle->in_out_mode = QNT_REAL_TO_LONG;
+	cast_handle = qntPrepare(hpp_qnt, hp_slout, QNT_REAL_TO_LONG, 0, 0);
+	if (!cast_handle)
+		return NOT_OKAY;
 
 	cast_handle->r_input_min = r_input_min;
 	cast_handle->r_input_max = r_input_max;

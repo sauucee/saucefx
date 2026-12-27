@@ -57,40 +57,19 @@ int PT_DECLSPEC qnt2ndOrderButterworthInit(PT_HANDLE **hpp_filter_gain_qnt,
 
   	factor = (realtype)pow((double)(r_omega_max/r_omega_min), (double)(1.0/i_input_max));
 
-	/* First do a standard initialization of the 3 ItoR qnt handles */
-	if (qntIToRInit(hpp_filter_gain_qnt, hp_slout,
-					    i_input_min, i_input_max,
-					    (realtype)1.0, (realtype)10.0,
-						 IS_FALSE, 0,
-						 IS_FALSE, 0,
-						 IS_FALSE, QNT_RESPONSE_EXP) != OKAY)
-		return(NOT_OKAY);
-  
-	if (qntIToRInit(hpp_filter_a1_qnt, hp_slout,
-					    i_input_min, i_input_max,
-					    (realtype)1.0, (realtype)10.0,
-						 IS_FALSE, 0,
-						 IS_FALSE, 0,
-						 IS_FALSE, QNT_RESPONSE_EXP) != OKAY)
-		return(NOT_OKAY);
-
-	if (qntIToRInit(hpp_filter_a0_qnt, hp_slout,
-					    i_input_min, i_input_max,
-					    (realtype)1.0, (realtype)10.0,
-						 IS_FALSE, 0,
-						 IS_FALSE, 0,
-						 IS_FALSE, QNT_RESPONSE_EXP) != OKAY)
-		return(NOT_OKAY);
-
-	cast_handle_gain = (struct qntHdlType *)*hpp_filter_gain_qnt;
-	cast_handle_a1 = (struct qntHdlType *)*hpp_filter_a1_qnt;
-	cast_handle_a0 = (struct qntHdlType *)*hpp_filter_a0_qnt;
+	// Every coefficient is assigned below. Avoid generating three
+	// exponential curves only to overwrite them on every rate change.
+	num_levels = i_input_max - i_input_min + 1;
+	cast_handle_gain = qntPrepare(hpp_filter_gain_qnt, hp_slout, QNT_INT_TO_REAL, i_input_min, num_levels);
+	cast_handle_a1 = qntPrepare(hpp_filter_a1_qnt, hp_slout, QNT_INT_TO_REAL, i_input_min, num_levels);
+	cast_handle_a0 = qntPrepare(hpp_filter_a0_qnt, hp_slout, QNT_INT_TO_REAL, i_input_min, num_levels);
+	if (!cast_handle_gain || !cast_handle_a1 || !cast_handle_a0)
+		return NOT_OKAY;
 
 	/* Now reset quant arrays with correct filter coeff vals.
 	 * Note this routine uses negated denominator coeffs to simplify
 	 * implementation.
 	 */
-	num_levels = i_input_max - i_input_min + 1;
 	omega = r_omega_min; 
 
 	/* First hard set end points */
@@ -135,12 +114,6 @@ int PT_DECLSPEC qntIToRSimpleLowpassInit(PT_HANDLE **hpp_coeff_qnt, PT_HANDLE *h
 	int index;
 	int array_size;
 
-	/* Allocate the handle */
-	cast_handle_coeff = (struct qntHdlType *)calloc(1,
-					sizeof(struct qntHdlType));
-	if (cast_handle_coeff == NULL)
-		return(NOT_OKAY);
-
 	/* Assign the freq handle */
 	cast_handle_freq = (struct qntHdlType *)hp_display_freq_qnt;
 	if (cast_handle_freq == NULL)
@@ -151,19 +124,10 @@ int PT_DECLSPEC qntIToRSimpleLowpassInit(PT_HANDLE **hpp_coeff_qnt, PT_HANDLE *h
 	if (cast_handle_freq->in_out_mode != QNT_INT_TO_REAL)
 		return(NOT_OKAY);
 
-	cast_handle_coeff->slout_hdl = hp_slout;
-	cast_handle_coeff->in_out_mode = QNT_INT_TO_REAL;
-	cast_handle_coeff->min_int_input = cast_handle_freq->min_int_input;
-	cast_handle_coeff->int_array = NULL;
-	cast_handle_coeff->long_array = NULL;
-	cast_handle_coeff->i_force_value_index = 0; /* Init index to legal value */
-
-	/* Allocate the array of reals */
-	cast_handle_coeff->array_size = array_size;
-	cast_handle_coeff->real_array = (realtype *)calloc(cast_handle_coeff->array_size,
-								sizeof(realtype));
-	if (cast_handle_coeff->real_array == NULL)
-		return(NOT_OKAY);   
+	cast_handle_coeff = qntPrepare(hpp_coeff_qnt, hp_slout, QNT_INT_TO_REAL,
+		cast_handle_freq->min_int_input, array_size);
+	if (!cast_handle_coeff)
+		return NOT_OKAY;
 
   	/* Now fill out array values. */
 	for(index=0; index < array_size; index++)
