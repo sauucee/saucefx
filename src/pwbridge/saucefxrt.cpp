@@ -17,6 +17,15 @@
 
 #include <pthread.h>
 
+/* Signals stay blocked throughout startup. If the engine wins the race,
+ * sigwait below can still consume the pending shutdown request. */
+static int shutdown_pending(void *)
+{
+	sigset_t pending;
+	return sigpending(&pending) == 0 &&
+	       (sigismember(&pending, SIGINT) == 1 || sigismember(&pending, SIGTERM) == 1);
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
@@ -47,12 +56,16 @@ int main(int argc, char **argv)
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--preset") && i + 1 < argc) {
-			size_t n = mbstowcs(preset_path, argv[++i],
-					    sizeof(preset_path) / sizeof(preset_path[0]) - 1);
+			constexpr size_t capacity = sizeof(preset_path) / sizeof(preset_path[0]);
+			size_t n = mbstowcs(preset_path, argv[++i], capacity);
 			if (n == (size_t)-1) {
 				fprintf(stderr,
 					"saucefxrt: --preset: cannot convert the path "
 					"in the current locale\n");
+				return 2;
+			}
+			if (n == capacity) {
+				fprintf(stderr, "saucefxrt: --preset: path is too long\n");
 				return 2;
 			}
 			have_preset = 1;
@@ -82,10 +95,12 @@ int main(int argc, char **argv)
 	sigaddset(&sigs, SIGTERM);
 	pthread_sigmask(SIG_BLOCK, &sigs, NULL);
 
-	FXPW *pw = fxpw_start(sink_name, have_preset ? preset_path : NULL,
-			      out_name, make_default, bypass, stats, quiet,
-			      err, sizeof(err));
+	FXPW *pw = fxpw_start_cancellable(sink_name, have_preset ? preset_path : NULL,
+		out_name, make_default, bypass, stats, quiet,
+		err, sizeof(err), shutdown_pending, nullptr);
 	if (pw == NULL) {
+		if (shutdown_pending(nullptr))
+			return 0;
 		fprintf(stderr, "saucefxrt: %s\n", err);
 		return 1;
 	}

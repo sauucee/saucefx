@@ -17,6 +17,7 @@ LIB        := $(BUILD)/libdfxdsp_linux.a
 HARNESS    := $(BIN)/fxdspharness
 PWBRIDGE_LIB := $(BUILD)/libfxpw.a
 EQ_REGISTRY_TEST := $(BIN)/eqregistrytest
+DSP_SIGNAL_TEST := $(BIN)/dspsignaltest
 VALS_READ_TEST := $(BIN)/valsreadtest
 EQ_RACE_ITERS ?= 250
 
@@ -53,7 +54,7 @@ SRCS := $(shell cat $(SRC_DIR)/sources.txt)
 OBJS := $(patsubst %,$(OBJDIR)/%,$(patsubst %.cpp,%.o,$(patsubst %.c,%.o,$(SRCS))))
 SRCDEPS := $(addprefix $(ROOT)/,$(SRCS))
 
-.PHONY: all run test test-eq-registry test-vals-read test-audio-latency test-silence-gate test-output-routing rt clean
+.PHONY: all run test test-eq-registry test-dsp-signals test-vals-read test-audio-latency test-silence-gate test-output-routing rt clean
 
 # make -C src must produce both archives the Rust host links
 # (crates/saucefx-host/build.rs); the bridge half needs
@@ -87,6 +88,13 @@ $(EQ_REGISTRY_TEST): $(SRC_DIR)/harness/eqregistrytest.cpp $(LIB) $(SRC_DIR)/shi
 test-eq-registry: $(EQ_REGISTRY_TEST)
 	$(EQ_REGISTRY_TEST) $(EQ_RACE_ITERS)
 
+$(DSP_SIGNAL_TEST): $(SRC_DIR)/harness/dspsignaltest.cpp $(LIB) | $(BIN)
+	$(CXX) $(CXXFLAGS) -I$(DSP)/include -I$(DSP) -I$(DSP)/ptutil/include -I$(SRC_DIR)/include -I$(SRC_DIR)/shims \
+		-o $@ $< $(LIB) -pthread -lm
+
+test-dsp-signals: $(DSP_SIGNAL_TEST)
+	$(DSP_SIGNAL_TEST)
+
 # valsRead() .fac reader hardening (issue #50): truncated/malformed files.
 $(VALS_READ_TEST): $(SRC_DIR)/harness/valsreadtest.cpp $(LIB) | $(BIN)
 	$(CXX) $(CXXFLAGS) -I$(DSP)/include -I$(DSP) -I$(DSP)/ptutil/include -I$(SRC_DIR)/include \
@@ -98,7 +106,7 @@ test-vals-read: $(VALS_READ_TEST)
 # Sink lifecycle regressions: restart reaping (SIGKILL + relaunch) and
 # live-sibling preservation. Needs pactl, plus unprivileged user/PID
 # namespaces for the restart test; scripts exit 77 when unavailable.
-test: test-eq-registry test-vals-read test-audio-latency test-silence-gate rt test-output-routing
+test: test-eq-registry test-dsp-signals test-vals-read test-audio-latency test-silence-gate $(BIN)/silencefloor rt test-output-routing
 	@bash $(SRC_DIR)/harness/sinkrestarttest.sh "$(abspath $(RT))"; \
 		rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ]
 	@bash $(SRC_DIR)/harness/sinklivesiblingtest.sh "$(abspath $(RT))"; \
@@ -132,10 +140,10 @@ $(RT): $(PWDIR)/saucefxrt.cpp $(PWBRIDGE_LIB) | $(BIN)
 		$(PWBRIDGE_LIB) $(LIB) $(PW_LIBS) -lpthread -lm
 
 $(OUTPUT_ROUTING_TEST): $(SRC_DIR)/harness/outputroutingtest.cpp $(PWDIR)/outputs.h $(PWBRIDGE_LIB) | $(BIN)
-	$(CXX) $(CXXFLAGS) $(PW_DFLAGS) $(PW_CFLAGS) -o $@ $< \
+	$(CXX) $(CXXFLAGS) $(PW_DFLAGS) $(PW_CFLAGS) -Wl,--wrap=pw_stream_connect,--wrap=pa_context_connect -o $@ $< \
 		$(PWBRIDGE_LIB) $(LIB) $(PW_LIBS) -lpthread -lm
 
-test-output-routing: $(OUTPUT_ROUTING_TEST)
+test-output-routing: $(OUTPUT_ROUTING_TEST) $(RT)
 	@bash $(SRC_DIR)/harness/outputroutingtest.sh "$(abspath $(OUTPUT_ROUTING_TEST))"; \
 		rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ]
 
@@ -144,7 +152,8 @@ $(BIN)/silencefloor: $(SRC_DIR)/harness/silencefloor.cpp $(PWDIR)/fxpw.cpp $(PWD
 		$(PWBRIDGE_LIB) $(LIB) $(PW_LIBS) -lpthread -lm
 
 $(AUDIO_LATENCY_TEST): $(SRC_DIR)/harness/audiolatencytest.cpp $(PWDIR)/fxpw.cpp $(PWDIR)/fxpw.h $(PWBRIDGE_LIB) | $(BIN)
-	$(CXX) $(CXXFLAGS) $(DEFINES) $(PW_DFLAGS) $(PW_CFLAGS) -o $@ $< \
+	$(CXX) $(CXXFLAGS) $(DEFINES) $(PW_DFLAGS) $(PW_CFLAGS) \
+		-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free -o $@ $< \
 		$(PWBRIDGE_LIB) $(LIB) $(PW_LIBS) -lpthread -lm
 
 test-audio-latency: $(AUDIO_LATENCY_TEST)

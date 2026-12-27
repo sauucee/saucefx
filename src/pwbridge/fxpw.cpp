@@ -10,10 +10,12 @@
  * Split out of saucefxrt.cpp into a reusable library (behavior-preserving).
  */
 #include <pipewire/pipewire.h>
+#include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/props.h>
 #include <spa/node/io.h>
 #include <spa/utils/result.h>
+#include <spa/utils/json.h>
 
 #include <DfxDsp.h>
 #include <dfxpDefs.h>
@@ -32,15 +34,22 @@
 #include <wchar.h>
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
+#include <filesystem>
 #include <signal.h>
 #include <sys/types.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 
@@ -51,76 +60,134 @@
 
 struct ring {
 	float buf[RING_FRAMES * 2];
-	std::atomic<size_t> rd{0}; /* consumer owns rd; producer owns wr */
+	// Keep sequence numbers, wrapping only the storage index. A pause can
+	// then mark the end of stale audio without moving the consumer's cursor.
+	std::atomic<size_t> rd{0}; /* the current consumer owns rd, capture owns wr */
 	std::atomic<size_t> wr{0};
+	std::atomic<size_t> discard_before{0}; /* pause, replacement or overflow */
+	std::atomic<size_t> opening_end{0}; /* first block after a pause or empty queue */
+	// Normally only render advances rd. On a full, suspended stream the
+	// next capture can reclaim stale frames if no read is in flight. No
+	// callback may wait for the other or overwrite a read in progress.
+	std::atomic_flag consuming = ATOMIC_FLAG_INIT;
+	size_t last_discard = 0; /* consumer only */
+	size_t wake_backlog = 0; /* fixed allowance for one large idle quantum */
 };
 
 static void ring_init(struct ring *r)
 {
 	r->rd.store(0);
 	r->wr.store(0);
+	r->discard_before.store(0);
+	r->opening_end.store(0);
+	r->last_discard = 0;
+	r->wake_backlog = 0;
 }
 
 static size_t ring_avail(const struct ring *r)
 {
-	return (r->wr.load(std::memory_order_acquire) + RING_FRAMES -
-		r->rd.load(std::memory_order_acquire)) % RING_FRAMES;
+	// Sequence counters distinguish full from empty. A statistics reader
+	// may see both cursors advance between loads, so bound that estimate.
+	const size_t rd = r->rd.load(std::memory_order_acquire);
+	return std::min<size_t>(RING_FRAMES, r->wr.load(std::memory_order_acquire) - rd);
 }
 
-static size_t ring_push(struct ring *r, const float *src, size_t frames)
+static size_t ring_discard_stale(struct ring *r);
+
+static size_t ring_push(struct ring *r, const float *src, size_t frames,
+			 size_t *discarded = nullptr)
 {
-	size_t wr = r->wr.load(std::memory_order_relaxed);
-	size_t free_frames = (r->rd.load(std::memory_order_acquire) +
-		RING_FRAMES - 1 - wr) % RING_FRAMES;
-
-	if (frames > free_frames)
-		frames = free_frames;
-
-	for (size_t f = 0; f < frames; f++) {
-		r->buf[wr * 2 + 0] = *src++;
-		r->buf[wr * 2 + 1] = *src++;
-		wr = (wr + 1) % RING_FRAMES;
+	const size_t wr = r->wr.load(std::memory_order_relaxed);
+	size_t used = wr - r->rd.load(std::memory_order_acquire);
+	if (frames > RING_FRAMES - used) {
+		// The first new block may arrive before render gets a chance to
+		// apply the pause cutoff. Reclaim only already invalidated audio.
+		if (!r->consuming.test_and_set(std::memory_order_acquire)) {
+			const size_t stale = ring_discard_stale(r);
+			r->consuming.clear(std::memory_order_release);
+			if (discarded)
+				*discarded = stale;
+		}
+		used = wr - r->rd.load(std::memory_order_acquire);
 	}
-	r->wr.store(wr, std::memory_order_release);
-
+	frames = std::min(frames, RING_FRAMES - used);
+	if (!frames)
+		return 0;
+	const size_t offset = wr % RING_FRAMES;
+	const size_t first = std::min(frames, RING_FRAMES - offset);
+	memcpy(r->buf + 2 * offset, src, first * 2 * sizeof(float));
+	if (frames > first)
+		memcpy(r->buf, src + 2 * first, (frames - first) * 2 * sizeof(float));
+	if (!used || wr == r->discard_before.load(std::memory_order_relaxed))
+		r->opening_end.store(wr + frames, std::memory_order_relaxed);
+	r->wr.store(wr + frames, std::memory_order_release);
 	return frames;
 }
 
 static size_t ring_pop(struct ring *r, float *dst, size_t frames)
 {
-	size_t rd = r->rd.load(std::memory_order_relaxed);
-	size_t avail = (r->wr.load(std::memory_order_acquire) + RING_FRAMES - rd) % RING_FRAMES;
-
-	if (frames > avail)
-		frames = avail;
-
-	for (size_t f = 0; f < frames; f++) {
-		dst[f * 2 + 0] = r->buf[rd * 2 + 0];
-		dst[f * 2 + 1] = r->buf[rd * 2 + 1];
-		rd = (rd + 1) % RING_FRAMES;
-	}
-	r->rd.store(rd, std::memory_order_release);
-
+	const size_t rd = r->rd.load(std::memory_order_relaxed);
+	frames = std::min(frames, r->wr.load(std::memory_order_acquire) - rd);
+	if (!frames)
+		return 0;
+	const size_t offset = rd % RING_FRAMES;
+	const size_t first = std::min(frames, RING_FRAMES - offset);
+	memcpy(dst, r->buf + 2 * offset, first * 2 * sizeof(float));
+	if (frames > first)
+		memcpy(dst + 2 * first, r->buf, (frames - first) * 2 * sizeof(float));
+	r->rd.store(rd + frames, std::memory_order_release);
 	return frames;
 }
 
-/* Consumer only: keep recent audio after a scheduling stall. The producer
- * must never advance rd (doing so races a consumer reading those samples). */
-static size_t ring_trim(struct ring *r, size_t keep)
+/* Consumer only. Drop just the frames published before disconnection. */
+static size_t ring_flush(struct ring *r)
 {
-	size_t rd = r->rd.load(std::memory_order_relaxed);
-	size_t avail = (r->wr.load(std::memory_order_acquire) + RING_FRAMES - rd) % RING_FRAMES;
-	if (avail <= keep)
+	const size_t rd = r->rd.load(std::memory_order_relaxed);
+	const size_t wr = r->wr.load(std::memory_order_acquire);
+	r->wake_backlog = 0;
+	r->rd.store(wr, std::memory_order_release);
+	return wr - rd;
+}
+
+static void ring_invalidate(struct ring *r)
+{
+	// Control loop only. A concurrent overflow can advance the cutoff
+	// between these loads. Retry here so capture needs only a store.
+	size_t previous = r->discard_before.load(std::memory_order_acquire);
+	while (!r->discard_before.compare_exchange_weak(previous,
+		r->wr.load(std::memory_order_acquire), std::memory_order_acq_rel,
+		std::memory_order_acquire)) {}
+}
+
+static size_t ring_discard_stale(struct ring *r)
+{
+	const size_t cutoff = r->discard_before.load(std::memory_order_acquire);
+	if (cutoff == r->last_discard)
 		return 0;
-	size_t dropped = avail - keep;
-	r->rd.store((rd + dropped) % RING_FRAMES, std::memory_order_release);
-	return dropped;
+	r->last_discard = cutoff;
+	r->wake_backlog = 0;
+	const size_t stale = cutoff - r->rd.load(std::memory_order_relaxed);
+	// A cutoff behind rd gives a large unsigned difference. Never rewind
+	// a consumer that ran between the control loop's load and store.
+	if (!stale || stale > ring_avail(r))
+		return 0;
+	r->rd.store(cutoff, std::memory_order_release);
+	return stale;
 }
 
 /* ------------------------------------------------------------------ */
 
 /* Request a ~5 ms graph quantum, without forcing the desktop's clock/rate. */
 #define STREAM_LATENCY "256/48000"
+
+/* An AppImage can run a build made with newer headers against 0.3.48.
+ * In that ABI the word after pw_buffer::size is not a frame request. */
+static bool supports_buffer_request(const char *version)
+{
+	unsigned major, minor, patch;
+	return version && sscanf(version, "%u.%u.%u", &major, &minor, &patch) == 3 &&
+		(major > 0 || minor > 3 || (minor == 3 && patch >= 50));
+}
 
 /* One queued preset request: the parsed snapshot plus the preset_epoch it
  * belongs to. The epoch travels with the pointer so the audio worker
@@ -141,14 +208,41 @@ struct PresetRequest {
 			  * while queued; set before publication) */
 };
 
+struct SinkLease {
+	std::string tag;
+	std::string directory;
+	int fd = -1;
+	bool may_exist = false;
+
+	~SinkLease() {
+		if (fd >= 0) {
+			if (!may_exist)
+				unlink((directory + tag).c_str());
+			close(fd);
+		}
+	}
+};
+
+// A stable, nonblocking wakeup across worker reconnects. Neither the
+// caller nor the Pulse thread needs to borrow a live PipeWire loop.
+struct WorkerWake {
+	const int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	~WorkerWake() { if (fd >= 0) close(fd); }
+	void signal() const
+	{
+		while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+	}
+};
+
 struct FXPW {
 	/* pw objects (loop thread only) */
-	struct pw_main_loop *loop;
+	struct pw_loop *loop;
 	struct pw_context *ctx;
 	struct pw_core *core;
 	struct pw_registry *registry;
 	struct spa_hook registry_listener;
-	struct spa_source *timer;
+	WorkerWake wake; // outlives the output monitor and all its callbacks
+	struct spa_source *stream_event;
 
 	std::atomic<int> state{0}; /* FXPW_STATE_* */
 	/* Loop ticks for startup timeouts/statistics. Atomic because the
@@ -178,25 +272,29 @@ struct FXPW {
 	struct spa_hook render_listener;
 	std::atomic<const spa_io_rate_match *> render_rate_match{nullptr};
 	std::atomic<const spa_io_position *> render_position{nullptr};
+	bool has_buffer_request = supports_buffer_request(pw_get_library_version());
 
 	/* graph */
 	uint32_t sink_node_id;      /* SauceFX virtual sink */
+	uint32_t owned_node_id;     /* verified object.path in this registry */
+	uint32_t default_metadata_id;
+	std::string sink_serial;
+	bool sink_stop_attempted;
 	char sink_name[48];
 	std::unordered_map<uint32_t, std::string> output_nodes;
-	uint32_t render_node_id;
+	uint32_t render_node_id; /* most recent attempt, including a failed one */
 	bool render_failed;
 	std::atomic<bool> has_render{false};
-	std::atomic<bool> flush_render{false};
+	std::atomic<bool> outputs_changed{true}; // outlives the monitor callback
 	std::unique_ptr<saucefx::OutputMonitor> outputs;
 	std::mutex output_mutex;
 	FXPWOutputState output_state{};
 	bool restore_pending;
+	bool port_pending;
 	double route_retry_ms;
 	double port_retry_ms;
-	double render_retry_ms;
-	long module_index;
-
-	char instance_tag[32]; /* "fxpw-<pid>-<starttime>", disambiguates our sink */
+	std::chrono::steady_clock::time_point render_retry_at;
+	SinkLease lease;
 
 	/* negotiated capture format */
 	std::atomic<int> ch{0};
@@ -213,6 +311,13 @@ struct FXPW {
 
 	/* digital-silence decision; counters are capture/loop-thread only */
 	struct saucefx_silence_gate gate;
+	// The capture callback publishes only transitions. The loop thread owns
+	// stream properties and keeps the graph running until effect tails end.
+	std::atomic<bool> settled{false};
+	std::atomic<bool> spectrum_requested{false};
+	long spectrum_frames = 0; /* capture only */
+	bool holding_capture = true;
+	std::chrono::steady_clock::time_point silence_through;
 	int gate_ch;
 	int gate_rate;
 	unsigned int gate_seq;
@@ -220,14 +325,10 @@ struct FXPW {
 
 	/* Preset/power handoff. The audio callback is lock-free: it only
 	 * accesses the atomics below (all single-word and lock-free on the
-	 * supported 64-bit targets; statically checked in dsp_setup()).
-	 * preset_mtx is caller-side bookkeeping only (the queued path
-	 * string) and no audio path takes it. */
-	std::mutex preset_mtx;
+	 * supported 64-bit targets; statically checked in dsp_setup()). */
 	std::atomic<bool> power_on{false};   /* GUI power switch */
 	std::atomic<bool> power_dirty{false}; /* tryPowerOn deferred; retry next buffer */
 	std::atomic<bool> dsp_inited{false};
-	std::wstring pending_preset_path;
 	/* Latest queued request, or NULL. exchanged to NULL by the worker for
 	 * one attempt and compare-exchanged back on busy/failure retry. The
 	 * snapshot inside was parsed on the caller thread; the audio path
@@ -255,6 +356,9 @@ struct FXPW {
 	std::atomic<unsigned long> session_seq{0};
 	std::atomic<bool> preset_retire_overflow{false};
 
+	// PipeWire can share read-only monitor samples across clients. Effects
+	// need writable storage, allocated here rather than in the callback.
+	float capture_scratch[RING_FRAMES * 2];
 	struct ring ring;
 	std::atomic<long long> frames_captured{0};
 	std::atomic<long long> frames_dropped{0};
@@ -263,6 +367,7 @@ struct FXPW {
 
 	bool quiet;
 	bool make_default;
+	std::string previous_default;
 };
 
 static void log_info(FXPW *a, const char *fmt, ...)
@@ -279,17 +384,13 @@ static void log_info(FXPW *a, const char *fmt, ...)
 
 static void set_error(FXPW *a, const char *msg)
 {
-	/* The loop pointer is destroyed on the worker after run() returns;
-	 * every quit takes the state mutex so it can never observe the freed
-	 * loop in the destroy-to-NULL window. */
+	/* The worker observes failed even if the loop does not exist yet. */
 	{
 		std::lock_guard<std::mutex> lk(a->mtx);
 		a->failed = true;
 		a->state.store(FXPW_STATE_ERROR, std::memory_order_release);
 		if (a->err_buf[0] == '\0')
 			snprintf(a->err_buf, sizeof(a->err_buf), "%s", msg);
-		if (a->loop != nullptr)
-			pw_main_loop_quit(a->loop);
 	}
 	log_info(a, "FATAL: %s", msg);
 	a->cv.notify_all();
@@ -306,8 +407,6 @@ static void request_reconnect(FXPW *a, const char *why)
 		a->state.store(FXPW_STATE_RECONNECT, std::memory_order_release);
 		a->connected.store(false, std::memory_order_release);
 		a->reconnect_requested.store(true, std::memory_order_release);
-		if (a->loop != nullptr)
-			pw_main_loop_quit(a->loop);
 	}
 	log_info(a, "audio connection lost (%s); reconnecting", why);
 }
@@ -389,17 +488,17 @@ static void requeue_preset_request(FXPW *a, PresetRequest *req, double retry_ms)
 	retire_preset_request(a, req);
 }
 
-/* Push a preset into the live engine the way FxController::selectPreset
- * does after loadPreset: values, then EQ band positions/gains. Safe to
- * call before the engine is initialized (calls just no-op then). */
+/* GUI thread only. Publish the control values as they are applied, then
+ * persist them together after the DSP releases its control lock. */
 static int push_preset(FXPW *a, DfxPresetSnapshot *snapshot)
 {
 	if (snapshot == NULL)
 		return -1;
+	RegShimWriteBatch batch;
 	return a->dsp->applyPreset(snapshot);
 }
 
-static void dsp_setup(FXPW *a, int bps, int nch, int srate)
+static bool dsp_setup(FXPW *a, int bps, int nch, int srate)
 {
 	static_assert(std::atomic<PresetRequest *>::is_always_lock_free,
 		      "preset handoff pointer must be lock-free on the RT path");
@@ -414,8 +513,7 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 	 * the .fac file. retry_ms is written by the caller before release
 	 * publication and afterwards only by this (the audio) thread. */
 	bool first = !a->dsp_inited.load(std::memory_order_acquire);
-	bool power = a->power_on.load(std::memory_order_acquire);
-	bool power_retry = a->power_dirty.load(std::memory_order_acquire);
+	bool power_retry = a->power_dirty.exchange(false, std::memory_order_acq_rel);
 
 	/* Take ownership of the queued request first (exchange, not a
 	 * load+deref): while the worker owns it the caller cannot free it,
@@ -440,8 +538,8 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 	/* First call commonly returns NOT_OKAY until fully_initialized
 	 * (matches AudioPassthruPrivate.cpp:533); call every buffer like
 	 * the Windows code does. */
-	a->dsp->setSignalFormat(bps, nch, srate, bps);
-	a->dsp_inited.store(true, std::memory_order_release);
+	const bool format_ok = a->dsp->setSignalFormat(bps, nch, srate, bps) == 0;
+	a->dsp_inited.store(format_ok, std::memory_order_release);
 
 	if (due) {
 		/* tryApplyPreset() re-checks preset_epoch after taking
@@ -483,8 +581,8 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 	 * the engine lock, so try it and let a later buffer retry instead of
 	 * blocking the callback. */
 	if (due || first || power_retry) {
-		if (a->dsp->tryPowerOn(power)) {
-			a->power_dirty.store(false, std::memory_order_release);
+		const bool power = a->power_on.load(std::memory_order_acquire);
+		if (a->dsp->tryPowerOn(power) && power == a->power_on.load(std::memory_order_acquire)) {
 			if (due)
 				log_info(a, "dsp powered on (with preset)");
 			else
@@ -493,6 +591,7 @@ static void dsp_setup(FXPW *a, int bps, int nch, int srate)
 			a->power_dirty.store(true, std::memory_order_release);
 		}
 	}
+	return format_ok;
 }
 
 /* Invalidate the digital-silence decision after engine state changed. The
@@ -514,29 +613,70 @@ static void capture_process(void *data)
 	if (b == NULL)
 		return;
 
-	struct spa_data *d = &b->buffer->datas[0];
-
-	if (d->data == NULL || d->chunk->size == 0) {
+	struct spa_data *d = b->buffer && b->buffer->n_datas ? b->buffer->datas : nullptr;
+	if (!d || !d->data || !d->chunk || d->chunk->size == 0 ||
+	    d->chunk->offset > d->maxsize || d->chunk->size > d->maxsize - d->chunk->offset ||
+	    (reinterpret_cast<uintptr_t>(d->data) + d->chunk->offset) % alignof(float) != 0 ||
+	    d->chunk->size > sizeof(a->capture_scratch) ||
+	    d->chunk->size % (2 * sizeof(float)) != 0 ||
+	    (d->chunk->stride && d->chunk->stride != 2 * sizeof(float))) {
 		pw_stream_queue_buffer(a->capture, b);
 		return;
 	}
 
-	const int nch = a->ch.load(std::memory_order_acquire) > 0
-		? a->ch.load(std::memory_order_acquire) : 2;
+	// Both streams negotiate interleaved stereo. The ring has a fixed stride.
+	constexpr int nch = 2;
 	float *src = (float *)((uint8_t *)d->data + d->chunk->offset);
 	long frames = (long)d->chunk->size / (long)(sizeof(float) * nch);
 
-	if (frames > 0 && !a->bypass) {
+	// Some older SPA headers only define the corrupted flag.
+	int invalid_flags = SPA_CHUNK_FLAG_CORRUPTED;
+#ifdef SPA_CHUNK_FLAG_EMPTY
+	invalid_flags |= SPA_CHUNK_FLAG_EMPTY;
+#endif
+	if (d->chunk->flags & invalid_flags) {
+		src = a->capture_scratch;
+		memset(src, 0, d->chunk->size);
+	} else if (!(d->flags & SPA_DATA_FLAG_WRITABLE)) {
+		memcpy(a->capture_scratch, src, d->chunk->size);
+		src = a->capture_scratch;
+	}
+
+	if (a->bypass) {
+		// The CLI's raw bypass never enters the DSP's input guard.
+		for (long i = 0; i < frames * nch; ++i)
+			src[i] = DfxDsp::sanitizeSample(src[i]);
+	} else {
 		/* Mark this callback as the real-time thread for the registry
 		 * shim: RT reads are lock-free and RT writes (preset apply,
-		 * power toggle, EQ-off bass-boost write) update the mirror and
+		 * power toggle) update the mirror and
 		 * defer persistence to the shim flusher instead of taking
 		 * storeMutex()/rewriting the store file here. */
 		regShimSetRtThread(1);
 		/* Unconditional, exactly as before: format, preset and first
 		 * power-on still get serviced on every buffer. Only the
 		 * processor call below can be skipped. */
-		dsp_setup(a, 32, nch, a->rate.load(std::memory_order_acquire));
+		const int cur_rate = a->rate.load(std::memory_order_acquire);
+		const bool format_ok = dsp_setup(a, 32, nch, cur_rate);
+		// Each delivered draw requests a second of analysis. This covers
+		// the visible meter's 500 ms idle cadence, and stops the filters
+		// automatically when a compositor stops sending frames.
+		if (a->spectrum_requested.load(std::memory_order_relaxed) &&
+		    a->spectrum_requested.exchange(false, std::memory_order_relaxed))
+			a->spectrum_frames = cur_rate;
+		a->dsp->setSpectrumEnabled(a->spectrum_frames > 0 && a->power_on.load(std::memory_order_relaxed));
+		a->spectrum_frames = std::max(0L, a->spectrum_frames - frames);
+		// Passive links don't deliver silence buffers while suspended. Account
+		// for the missing time in the level detector on the first callback
+		// back. The worker can sleep too, so measure real elapsed time only
+		// on the skipped path. A steady stream of zeroes is already counted.
+		std::chrono::steady_clock::time_point skip_start;
+		if (a->gate.skipping && cur_rate == a->gate_rate) {
+			skip_start = std::chrono::steady_clock::now();
+			const auto gap = std::chrono::duration<double>(skip_start - a->silence_through).count();
+			if (gap > 0.1)
+				a->dsp->advanceSilence((int)(std::min(gap, 60.0) * cur_rate));
+		}
 
 		/* A control mutation bumps the sequence after it changes the
 		 * engine; a new negotiation changes the windows. Either way
@@ -547,7 +687,6 @@ static void capture_process(void *data)
 			a->gate_seq = seq;
 			saucefx_gate_reset(&a->gate);
 		}
-		const int cur_rate = a->rate.load(std::memory_order_acquire);
 		if (nch != a->gate_ch || cur_rate != a->gate_rate) {
 			a->gate_ch = nch;
 			a->gate_rate = cur_rate;
@@ -559,34 +698,48 @@ static void capture_process(void *data)
 		int in_zero = cur_rate > 0 &&
 			saucefx_gate_zero(src, frames * nch);
 
-		if (saucefx_gate_decision(&a->gate, in_zero, frames)) {
+		const bool skipping = a->gate.skipping;
+		if (format_ok && saucefx_gate_decision(&a->gate, in_zero, frames)) {
+			if (!skipping)
+				skip_start = std::chrono::steady_clock::now();
+			// Only a gap beyond this block is unaccounted for, even at
+			// low rates where a single quantum can exceed 100 ms.
+			a->silence_through = skip_start + std::chrono::nanoseconds(1000000000LL * frames / cur_rate);
+			a->dsp->advanceSilence((int)frames);
 			saucefx_gate_skipped(&a->gate, frames);
+		} else if (!format_ok || a->dsp->processAudio((short int *)src,
+							 (short int *)src, (int)frames, 0) != 0) {
+			// A failed in-place operation can leave a partially processed
+			// block. Preserve timing with silence and retry with fresh state.
+			memset(src, 0, d->chunk->size);
+			a->dsp->resetAudioHistory();
+			saucefx_gate_reset(&a->gate);
 		} else {
-			a->dsp->processAudio((short int *)src,
-					     (short int *)src,
-					     (int)frames, 0);
-			/* The engine writes in place. Its output decides
-			 * whether the tail can be considered finished: a
-			 * block at or above the 1e-20f output floor, or one
-			 * holding NaN/Inf, restarts the output window and is
-			 * queued as-is. The residual filter bias below that
-			 * floor lets the window advance on truly silent input. */
 			saucefx_gate_processed(&a->gate,
 				saucefx_gate_output_silent(src, frames * nch),
 				frames);
 		}
 		regShimSetRtThread(0);
 	}
+	// The raw CLI bypass has no filter tail. A passive link still processes
+	// every upstream buffer, including the first sample after a long pause.
+	const bool settled = a->bypass || a->gate.skipping;
+	if (settled != a->settled.load(std::memory_order_relaxed)) {
+		a->settled.store(settled, std::memory_order_release);
+		a->wake.signal();
+	}
 
 	long long cap = frames;
-	size_t wrote = a->has_render.load(std::memory_order_acquire)
-		? ring_push(&a->ring, src, (size_t)frames) : 0;
+	const bool rendering = a->has_render.load(std::memory_order_acquire);
+	size_t discarded = 0;
+	size_t wrote = rendering ? ring_push(&a->ring, src, (size_t)frames, &discarded) : 0;
 	a->frames_captured += (long long)wrote;
-	a->frames_dropped += cap - (long long)wrote;
-	/* If the output stalls longer than the ring capacity, even its newest
-	 * samples are stale. Drop the whole queue on the next render callback. */
-	if (a->has_render.load(std::memory_order_acquire) && wrote < (size_t)frames)
-		a->flush_render.store(true, std::memory_order_release);
+	if (discarded || wrote != (size_t)frames)
+		a->frames_dropped += (long long)discarded + cap - (long long)wrote;
+	// An overflow invalidates only the frames queued so far. Capture owns
+	// wr, so even a delayed notification cannot erase a newer block.
+	if (rendering && wrote < (size_t)frames)
+		a->ring.discard_before.store(a->ring.wr.load(std::memory_order_relaxed), std::memory_order_release);
 
 	if (a->stats && frames > 0 && (a->cap_buffers++ % 100) == 0) {
 		double sum = 0;
@@ -615,8 +768,7 @@ static void capture_state_changed(void *data, enum pw_stream_state,
 	 * variants some PipeWire versions report instead of ERROR. */
 	if (state == PW_STREAM_STATE_ERROR) {
 		bridge_failure(a, error != nullptr ? error : "capture stream failed");
-	} else if (a->ready.load(std::memory_order_acquire) &&
-		   state == PW_STREAM_STATE_UNCONNECTED) {
+	} else if (state == PW_STREAM_STATE_UNCONNECTED) {
 		bridge_failure(a, "capture stream disconnected");
 	} else if (a->ready.load(std::memory_order_acquire) &&
 		   (state == PW_STREAM_STATE_PAUSED ||
@@ -631,6 +783,15 @@ static const struct pw_stream_events capture_events = {
 	.param_changed = capture_param_changed,
 	.process = capture_process,
 };
+
+static void render_unavailable(FXPW *a, const char *reason)
+{
+	a->render_failed = true;
+	a->has_render.store(false, std::memory_order_release);
+	ring_invalidate(&a->ring);
+	a->wake.signal();
+	log_info(a, "output stream unavailable: %s", reason);
+}
 
 static void capture_param_changed(void *data, uint32_t id, const struct spa_pod *param)
 {
@@ -649,20 +810,33 @@ static void capture_param_changed(void *data, uint32_t id, const struct spa_pod 
 	if (spa_format_audio_raw_parse(param, &info.info.raw) < 0)
 		return;
 
-	a->ch.store(info.info.raw.channels, std::memory_order_release);
-	a->rate.store(info.info.raw.rate, std::memory_order_release);
 	/* The engine processes 16-192 kHz at up to 8 channels (u_dfxp.h) and
 	 * only flags unsupported formats silently (dfxpBeginProcess's
 	 * unsupported_format_flag); the virtual sink and its monitor are
 	 * stereo, and the render path derives its stride from the capture
 	 * channel count. Fail loudly on anything the engine would process to
 	 * nothing instead of playing unprocessed audio. */
-	if (a->rate.load(std::memory_order_acquire) < 16000 ||
-	    a->rate.load(std::memory_order_acquire) > 192000 ||
-	    a->ch.load(std::memory_order_acquire) != 2) {
+	if (info.info.raw.rate < 16000 || info.info.raw.rate > 192000 ||
+	    info.info.raw.channels != 2 || info.info.raw.format != SPA_AUDIO_FORMAT_F32) {
 		bridge_failure(a, "unsupported capture format from the audio server");
 		return;
 	}
+	// The ring has no resampler. PipeWire converts at the device boundary,
+	// so a capture rate change also requires a new render negotiation.
+	const bool changed = (int)info.info.raw.rate != a->rate.load(std::memory_order_acquire);
+	if (changed) {
+		// The old retry deadline only applies to that format. A second
+		// rate change during the first second would otherwise mute playback
+		// until it expired, even if the new format is already usable.
+		a->render_retry_at = {};
+		if (a->has_render)
+			render_unavailable(a, "capture sample rate changed");
+	}
+	a->ch.store(info.info.raw.channels, std::memory_order_release);
+	a->rate.store(info.info.raw.rate, std::memory_order_release);
+	// Reconnect after this callback returns, without waiting for a timer tick.
+	if (changed)
+		a->wake.signal();
 	log_info(a, "capture negotiated: %d ch @ %d Hz, float32",
 		 a->ch.load(std::memory_order_acquire),
 		 a->rate.load(std::memory_order_acquire));
@@ -701,6 +875,11 @@ static void render_param_changed(void *data, uint32_t id, const struct spa_pod *
 	if (spa_format_audio_raw_parse(param, &info.info.raw) < 0)
 		return;
 
+	if (info.info.raw.channels != 2 || info.info.raw.format != SPA_AUDIO_FORMAT_F32 ||
+	    (int)info.info.raw.rate != a->rate.load(std::memory_order_acquire)) {
+		render_unavailable(a, "incompatible render format");
+		return;
+	}
 	a->render_rate.store(info.info.raw.rate, std::memory_order_relaxed);
 	log_info(a, "render negotiated: %d ch @ %d Hz, float32",
 		 info.info.raw.channels, info.info.raw.rate);
@@ -709,7 +888,7 @@ static void render_param_changed(void *data, uint32_t id, const struct spa_pod *
 static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
 {
 #if PW_CHECK_VERSION(0, 3, 50)
-	if (buffer->requested > 0)
+	if (a->has_buffer_request && buffer->requested > 0)
 		return buffer->requested;
 #endif
 	/* Ubuntu 22.04's PipeWire predates pw_buffer::requested. Its adapter
@@ -718,38 +897,93 @@ static uint64_t render_frame_request(FXPW *a, const pw_buffer *buffer)
 	if (match != nullptr && match->size > 0)
 		return match->size;
 	const auto *position = a->render_position.load(std::memory_order_acquire);
-	int rate = a->render_rate.load(std::memory_order_relaxed) > 0
-		? a->render_rate.load(std::memory_order_relaxed)
-		: a->rate.load(std::memory_order_acquire);
-	if (position != nullptr && position->clock.rate.denom > 0 && rate > 0)
-		return (uint64_t)ceil((double)position->clock.duration * rate *
-			position->clock.rate.num / position->clock.rate.denom);
+	int rate = a->render_rate.load(std::memory_order_relaxed);
+	if (rate <= 0)
+		rate = a->rate.load(std::memory_order_acquire);
+	if (position && position->clock.rate.denom && rate > 0) {
+		const auto &clock = position->clock;
+		const uint64_t scale = (uint64_t)rate * clock.rate.num;
+		const uint64_t denom = clock.rate.denom;
+		if (scale == denom)
+			return clock.duration;
+		// Round the two cycle boundaries, not every duration. At 44.1 kHz
+		// on a 48 kHz graph, five 256-frame cycles need 1176 frames, not
+		// 1180. Reduce the position first to preserve phase after days up.
+		const double start = clock.position % denom;
+		return (uint64_t)(ceil((start + clock.duration) * scale / denom) -
+			ceil(start * scale / denom));
+	}
 	return 0;
+}
+
+static bool ring_prefix_silent(const ring &r, size_t rd, size_t frames)
+{
+	const size_t offset = rd % RING_FRAMES;
+	const size_t first = std::min(frames, RING_FRAMES - offset);
+	return saucefx_gate_output_silent(r.buf + offset * 2, first * 2) &&
+		saucefx_gate_output_silent(r.buf, (frames - first) * 2);
+}
+
+static size_t trim_render_backlog(FXPW *a, size_t frames)
+{
+	auto &r = a->ring;
+	const size_t queued = ring_avail(&r);
+	if (queued <= frames) {
+		r.wake_backlog = 0;
+		return 0;
+	}
+	// Capture can still deliver the idle quantum when render already asks
+	// for smaller playback blocks. Keep one fixed allowance until the queue
+	// drains, even if a bigger render request fits it for just one cycle.
+	// Capture and render may round 44.1 kHz boundaries one frame apart.
+	const size_t rd = r.rd.load(std::memory_order_relaxed);
+	const size_t excess = queued - frames;
+	const size_t opening = r.opening_end.load(std::memory_order_relaxed) - rd;
+	if (!r.wake_backlog && opening && opening <= queued) {
+		const size_t rate = a->rate.load(std::memory_order_relaxed);
+		if (opening <= (1024 * rate + 47999) / 48000)
+			r.wake_backlog = opening;
+	}
+	if (excess <= frames)
+		return 0;
+
+	// Never cut the first audible samples after a full block of silent
+	// pre-roll. Discard the pre-roll alone if a second large block arrived.
+	if (r.wake_backlog && excess <= 2 * r.wake_backlog + 1) {
+		if (excess <= r.wake_backlog + 1 && !ring_prefix_silent(r, rd, excess))
+			return 0;
+		if (excess > r.wake_backlog + 1 && opening == r.wake_backlog &&
+		    ring_prefix_silent(r, rd, opening)) {
+			r.rd.store(rd + opening, std::memory_order_release);
+			return opening;
+		}
+	}
+	// Silence or a real stall. Consume only the prefix seen above, even
+	// if capture has since published more samples.
+	r.wake_backlog = 0;
+	r.rd.store(rd + excess, std::memory_order_release);
+	return excess;
 }
 
 static void render_process(void *data)
 {
 	FXPW *a = (FXPW *)data;
-	/* Discard queued audio on a device change. A reconnect must never play
-	 * seconds of old audio accumulated while a headset was disconnected. */
-	if (a->flush_render.exchange(false, std::memory_order_acq_rel))
-		a->frames_dropped += (long long)ring_trim(&a->ring, 0);
 	struct pw_buffer *b = pw_stream_dequeue_buffer(a->render);
 
 	if (b == NULL)
 		return;
 
-	struct spa_data *d = &b->buffer->datas[0];
-
-	if (d->data == NULL) {
-		d->chunk->size = 0;
+	struct spa_data *d = b->buffer && b->buffer->n_datas ? b->buffer->datas : nullptr;
+	if (!d || !d->chunk || !d->data || reinterpret_cast<uintptr_t>(d->data) % alignof(float)) {
+		if (d && d->chunk)
+			d->chunk->size = 0;
 		b->size = 0;
 		pw_stream_queue_buffer(a->render, b);
 		return;
 	}
 
-	const int nch = a->ch.load(std::memory_order_acquire) > 0
-		? a->ch.load(std::memory_order_acquire) : 2;
+	// Both streams negotiate interleaved stereo. The ring has a fixed stride.
+	constexpr int nch = 2;
 	long frames = (long)d->maxsize / (long)(sizeof(float) * nch);
 	/* maxsize is allocation capacity, not the current graph quantum. Filling
 	 * it can queue many cycles of audio (or silence) in PipeWire's adapter. */
@@ -764,14 +998,19 @@ static void render_process(void *data)
 		return;
 	}
 
-	/* Allow two cycles for capture/render callback ordering. A transient
-	 * stall must not become permanent lip-sync drift: resume from the newest
-	 * cycle rather than replaying hundreds of milliseconds of old audio. */
-	if (ring_avail(&a->ring) > (size_t)frames * 2)
-		a->frames_dropped += (long long)ring_trim(&a->ring, (size_t)frames);
-
 	size_t size_bytes = (size_t)frames * sizeof(float) * nch;
-	size_t got = ring_pop(&a->ring, (float *)d->data, (size_t)frames);
+	size_t got = 0;
+	if (!a->ring.consuming.test_and_set(std::memory_order_acquire)) {
+		// A first fresh block can already be queued after a device change
+		// or wake. Drop only the part before the cutoff, then allow two
+		// cycles for capture/render ordering without accumulating latency.
+		size_t discarded = ring_discard_stale(&a->ring);
+		discarded += trim_render_backlog(a, (size_t)frames);
+		got = ring_pop(&a->ring, (float *)d->data, (size_t)frames);
+		a->ring.consuming.clear(std::memory_order_release);
+		if (discarded)
+			a->frames_dropped += (long long)discarded;
+	}
 
 	if ((long)got < frames) {
 		a->underruns++;
@@ -780,6 +1019,7 @@ static void render_process(void *data)
 	}
 
 	d->chunk->offset = 0;
+	d->chunk->flags = 0;
 	d->chunk->size = (uint32_t)size_bytes;
 	d->chunk->stride = sizeof(float) * nch;
 	b->size = (uint64_t)frames;
@@ -787,16 +1027,14 @@ static void render_process(void *data)
 	pw_stream_queue_buffer(a->render, b);
 }
 
-static void render_state_changed(void *data, enum pw_stream_state,
+static void render_state_changed(void *data, enum pw_stream_state previous,
 				 enum pw_stream_state state, const char *error)
 {
 	auto *a = static_cast<FXPW *>(data);
-	if (state == PW_STREAM_STATE_PAUSED)
-		a->flush_render.store(true, std::memory_order_release);
-	if (state == PW_STREAM_STATE_ERROR) {
-		a->render_failed = true;
-		log_info(a, "output stream unavailable: %s", error != nullptr ? error : "unknown error");
-	}
+	if (previous == PW_STREAM_STATE_STREAMING && state == PW_STREAM_STATE_PAUSED)
+		ring_invalidate(&a->ring);
+	if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)
+		render_unavailable(a, error != nullptr ? error : "output stream disconnected");
 }
 
 static const struct pw_stream_events render_events = {
@@ -816,7 +1054,16 @@ static void on_global(void *data, uint32_t id, uint32_t permissions,
 {
 	FXPW *a = (FXPW *)data;
 
-	if (props == NULL || strcmp(type, PW_TYPE_INTERFACE_Node) != 0)
+	if (props == nullptr)
+		return;
+	if (!strcmp(type, PW_TYPE_INTERFACE_Metadata)) {
+		const auto *name = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+		if (name && !strcmp(name, "default") && (permissions & PW_PERM_W) &&
+		    version >= PW_VERSION_METADATA)
+			a->default_metadata_id = id;
+		return;
+	}
+	if (strcmp(type, PW_TYPE_INTERFACE_Node) != 0)
 		return;
 
 	const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
@@ -824,8 +1071,18 @@ static void on_global(void *data, uint32_t id, uint32_t permissions,
 		return;
 	const char *media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
 
-	if (a->sink_node_id == 0 && strcmp(name, a->sink_name) == 0) {
+	if (strcmp(name, a->sink_name) == 0 && media_class && !strcmp(media_class, "Audio/Sink")) {
+		const auto *path = spa_dict_lookup(props, PW_KEY_OBJECT_PATH);
+		if (path && "saucefx/" + a->lease.tag == path)
+			a->owned_node_id = id;
+		else if (a->sink_node_id != 0 || (path && strncmp(path, "saucefx/", 8) == 0)) {
+			// Another engine still using this name owns its own route.
+			a->output_nodes[id] = name;
+			return;
+		}
 		a->sink_node_id = id;
+		const auto *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
+		a->sink_serial = serial ? serial : "";
 		log_info(a, "virtual sink node %u (%s)", id, name);
 	}
 
@@ -833,12 +1090,28 @@ static void on_global(void *data, uint32_t id, uint32_t permissions,
 	    strcmp(media_class, "Audio/Sink") == 0 &&
 	    strcmp(name, a->sink_name) != 0) {
 		a->output_nodes[id] = name;
+		a->wake.signal();
 	}
 }
 
 static void on_global_remove(void *data, uint32_t id)
 {
 	FXPW *a = (FXPW *)data;
+
+	if (a->owned_node_id && id == a->owned_node_id) {
+		a->owned_node_id = 0;
+		a->lease.may_exist = false;
+	}
+	if (id == a->default_metadata_id)
+		a->default_metadata_id = 0;
+	if (a->output_nodes.erase(id)) {
+		// The server can reuse this number before the next worker update.
+		if (id == a->render_node_id)
+			a->render_node_id = 0;
+		a->wake.signal();
+	}
+	if (a->stop_requested)
+		return;
 
 	/* If our virtual sink dies out from under us (killed module, daemon
 	 * restart), rebuild the session: silently riding the default-node
@@ -852,13 +1125,19 @@ static void on_global_remove(void *data, uint32_t id)
 		bridge_failure(a, "virtual sink disappeared");
 		return;
 	}
-	a->output_nodes.erase(id);
 }
 
 /* A PipeWire (not just pipewire-pulse) restart can kill the core without
  * any global_remove arriving; the core error is the only witness then. */
-static void core_error(void *data, uint32_t, int, int, const char *message)
+static void core_error(void *data, uint32_t id, int, int result, const char *message)
 {
+	// Stream-local failures (e.g. an unplugged target) already reach the
+	// corresponding state_changed listener. Keep the virtual sink alive.
+	log_info(static_cast<FXPW *>(data), "PipeWire error on object %u (%d): %s",
+		id, result, message ? message : "unknown error");
+	if (result != -EPIPE && result != -ECONNRESET &&
+	    (id != PW_ID_CORE || result == -ENOENT))
+		return;
 	bridge_failure(static_cast<FXPW *>(data),
 		       message != nullptr ? message : "audio server error");
 }
@@ -875,16 +1154,8 @@ static const struct pw_registry_events registry_events = {
 };
 
 /* ------------------------------------------------------------------ */
-/* virtual sink lifecycle (pactl / pipewire-pulse)                     */
+/* Virtual sink lifecycle through the monitored Pulse connection. */
 
-/*
- * Our pulse module rows look like:
- *   <idx>\tmodule-null-sink\t sink_name=SauceFX sink_properties='device.description=SauceFX (fxpw-1234)'
- * The tag ties a module to its owning PID so that (a) stale-sink reaps
- * never hit a LIVE sibling instance and (b) the on-exit unload only ever
- * frees a module that still carries our own tag (pulse module indexes
- * get REUSED - a naive unload once killed a live peer's sink).
- */
 /* Field 22 of /proc/<pid>/stat. Unlike the PID, it survives PID reuse,
  * including Flatpak's PID namespace where every launch becomes PID 2. */
 static unsigned long long process_start_time(long pid)
@@ -955,167 +1226,157 @@ static bool process_alive(long pid, unsigned long long start_time)
 	return true;
 }
 
-/* Parse "fxpw-<pid>[-<starttime>]" out of a module argument. */
-static long tag_pid_of(const char *args)
+/* A PID inside a Flatpak belongs to that sandbox. Two live instances can
+ * have identical PIDs, and even start within one clock tick. The runtime
+ * directory is shared with native launches. A locked, unique file there
+ * lives as long as its engine, including across Pulse reconnects. */
+static void init_sink_lease(FXPW *a)
 {
-	const char *pat = strstr(args, "fxpw-");
-	if (pat == NULL)
-		return -1;
-	pat += strlen("fxpw-");
-	char *end = NULL;
-	long pid = strtol(pat, &end, 10);
-	return end == pat ? -1 : pid;
-}
-
-static unsigned long long tag_start_of(const char *args)
-{
-	const char *pat = strstr(args, "fxpw-");
-	if (pat == NULL)
-		return 0;
-	pat += strlen("fxpw-");
-	char *end = NULL;
-	(void)strtol(pat, &end, 10);
-	if (end == pat || *end != '-')
-		return 0;
-	++end;
-	char *start_end = NULL;
-	unsigned long long start = strtoull(end, &start_end, 10);
-	return start_end == end ? 0 : start;
-}
-
-/* A foreign module-null-sink may legitimately mention our sink name anywhere
- * in its row (a user-created "SauceFX-Speaker" or a description containing
- * it), so a reaping candidate is identified only by an exact
- * sink_name=<name> argument, never by a substring elsewhere in the row. */
-static bool row_names_sink(const char *line, const char *sink_name)
-{
-	size_t len = strlen(sink_name);
-	for (const char *p = strstr(line, "sink_name="); p != NULL;
-	     p = strstr(p + 1, "sink_name=")) {
-		const char *value = p + strlen("sink_name=");
-		if (strncmp(value, sink_name, len) == 0 &&
-		    (value[len] == '\0' || value[len] == ' ' || value[len] == '\t' ||
-		     value[len] == '\n' || value[len] == '\''))
-			return true;
-	}
-	return false;
-}
-
-static long unload_stale_sinks(const char *sink_name, const char *our_tag_unused)
-{
-	(void)our_tag_unused;
-	FILE *p = popen("pactl list short modules", "r");
-	if (p == NULL)
-		return 0;
-	long reaped = 0;
-	char line[768];
-	while (fgets(line, sizeof(line), p)) {
-		if (strstr(line, "module-null-sink") == NULL)
-			continue;
-		if (!row_names_sink(line, sink_name))
-			continue;
-		long idx = strtol(line, NULL, 10);
-		if (idx <= 0)
-			continue;
-		if (strstr(line, "fxpw-") == NULL) {
-			/* legacy, pre-tagging leftover */
-			char cmd[96];
-			snprintf(cmd, sizeof(cmd), "pactl unload-module %ld", idx);
-			if (system(cmd) == 0)
-				reaped++;
-			continue;
-		}
-		long pid = tag_pid_of(line);
-		unsigned long long started = tag_start_of(line);
-		if (started != 0 && process_alive(pid, started))
-			continue;          /* a live sibling instance */
-		if (started == 0 && pid == (long)getpid()) {
-			/* Pre-starttime tag in a PID namespace: every launch
-			 * reuses this PID, so the module is from a previous
-			 * incarnation even though /proc now shows it alive. */
-		} else if (started == 0 && process_alive(pid, 0)) {
-			continue;          /* a live sibling instance */
-		}
-		char cmd[96];
-		snprintf(cmd, sizeof(cmd), "pactl unload-module %ld", idx);
-		if (system(cmd) == 0)
-			reaped++;
-	}
-	pclose(p);
-	return reaped;
-}
-
-/* Remove a module carrying THIS instance's tag. unload_stale_sinks() skips
- * rows whose owning process is alive, so it never removes our own module
- * during a reconnect; without this a failed retry stacks a second sink. */
-static void unload_own_sink(FXPW *a)
-{
-	if (a->instance_tag[0] == '\0')
+	auto &lease = a->lease;
+	lease.tag = "fxpw-" + std::to_string(getpid()) + "-" +
+		std::to_string(process_start_time(getpid()));
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	if (!runtime || *runtime != '/')
 		return;
-	FILE *p = popen("pactl list short modules", "r");
-	if (p == NULL)
+	lease.directory = std::string(runtime) + "/app/io.github.sauucee.SauceFX/";
+	std::error_code ec;
+	std::filesystem::create_directories(lease.directory, ec);
+	if (ec)
 		return;
-	char line[1024];
-	while (fgets(line, sizeof(line), p)) {
-		if (strstr(line, "module-null-sink") == NULL ||
-		    strstr(line, a->instance_tag) == NULL)
-			continue;
-		long idx = strtol(line, NULL, 10);
-		if (idx <= 0)
-			continue;
-		char cmd[96];
-		snprintf(cmd, sizeof(cmd), "pactl unload-module %ld", idx);
-		if (system(cmd) == 0) {
-			log_info(a, "unloaded own sink module %ld", idx);
-			if (a->module_index == idx)
-				a->module_index = 0;
-		}
+	std::string path = lease.directory + lease.tag + "-XXXXXX";
+	int fd = mkostemp(path.data(), O_CLOEXEC);
+	if (fd == -1)
+		return;
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		unlink(path.c_str());
+		close(fd);
+		return;
 	}
-	pclose(p);
+	lease.tag = path.substr(lease.directory.size());
+	lease.fd = fd;
 }
 
-static int spawn_null_sink(FXPW *a)
+/* Recognize only the argument layout written by this bridge. A match on
+ * the sink name or a tag substring alone is not evidence of ownership. */
+static bool sink_tag(const std::string &arguments, const std::string &sink,
+		     std::string &tag)
 {
-	unload_own_sink(a);
-	unload_stale_sinks(a->sink_name, a->instance_tag);
+	const std::string prefix = "sink_name=" + sink + " sink_properties=";
+	const auto current = prefix + "'device.description=SauceFX object.path=saucefx/";
+	const auto legacy = prefix + "device.description=SauceFX (";
+	if (arguments.compare(0, current.size(), current) == 0 && arguments.back() == '\'')
+		tag = arguments.substr(current.size(), arguments.size() - current.size() - 1);
+	else if (arguments.compare(0, legacy.size(), legacy) == 0 && arguments.back() == ')')
+		tag = arguments.substr(legacy.size(), arguments.size() - legacy.size() - 1);
+	else
+		return false;
+	return tag.compare(0, 5, "fxpw-") == 0;
+}
 
-	char cmd[512];
-	snprintf(cmd, sizeof(cmd),
-		 "pactl load-module module-null-sink sink_name=%s "
-		 "sink_properties='device.description=SauceFX (%s)' "
-		 "2>/dev/null",
-		 a->sink_name, a->instance_tag);
+/* Older modules used only PID and start time. New tags additionally
+ * require positive evidence of an abandoned lease. A missing lease may
+ * simply mean the other process has a different runtime directory. */
+static bool abandoned_sink(const SinkLease &ours, const std::string &tag,
+			   SinkLease &abandoned)
+{
+	const char *pid_text = tag.c_str() + 5;
+	char *end = nullptr;
+	long pid = strtol(pid_text, &end, 10);
+	if (pid <= 0 || pid > INT_MAX || end == pid_text || *end != '-')
+		return false;
+	const char *start_text = end + 1;
+	unsigned long long start = strtoull(start_text, &end, 10);
+	if (end == start_text || !start)
+		return false;
+	if (!*end)
+		return !process_alive(pid, start);
+	if (*end != '-' || strlen(end + 1) != 6 || ours.directory.empty() ||
+	    tag.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") != std::string::npos)
+		return false;
+	std::string path = ours.directory + tag;
+	int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0)
+		return false;
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		close(fd);
+		return false;
+	}
+	abandoned.fd = fd;
+	abandoned.directory = ours.directory;
+	abandoned.tag = tag;
+	abandoned.may_exist = true;
+	return true;
+}
 
-	FILE *p = popen(cmd, "r");
-	if (p == NULL)
-		return -1;
+enum class SinkResult { Ok, Unavailable, NameConflict };
 
-	char line[128] = "";
-	bool got = fgets(line, sizeof(line), p) != NULL;
-	pclose(p);
-	if (!got)
-		return -1;
+static SinkResult remove_sinks(FXPW *a, bool reap_stale,
+			       saucefx::StartupCancellation *cancel = nullptr)
+{
+	std::vector<saucefx::SinkModule> modules;
+	if (!a->outputs->listNullSinks(modules, cancel))
+		return SinkResult::Unavailable;
+	bool recognized = false;
+	for (const auto &module : modules) {
+		std::string tag;
+		if (!sink_tag(module.arguments, a->sink_name, tag)) {
+			// A user's own null sink with the exact name must not be
+			// replaced or mistaken for our capture target.
+			if (reap_stale && (" " + module.arguments + " ").find(
+				" sink_name=" + std::string(a->sink_name) + " ") != std::string::npos) {
+				return SinkResult::NameConflict;
+			}
+			continue;
+		}
+		recognized = true;
+		SinkLease abandoned;
+		if (tag != a->lease.tag && (!reap_stale || !abandoned_sink(a->lease, tag, abandoned)))
+			continue;
+		if (!a->outputs->unloadNullSink(module, cancel))
+			return SinkResult::Unavailable;
+		abandoned.may_exist = false;
+		log_info(a, "unloaded virtual sink module %u (%s)", module.index, tag.c_str());
+	}
+	a->lease.may_exist = false;
+	// A hardware device or another kind of module can also own this name.
+	if (reap_stale && !recognized && a->outputs->snapshot()->virtualSinkPresent)
+		return SinkResult::NameConflict;
+	return SinkResult::Ok;
+}
 
-	char *end = NULL;
-	long idx = strtol(line, &end, 10);
-	if (line == end || idx <= 0)
-		return -1;
-
-	a->module_index = idx;
-	log_info(a, "created virtual sink '%s' tagged '%s' (pulse module %ld)",
-		 a->sink_name, a->instance_tag, idx);
-	return 0;
+static SinkResult spawn_null_sink(FXPW *a, saucefx::StartupCancellation *cancel = nullptr)
+{
+	auto result = remove_sinks(a, true, cancel);
+	if (result != SinkResult::Ok)
+		return result;
+	if (cancel && cancel->requested())
+		return SinkResult::Unavailable;
+	const auto args = "sink_name=" + std::string(a->sink_name) +
+		" sink_properties='device.description=SauceFX object.path=saucefx/" + a->lease.tag + "'";
+	// A timeout cannot tell us whether the server installed the module.
+	a->lease.may_exist = true;
+	if (!a->outputs->loadNullSink(args, cancel)) {
+		// A reply can be lost after creation. A fresh successful listing
+		// resolves ownership, otherwise keep the lease for recovery. Bound
+		// this final cleanup even if Quit arrived during the load itself.
+		if (cancel)
+			a->outputs->beginShutdown();
+		remove_sinks(a, false);
+		return SinkResult::Unavailable;
+	}
+	log_info(a, "created virtual sink '%s' tagged '%s'", a->sink_name, a->lease.tag.c_str());
+	return SinkResult::Ok;
 }
 
 /* ------------------------------------------------------------------ */
 /* state machine (runs on the pw loop via timer)                       */
 
-static const spa_pod *stream_format(spa_pod_builder &builder)
+static const spa_pod *stream_format(spa_pod_builder &builder, uint32_t rate = 0)
 {
 	struct spa_audio_info_raw info{};
 	info.format = SPA_AUDIO_FORMAT_F32;
 	info.channels = 2;
-	info.rate = 0;
+	info.rate = rate;
 	info.position[0] = SPA_AUDIO_CHANNEL_FL;
 	info.position[1] = SPA_AUDIO_CHANNEL_FR;
 	return spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
@@ -1130,16 +1391,25 @@ static void disconnect_render(FXPW *a)
 		pw_stream_destroy(a->render);
 		a->render = nullptr;
 	}
+	// There is no render consumer until we connect the next stream. Make
+	// room now for its first capture, even if the old output stalled with
+	// a full ring. The new connection still marks any in-flight old block.
+	if (!a->ring.consuming.test_and_set(std::memory_order_acquire)) {
+		const size_t dropped = ring_flush(&a->ring);
+		a->ring.consuming.clear(std::memory_order_release);
+		if (dropped)
+			a->frames_dropped += (long long)dropped;
+	}
 	a->render_rate_match.store(nullptr, std::memory_order_release);
 	a->render_position.store(nullptr, std::memory_order_release);
+	a->render_rate.store(0, std::memory_order_relaxed);
 	a->render_node_id = 0;
 }
 
-static void connect_render(FXPW *a, const std::string &name, uint32_t id)
+static bool connect_render(FXPW *a, const std::string &name, uint32_t id)
 {
 	disconnect_render(a);
 	a->render_failed = false;
-	a->render_retry_ms = a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
 	/* The default is often our own virtual sink. Neither WirePlumber's
 	 * default changes nor unplugging a headset may send DSP output there. */
 	auto *props = pw_properties_new(
@@ -1147,45 +1417,48 @@ static void connect_render(FXPW *a, const std::string &name, uint32_t id)
 		PW_KEY_MEDIA_CATEGORY, "Playback",
 		PW_KEY_NODE_NAME, "saucefx.render",
 		PW_KEY_NODE_LATENCY, STREAM_LATENCY,
+		"node.passive", "true",
+		"node.group", a->lease.tag.c_str(),
+		"node.link-group", a->lease.tag.c_str(),
 		PW_KEY_TARGET_OBJECT, name.c_str(),
 		"node.dont-move", "true",
 		"node.dont-fallback", "true",
 		NULL);
-	a->render = pw_stream_new(a->core, "SauceFX - render", props);
-	if (a->render == nullptr)
-		return;
+	a->render = props ? pw_stream_new(a->core, "SauceFX - render", props) : nullptr;
+	if (a->render == nullptr) {
+		log_info(a, "cannot create output stream for %s", name.c_str());
+		return false;
+	}
 	spa_zero(a->render_listener);
 	pw_stream_add_listener(a->render, &a->render_listener, &render_events, a);
 	uint8_t pod[1024];
 	spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod, sizeof(pod));
-	const spa_pod *params[] = {stream_format(builder)};
-	a->flush_render.store(true, std::memory_order_release);
+	const spa_pod *params[] = {stream_format(builder, a->rate.load(std::memory_order_acquire))};
+	ring_invalidate(&a->ring);
 	if (pw_stream_connect(a->render, PW_DIRECTION_OUTPUT, id,
 		static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT |
 			PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS),
-		params, 1) < 0) {
+		params, 1) < 0 || a->render_failed) {
 		disconnect_render(a);
-		return;
+		log_info(a, "cannot connect output stream to %s", name.c_str());
+		return false;
 	}
-	a->render_node_id = id;
 	a->has_render.store(true, std::memory_order_release);
 	log_info(a, "render target: %s (node %u)", name.c_str(), id);
+	return true;
 }
 
 static void update_output(FXPW *a)
 {
-	if (a->capture == nullptr)
+	if (a->capture == nullptr || a->rate.load(std::memory_order_acquire) == 0)
 		return;
-	/* The GUI thread holds output_mutex across its blocking
-	 * default/port commands, and this timer shares the PipeWire loop
-	 * thread with the audio callbacks; skip the tick instead of ever
-	 * making the audio path wait behind a UI command. */
+	// Do not hold up the graph while the GUI publishes a new preference.
 	std::unique_lock<std::mutex> lock(a->output_mutex, std::try_to_lock);
 	if (!lock.owns_lock())
 		return;
 	auto snapshot = a->outputs->snapshot();
 	auto &state = a->output_state;
-	const auto *target = saucefx::chooseOutput(snapshot, state.preferred_name,
+	const auto *target = saucefx::chooseOutput(*snapshot, state.preferred_name,
 						  state.preferred_port);
 	uint32_t id = 0;
 	if (target != nullptr)
@@ -1200,22 +1473,30 @@ static void update_output(FXPW *a)
 		disconnect_render(a);
 		state.active_name[0] = state.active_port[0] = '\0';
 	} else {
-		if (id != a->render_node_id || a->render_failed) {
-			if (!a->render_failed ||
-			    a->clock_ms.load(std::memory_order_relaxed) >= a->render_retry_ms)
-				connect_render(a, target->name, id);
+		// Retry limits belong to the failing device. Do not leave the
+		// fallback muted for a second after a quick plug and unplug.
+		if (id != a->render_node_id || (a->render_failed &&
+		    std::chrono::steady_clock::now() >= a->render_retry_at)) {
+			a->render_failed = !connect_render(a, target->name, id);
+			a->render_node_id = id;
+			a->render_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
 		}
-		if (a->render_node_id != 0) {
+		if (a->has_render) {
 			snprintf(state.active_name, sizeof(state.active_name), "%s", target->name.c_str());
 			snprintf(state.active_port, sizeof(state.active_port), "%s", target->activePort.c_str());
+		} else {
+			state.active_name[0] = state.active_port[0] = '\0';
 		}
 		/* A remembered jack can return on the same ALSA sink, or after
 		 * a Bluetooth profile switch recreates its sink. */
 		std::string port;
-		if (target->name == state.preferred_name &&
-		    state.preferred_port[0] != '\0' && target->available(state.preferred_port))
-			port = state.preferred_port;
-		else if (!target->ports.empty() && !target->available(target->activePort)) {
+		if ((state.routed || a->port_pending) && target->name == state.preferred_name &&
+		    target->hasAvailablePort(state.preferred_port)) {
+			if (target->activePort == state.preferred_port)
+				a->port_pending = false;
+			else
+				port = state.preferred_port;
+		} else if (state.routed && !target->ports.empty() && !target->available(target->activePort)) {
 			const saucefx::OutputPort *best = nullptr;
 			for (const auto &p : target->ports)
 				if (p.available && (best == nullptr || p.priority > best->priority))
@@ -1230,22 +1511,57 @@ static void update_output(FXPW *a)
 				a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
 		}
 	}
-	if (snapshot.connected &&
+	if (snapshot->connected && !snapshot->pendingDefaults &&
 	    a->clock_ms.load(std::memory_order_relaxed) >= a->route_retry_ms) {
-		if (state.routed && snapshot.defaultSink != a->sink_name) {
+		if (state.routed && snapshot->defaultSink != a->sink_name) {
 			/* An OS headset/default change updates automaticSink. Keep
 			 * system streams going through the processor after retargeting. */
 			a->outputs->requestDefault(a->sink_name);
 			a->route_retry_ms =
 				a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
 		} else if (!state.routed && a->restore_pending && target != nullptr) {
-			a->outputs->requestDefault(target->name);
-			a->route_retry_ms =
-				a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
-			if (snapshot.defaultSink != a->sink_name)
+			// A request can be rejected or lost as Pulse reconnects. Only
+			// the server's next snapshot can confirm the physical default.
+			if (snapshot->defaultSink == target->name) {
 				a->restore_pending = false;
+			} else {
+				a->outputs->requestDefault(target->name);
+				a->route_retry_ms =
+					a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
+			}
 		}
 	}
+}
+
+static void sync_capture_hold(FXPW *a)
+{
+	if (!a->capture)
+		return;
+	const bool hold = !a->settled.load(std::memory_order_acquire);
+	if (hold != a->holding_capture) {
+		// Releasing the latency request also asks PipeWire to recalculate
+		// scheduling. Changing always-process alone can leave the graph
+		// running indefinitely until an unrelated link changes.
+		const spa_dict_item items[] = {
+			{PW_KEY_NODE_ALWAYS_PROCESS, hold ? "true" : "false"},
+			{PW_KEY_NODE_LATENCY, hold ? STREAM_LATENCY : "1024/48000"},
+		};
+		const spa_dict props = SPA_DICT_INIT(items, 2);
+		if (pw_stream_update_properties(a->capture, &props) >= 0)
+			a->holding_capture = hold;
+	}
+}
+
+static void stream_changed(void *data, int fd, uint32_t)
+{
+	eventfd_t events;
+	if (eventfd_read(fd, &events) < 0)
+		return;
+	auto *a = static_cast<FXPW *>(data);
+	if (!a->capture || a->stop_requested || a->failed || a->reconnect_requested)
+		return;
+	sync_capture_hold(a);
+	update_output(a);
 }
 
 static void connect_streams(FXPW *a)
@@ -1257,14 +1573,25 @@ static void connect_streams(FXPW *a)
 	/* Capture: pinned to the SauceFX sink's monitor. "node.dont-move"
 	 * keeps WirePlumber's default metadata ("target.node = -1" = follow
 	 * the default) from overriding our target - without it WP drops the
-	 * pin and the capture rides whatever the current default is. */
+	 * pin and the capture rides whatever the current default is. A live
+	 * sibling may have the same name, so use this node's unique serial. */
+	// Link the two halves of this instance to the same driver. Both links
+	// stay connected while idle, so the next player wakes them without a
+	// reconnection. Hold capture initially for format negotiation, preset
+	// setup and the normal silence guards, even with no player connected.
+	a->holding_capture = true;
+	a->settled.store(false, std::memory_order_release);
 	struct pw_properties *pc = pw_properties_new(
 		PW_KEY_MEDIA_TYPE, "Audio",
 		PW_KEY_MEDIA_CATEGORY, "Capture",
 		PW_KEY_NODE_NAME, "saucefx.capture",
 		PW_KEY_NODE_LATENCY, STREAM_LATENCY,
+		"node.passive", "true",
+		"node.group", a->lease.tag.c_str(),
+		"node.link-group", a->lease.tag.c_str(),
+		PW_KEY_NODE_ALWAYS_PROCESS, "true",
 		PW_KEY_STREAM_CAPTURE_SINK, "true",
-		PW_KEY_TARGET_OBJECT, a->sink_name,
+		PW_KEY_TARGET_OBJECT, a->sink_serial.empty() ? a->sink_name : a->sink_serial.c_str(),
 		"node.dont-move", "true",
 		"node.dont-fallback", "true",
 		NULL);
@@ -1296,6 +1623,8 @@ static void connect_streams(FXPW *a)
 
 static void timer_tick(FXPW *a, uint64_t expirations)
 {
+	if (a->stop_requested || a->failed || a->reconnect_requested)
+		return;
 	const double now = a->clock_ms.load(std::memory_order_relaxed) +
 			   100.0 * (expirations > 0 ? (double)expirations : 1.0);
 	a->clock_ms.store(now, std::memory_order_relaxed);
@@ -1313,26 +1642,26 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 		}
 		break;
 
-	case FXPW_STATE_PREFILL:
-		/* Retain the public startup state code, but do not build an audio
-		 * prefill. Capture intentionally drops audio until an output exists. */
-		if (a->rate.load(std::memory_order_acquire) > 0 || now > 2000.0) {
+	case FXPW_STATE_PREFILL: {
+		// A timeout is not a usable stream. A session manager may be
+		// absent, or the monitor may disappear while negotiating.
+		const auto stream_state = a->capture ? pw_stream_get_state(a->capture, nullptr)
+			: PW_STREAM_STATE_UNCONNECTED;
+		if (a->rate.load(std::memory_order_acquire) == 0 ||
+		    (stream_state != PW_STREAM_STATE_PAUSED && stream_state != PW_STREAM_STATE_STREAMING)) {
+			if (now > 5000.0)
+				bridge_failure(a, "capture did not negotiate an audio format");
+			break;
+		}
+		{
 			a->state.store(FXPW_STATE_RUN, std::memory_order_release);
 			a->stats_ms = now;
-			/* A session that reaches RUN clears the reconnect backoff:
-			 * the next loss should recover quickly, not at the cap. */
 			a->reconnect_backoff_ms = 500;
-			/* The stream may already have gone PAUSED/STREAMING before
-			 * `ready` was raised (state_changed is gated on ready), and
-			 * no further state change would ever report it. */
-			if (a->capture != nullptr) {
-				enum pw_stream_state st = pw_stream_get_state(a->capture, NULL);
-				if (st == PW_STREAM_STATE_PAUSED ||
-				    st == PW_STREAM_STATE_STREAMING)
-					a->connected.store(true, std::memory_order_release);
-			}
+			a->connected.store(true, std::memory_order_release);
 			{
 				std::lock_guard<std::mutex> lk(a->mtx);
+				if (a->stop_requested || a->failed)
+					return;
 				a->ready = true;
 			}
 			a->cv.notify_all();
@@ -1342,8 +1671,12 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 				 "DSP-processed.", a->sink_name);
 		}
 		break;
+	}
 
 	case FXPW_STATE_RUN:
+		// A transient property-update failure might not generate another
+		// transition, especially when the graph has just gone to sleep.
+		sync_capture_hold(a);
 		if (now - a->stats_ms >= 5000.0) {
 			a->stats_ms = now;
 			const int cur_rate = a->rate.load(std::memory_order_acquire);
@@ -1363,12 +1696,152 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 /* ------------------------------------------------------------------ */
 /* worker thread: owns every pw object end to end                      */
 
-	/* ------------------------------------------------------------------ */
+/* Removing a node makes WirePlumber choose a temporary output, but leaves
+ * the missing node configured as the default for the next launch. When
+ * Pulse is unavailable, restore the same physical choice on the graph. */
+static constexpr auto configured_sink_key = "default.configured.audio.sink";
+
+static void set_native_default(pw_metadata *metadata, const std::string &name)
+{
+	if (name.empty()) {
+		pw_metadata_set_property(metadata, PW_ID_CORE, configured_sink_key, nullptr, nullptr);
+		return;
+	}
+	std::string quoted(6 * name.size() + 3, '\0');
+	quoted.resize(spa_json_encode_string(quoted.data(), quoted.size(), name.c_str()));
+	const std::string value = "{\"name\":" + quoted + "}";
+	pw_metadata_set_property(metadata, PW_ID_CORE, configured_sink_key, "Spa:String:JSON", value.c_str());
+}
+
+/* Pulse can disappear while the native graph remains live. Release our
+ * configured default before tearing down that graph, including on a
+ * reconnect. A live engine reasserts its route once Pulse returns. */
+static void release_native_default(FXPW *a, const saucefx::OutputDevice *target = nullptr)
+{
+	const auto metadata_id = a->default_metadata_id;
+	if (!metadata_id || !a->ready)
+		return;
+	auto snapshot = a->outputs->snapshot();
+	std::string preferred;
+	if (target) {
+		preferred = target->name;
+	} else {
+		std::lock_guard<std::mutex> lock(a->output_mutex);
+		if (!a->output_state.routed && !a->restore_pending && !snapshot->pendingDefaults)
+			return;
+		preferred = a->make_default ? a->previous_default : a->output_state.preferred_name;
+	}
+	auto *metadata = static_cast<pw_metadata *>(pw_registry_bind(a->registry,
+		metadata_id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0));
+	if (!metadata)
+		return;
+	// Inspect the current configured name before writing. A stale Pulse
+	// snapshot cannot establish whether the user has since changed it.
+	struct ConfiguredSink {
+		const char *expected;
+		bool seen = false;
+		bool matches = false;
+	} configured{a->sink_name};
+	static const pw_metadata_events events = {
+		PW_VERSION_METADATA_EVENTS,
+		.property = [](void *data, uint32_t subject, const char *key, const char *, const char *value) {
+			if (subject != PW_ID_CORE || (key && strcmp(key, configured_sink_key)))
+				return 0;
+			auto &sink = *static_cast<ConfiguredSink *>(data);
+			sink.seen = true;
+			sink.matches = false;
+			if (!key || !value)
+				return 0;
+			spa_json json, object;
+			spa_json_init(&json, value, strlen(value));
+			char field[32], name[512];
+			if (spa_json_enter_object(&json, &object) > 0 &&
+			    spa_json_get_string(&object, field, sizeof(field)) > 0 && !strcmp(field, "name") &&
+			    spa_json_get_string(&object, name, sizeof(name)) > 0)
+				sink.matches = !strcmp(name, sink.expected);
+			return 0;
+		},
+	};
+	spa_hook listener{};
+	if (pw_metadata_add_listener(metadata, &listener, &events, &configured) >= 0) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+		bool sent = false;
+		while (a->default_metadata_id == metadata_id && std::chrono::steady_clock::now() < deadline) {
+			const int rc = pw_loop_iterate(a->loop, 25);
+			if (rc < 0 && rc != -EINTR)
+				break;
+			if (!configured.seen)
+				continue;
+			if (!configured.matches || a->default_metadata_id != metadata_id)
+				break;
+			if (sent)
+				continue;
+			auto present = [&](const std::string &name) {
+				for (const auto &node : a->output_nodes)
+					if (node.second == name)
+						return true;
+				return false;
+			};
+			if (present(a->sink_name))
+				break;
+			if (!present(preferred) || saucefx::isFallbackSink(preferred))
+				preferred = snapshot->automaticSink;
+			set_native_default(metadata, present(preferred) ? preferred : "");
+			sent = true;
+		}
+		spa_hook_remove(&listener);
+	}
+	pw_proxy_destroy(reinterpret_cast<pw_proxy *>(metadata));
+}
+
+/* The Pulse compatibility server and native graph can stall independently.
+ * Give normal restore/unload a shared deadline. If Pulse is unresponsive,
+ * remove only the PipeWire node carrying this launch's exact lease; a name
+ * or an old Pulse module index alone does not establish ownership. */
+static void stop_sink(FXPW *a)
+{
+	auto snapshot = a->outputs->snapshot();
+	const saucefx::OutputDevice *restore = nullptr;
+	if (snapshot->pendingDefaults || ((a->output_state.routed || a->restore_pending) &&
+	    (snapshot->defaultSink == a->sink_name || saucefx::isFallbackSink(snapshot->defaultSink)))) {
+		// --out only selects the CLI's render target. Unlike an explicit
+		// change in the app it must not replace the user's default on exit.
+		restore = a->make_default ? saucefx::chooseOutput(*snapshot, a->previous_default) :
+			saucefx::chooseOutput(*snapshot, a->output_state.preferred_name,
+				a->output_state.preferred_port);
+		const bool restored = restore && a->outputs->restoreDefault(restore->name);
+		if (!restored && a->owned_node_id && !a->reconnect_requested)
+			release_native_default(a, restore);
+	}
+	if (!a->lease.may_exist || remove_sinks(a, false) == SinkResult::Ok)
+		return;
+	if (a->registry && a->owned_node_id && !a->reconnect_requested) {
+		if (pw_registry_destroy(a->registry, a->owned_node_id) < 0) {
+			log_info(a, "virtual sink removal rejected by PipeWire");
+			return;
+		}
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+		while (a->owned_node_id && std::chrono::steady_clock::now() < deadline) {
+			int rc = pw_loop_iterate(a->loop, 30);
+			if (rc < 0 && rc != -EINTR)
+				break;
+		}
+		if (!a->owned_node_id) {
+			// The registry confirmed removal of this exact tagged node.
+			// Keep leases only for unconfirmed removals and hard crashes.
+			a->lease.may_exist = false;
+			log_info(a, "removed the tagged virtual sink through PipeWire");
+			return;
+		}
+	}
+	log_info(a, "could not unload the virtual sink; it will be checked at next launch");
+}
 
 static void session_teardown(FXPW *a)
 {
 	disconnect_render(a);
 	if (a->capture) {
+		spa_hook_remove(&a->capture_listener);
 		pw_stream_set_active(a->capture, false);
 		pw_stream_destroy(a->capture);
 		a->capture = NULL;
@@ -1391,12 +1864,17 @@ static void session_teardown(FXPW *a)
 		a->ctx = NULL;
 	}
 	if (a->loop) {
-		std::lock_guard<std::mutex> lk(a->mtx);
-		pw_main_loop_destroy(a->loop);
+		if (a->stream_event) {
+			pw_loop_destroy_source(a->loop, a->stream_event);
+			a->stream_event = nullptr;
+		}
+		pw_loop_destroy(a->loop);
 		a->loop = NULL;
 	}
 	/* Per-session graph state; preferences, DSP and power stay intact. */
 	a->sink_node_id = 0;
+	a->owned_node_id = 0;
+	a->default_metadata_id = 0;
 	a->render_node_id = 0;
 	a->render_failed = false;
 	a->output_nodes.clear();
@@ -1407,7 +1885,7 @@ static void session_teardown(FXPW *a)
 	a->render_position.store(nullptr, std::memory_order_release);
 	a->route_retry_ms = 0.0;
 	a->port_retry_ms = 0.0;
-	a->render_retry_ms = 0.0;
+	a->render_retry_at = {};
 	/* retry_ms is an absolute deadline on clock_ms, which restarts from 0
 	 * below; a stale value from the previous session would delay a
 	 * still-pending preset push (and the powerOn inside that branch) for
@@ -1416,9 +1894,70 @@ static void session_teardown(FXPW *a)
 	 * freed by the GUI thread, neither of which this thread coordinates
 	 * with here. dsp_setup() treats a mismatched session as due now. */
 	a->session_seq.fetch_add(1, std::memory_order_acq_rel);
+	if (a->dsp)
+		a->dsp->resetAudioHistory();
+	a->spectrum_frames = 0;
+	saucefx_gate_reset(&a->gate);
 	a->clock_ms.store(0.0, std::memory_order_relaxed);
-	a->timer = NULL; /* destroyed with the loop */
 	a->connected.store(false, std::memory_order_release);
+}
+
+/* Only the worker ever touches the PipeWire loop. An early Quit used to
+ * race publication of a main loop, leaving join() stuck if the quit was
+ * issued before run(). Polling the sticky flags around a bounded iterate
+ * also covers the gap between the final check and entering the loop. */
+static void run_session(FXPW *a)
+{
+	a->loop = pw_loop_new(NULL);
+	if (!a->loop)
+		return bridge_failure(a, "cannot create PipeWire loop");
+	a->ctx = pw_context_new(a->loop, NULL, 0);
+	if (!a->ctx)
+		return bridge_failure(a, "pw_context_new failed");
+	a->core = pw_context_connect(a->ctx, NULL, 0);
+	if (!a->core)
+		return bridge_failure(a, "cannot connect to PipeWire core");
+	a->registry = pw_core_get_registry(a->core, PW_VERSION_REGISTRY, 0);
+	if (!a->registry)
+		return bridge_failure(a, "cannot access PipeWire registry");
+	spa_zero(a->registry_listener);
+	pw_registry_add_listener(a->registry, &a->registry_listener, &registry_events, a);
+	spa_zero(a->core_listener);
+	pw_core_add_listener(a->core, &a->core_listener, &core_events, a);
+	a->core_listener_added = true;
+
+	a->stream_event = pw_loop_add_io(a->loop, a->wake.fd, SPA_IO_IN, false, stream_changed, a);
+	if (!a->stream_event)
+		return bridge_failure(a, "cannot schedule PipeWire stream changes");
+
+	log_info(a, "waiting for the '%s' node...", a->sink_name);
+	pw_loop_enter(a->loop);
+	using namespace std::chrono;
+	auto tick = steady_clock::now();
+	while (!a->stop_requested && !a->failed && !a->reconnect_requested) {
+		// While asleep, wake on actual stream, routing or stop events. The
+		// one-second fallback services retries even after a missed event.
+		const bool idle = !a->holding_capture && a->settled && a->state == FXPW_STATE_RUN;
+		const auto next = tick + milliseconds(idle ? 1000 : 100);
+		const auto timeout = ceil<milliseconds>(next - steady_clock::now()).count();
+		int rc = pw_loop_iterate(a->loop, timeout > 0 ? (int)timeout : 0);
+		if (rc < 0 && rc != -EINTR) {
+			bridge_failure(a, "PipeWire event loop failed");
+			break;
+		}
+		const auto elapsed = duration_cast<milliseconds>(steady_clock::now() - tick).count() / 100;
+		if (elapsed > 0) {
+			tick += milliseconds(elapsed * 100);
+			timer_tick(a, elapsed);
+		}
+	}
+	if (!a->lease.may_exist)
+		release_native_default(a);
+	if (a->stop_requested) {
+		a->sink_stop_attempted = true;
+		stop_sink(a);
+	}
+	pw_loop_leave(a->loop);
 }
 
 static void bridge_thread_main(FXPW *a)
@@ -1426,43 +1965,10 @@ static void bridge_thread_main(FXPW *a)
 	pw_init(NULL, NULL);
 	a->reconnect_backoff_ms = 500;
 
-	for (;;) {
+	while (!a->stop_requested && !a->failed) {
 		a->reconnect_requested.store(false, std::memory_order_release);
-		if (a->state.load(std::memory_order_acquire) != FXPW_STATE_ERROR)
-			a->state.store(FXPW_STATE_WAIT, std::memory_order_release);
-
-		a->loop = pw_main_loop_new(NULL);
-		a->ctx = pw_context_new(pw_main_loop_get_loop(a->loop), NULL, 0);
-		if (a->ctx == NULL) {
-			bridge_failure(a, "pw_context_new failed");
-		} else if ((a->core = pw_context_connect(a->ctx, NULL, 0)) == NULL) {
-			bridge_failure(a, "cannot connect to PipeWire core");
-		} else {
-			a->registry = pw_core_get_registry(a->core, PW_VERSION_REGISTRY, 0);
-			spa_zero(a->registry_listener);
-			pw_registry_add_listener(a->registry, &a->registry_listener,
-						 &registry_events, a);
-			spa_zero(a->core_listener);
-			pw_core_add_listener(a->core, &a->core_listener, &core_events, a);
-			a->core_listener_added = true;
-
-			/* registry global events only dispatch inside the loop, so
-			 * the whole bring-up runs as a state machine on this timer
-			 * (100 ms ticks). */
-			a->timer = pw_loop_add_timer(pw_main_loop_get_loop(a->loop),
-						     [](void *data, uint64_t expirations) {
-							     timer_tick((FXPW *)data, expirations);
-						     }, a);
-			struct timespec iv;
-			iv.tv_sec = 0;
-			iv.tv_nsec = 100 * 1000 * 1000;
-			pw_loop_update_timer(pw_main_loop_get_loop(a->loop), a->timer,
-					     &iv, &iv, false);
-
-			log_info(a, "waiting for the '%s' node...", a->sink_name);
-
-			pw_main_loop_run(a->loop);
-		}
+		a->state.store(FXPW_STATE_WAIT, std::memory_order_release);
+		run_session(a);
 
 		if (!a->failed && !a->ready)
 			set_error(a, "pipeline stopped before running");
@@ -1479,30 +1985,22 @@ static void bridge_thread_main(FXPW *a)
 		for (;;) {
 			if (!wait_unless_stopped(a, a->reconnect_backoff_ms))
 				break;
-			if (spawn_null_sink(a) == 0)
-				break;
-			log_info(a, "virtual sink respawn failed; retrying");
+			// Pulse can recreate the sink while capture still fails. Only
+			// a negotiated stream entering RUN resets the retry delay.
 			if (a->reconnect_backoff_ms < 4000)
 				a->reconnect_backoff_ms *= 2;
+			if (spawn_null_sink(a) == SinkResult::Ok)
+				break;
+			log_info(a, "virtual sink respawn failed; retrying");
 		}
 		if (a->stop_requested.load(std::memory_order_acquire))
 			break;
 	}
 
 	pw_deinit();
-
-	{
-		std::lock_guard<std::mutex> lk(a->mtx);
-		a->ready = true;   /* release a possibly-waiting start() */
-	}
-	a->cv.notify_all();
 }
 
-/* Virtual sink names accepted at the fxpw_start() boundary: 1..cap-1
- * characters from [A-Za-z0-9_.-]. spawn_null_sink() interpolates the
- * name unquoted into the pactl command line it hands to popen(), so
- * anything that could split the shell word or start a second argument
- * is rejected here, before the name is copied or a shell is spawned. */
+/* Keep sink names unambiguous in Pulse module arguments. */
 static bool sink_name_is_safe(const char *s, size_t cap)
 {
 	size_t len = strlen(s);
@@ -1526,6 +2024,12 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 			     fxpw_cancel_fn cancel, void *ctx)
 {
 	FXPW *a;
+	saucefx::StartupCancellation startup{cancel, ctx};
+	if (startup.requested()) {
+		if (err && errsz > 0)
+			snprintf(err, errsz, "startup cancelled");
+		return nullptr;
+	}
 
 	/* Value-initialize the C fields and construct the C++ synchronization,
 	 * strings and device monitor normally. calloc cannot construct them. */
@@ -1534,9 +2038,11 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 		if (err) snprintf(err, errsz, "out of memory");
 		return NULL;
 	}
-	/* sink_name reaches the popen()'d pactl command line in
-	 * spawn_null_sink() unquoted; reject anything that is not a
-	 * single safe shell word before it is copied into the struct. */
+	if (a->wake.fd < 0) {
+		if (err && errsz) snprintf(err, errsz, "cannot create audio worker notification");
+		delete a;
+		return nullptr;
+	}
 	if (sink_name != NULL && !sink_name_is_safe(sink_name, sizeof(a->sink_name))) {
 		if (err && errsz > 0)
 			snprintf(err, errsz,
@@ -1546,9 +2052,6 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 		delete a;
 		return NULL;
 	}
-	snprintf(a->instance_tag, sizeof(a->instance_tag),
-		 "fxpw-%d-%llu", (int)getpid(),
-		 process_start_time((long)getpid()));
 	ring_init(&a->ring);
 	snprintf(a->sink_name, sizeof(a->sink_name), "%s",
 		 sink_name != NULL ? sink_name : "SauceFX");
@@ -1561,28 +2064,33 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	a->power_dirty.store(false, std::memory_order_relaxed);
 	a->state.store(FXPW_STATE_WAIT, std::memory_order_release);
 	a->make_default = make_default != 0;
-	/* Pre-spawn cluster writes (power_on and power_dirty above, the
-	 * pending path here): no other thread exists yet and the worker is
-	 * created below, so thread-create's happens-before orders them
-	 * ahead of every dsp_setup() read. */
-	if (preset_path != NULL)
-		a->pending_preset_path.assign(preset_path);
-
 	a->dsp = new DfxDsp;
-	a->outputs = std::make_unique<saucefx::OutputMonitor>(a->sink_name);
+	a->outputs = std::make_unique<saucefx::OutputMonitor>(a->sink_name, [a] {
+		a->outputs_changed.store(true, std::memory_order_release);
+		a->wake.signal();
+	});
 	std::string outputError;
-	if (!a->outputs->start(outputError)) {
+	if (!a->outputs->start(outputError, &startup)) {
 		if (err && errsz > 0)
 			snprintf(err, errsz, "%s", outputError.c_str());
 		delete a->dsp;
 		delete a;
 		return nullptr;
 	}
-	a->output_state.routed = a->outputs->snapshot().defaultSink == a->sink_name;
+	if (a->make_default)
+		a->previous_default = a->outputs->snapshot()->defaultSink;
 
-	if (spawn_null_sink(a) != 0) {
-		if (err) snprintf(err, errsz,
-				  "failed to create virtual sink (is pipewire-pulse running?)");
+	init_sink_lease(a);
+	const auto sink = spawn_null_sink(a, &startup);
+	if (sink != SinkResult::Ok) {
+		if (err && errsz > 0) {
+			if (startup.requested())
+				snprintf(err, errsz, "startup cancelled");
+			else if (sink == SinkResult::NameConflict)
+				snprintf(err, errsz, "audio output '%s' is already in use", a->sink_name);
+			else
+				snprintf(err, errsz, "failed to create virtual sink (is pipewire-pulse running?)");
+		}
 		delete a->dsp;
 		delete a;
 		return NULL;
@@ -1594,9 +2102,9 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	 * does not exist yet, so no lock is needed. A failed prefetch is
 	 * logged once and NOT queued: the audio path cannot retry file I/O,
 	 * and recovery is a caller reload (fxpw_load_preset). */
-	if (!a->pending_preset_path.empty()) {
+	if (preset_path && *preset_path) {
 		DfxPresetSnapshot *startup =
-			a->dsp->prefetchPreset(a->pending_preset_path);
+			a->dsp->prefetchPreset(preset_path);
 		if (startup == NULL) {
 			log_info(a, "prefetchPreset FAILED for startup preset; continuing without it (reload once the file exists)");
 		} else {
@@ -1614,7 +2122,14 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 	 * worker exists, so RT reads never depend on lazy-prime ordering. */
 	regShimPrimeHotMirror();
 
-	a->worker = std::thread(bridge_thread_main, a);
+	try {
+		a->worker = std::thread(bridge_thread_main, a);
+	} catch (const std::system_error &) {
+		if (err && errsz > 0)
+			snprintf(err, errsz, "cannot start audio worker");
+		fxpw_stop(a);
+		return nullptr;
+	}
 
 	/* Wait for the pipeline to reach the running state (or fail), polling
 	 * the optional cancel hook so a desktop Quit is honoured while this
@@ -1623,13 +2138,10 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 		auto deadline =
 			std::chrono::steady_clock::now() + std::chrono::seconds(15);
 		std::unique_lock<std::mutex> lk(a->mtx);
-		bool cancelled = false;
 		while (!a->ready && !a->failed &&
 		       std::chrono::steady_clock::now() < deadline) {
-			if (cancel != NULL && cancel(ctx)) {
-				cancelled = true;
+			if (startup.requested())
 				break;
-			}
 			a->cv.wait_for(lk, std::chrono::milliseconds(100),
 				[&] { return a->ready || a->failed; });
 		}
@@ -1638,7 +2150,7 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 		 * re-check after the unlock too, so a late PREFILL tick is
 		 * not torn down by a "timed out" failure. set_error locks
 		 * the state mutex itself. */
-		if (cancelled && !a->ready.load(std::memory_order_acquire)) {
+		if (startup.requested()) {
 			set_error(a, "startup cancelled");
 		} else if (!a->ready.load(std::memory_order_acquire) && !a->failed &&
 			   std::chrono::steady_clock::now() >= deadline) {
@@ -1653,9 +2165,16 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 		fxpw_stop(a);
 		return NULL;
 	}
-	if (a->make_default && fxpw_route_default(a, 1) != 0) {
+	// The CLI asks for a confirmed route before reporting startup success.
+	// Interactive requests below never wait on a Pulse round trip.
+	if (a->make_default) {
+		std::lock_guard<std::mutex> lock(a->output_mutex);
+		a->output_state.routed = a->outputs->setDefault(a->sink_name, &startup);
+	}
+	if (startup.requested() || (a->make_default && !a->output_state.routed)) {
 		if (err && errsz > 0)
-			snprintf(err, errsz, "cannot route system audio to SauceFX");
+			snprintf(err, errsz, "%s", startup.cancelled ? "startup cancelled" :
+				 "cannot route system audio to SauceFX");
 		fxpw_stop(a);
 		return nullptr;
 	}
@@ -1688,62 +2207,22 @@ extern "C" void fxpw_stop(FXPW *h)
 	if (h == NULL)
 		return;
 
+	h->outputs->beginShutdown();
 	{
 		std::lock_guard<std::mutex> lk(h->mtx);
 		h->stop_requested.store(true, std::memory_order_release);
-		if (h->loop != nullptr)
-			pw_main_loop_quit(h->loop);
 	}
 	h->cv.notify_all();
+	h->wake.signal();
 	if (h->worker.joinable())
 		h->worker.join();
 	/* Persist any deferred registry writes and stop the shim flusher
 	 * thread now that the audio callback can no longer run. */
 	regShimFlushAndJoin();
-	/* Restore a still-connected device, not a stale Bluetooth sink name.
-	 * A default the user picked mid-session stays untouched; the fallback
-	 * check covers the case where PulseAudio already moved the default to
-	 * auto_null after a sink loss, which would otherwise leave the system
-	 * on Dummy Output after SauceFX exits. */
-	auto snapshot = h->outputs->snapshot();
-	if (h->output_state.routed &&
-	    (snapshot.defaultSink == h->sink_name ||
-	     strncmp(snapshot.defaultSink.c_str(), "auto_null", 9) == 0))
-		if (const auto *target = saucefx::chooseOutput(snapshot,
-			h->output_state.preferred_name, h->output_state.preferred_port))
-			h->outputs->setDefault(target->name);
-
-	if (h->module_index > 0) {
-		/* Only unload if the module row still carries OUR tag:
-		 * pulse module indexes are reused, so a blind unload can
-		 * nuke a live sibling's sink. */
-		bool ours = false;
-		char cmd[128];
-		snprintf(cmd, sizeof(cmd), "pactl list short modules");
-		FILE *p = popen(cmd, "r");
-		if (p != NULL) {
-			char line[1024];
-			while (fgets(line, sizeof(line), p)) {
-				if (strtol(line, NULL, 10) == h->module_index &&
-				    strstr(line, "module-null-sink") != NULL &&
-				    h->instance_tag[0] != '\0' &&
-				    strstr(line, h->instance_tag) != NULL) {
-					ours = true;
-					break;
-				}
-			}
-			pclose(p);
-		}
-		if (ours) {
-			snprintf(cmd, sizeof(cmd),
-				 "pactl unload-module %ld", h->module_index);
-			(void)!system(cmd);
-			log_info(h, "virtual sink unloaded");
-		} else {
-			log_info(h, "sink module %ld no longer ours; not unloading",
-				 h->module_index);
-		}
-	}
+	// A worker that never reached its loop or was between sessions has
+	// no live graph. Still perform the same bounded Pulse cleanup.
+	if (!h->sink_stop_attempted)
+		stop_sink(h);
 	/* Free any prefetched preset snapshots on the caller thread; the
 	 * worker is already joined, so no audio callback can touch them. */
 	{
@@ -1760,10 +2239,6 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 {
 	if (h == NULL || path == NULL)
 		return -1;
-	/* Non-RT refresh before the preset apply: the DSP reads hot keys
-	 * through the mirror, so pick up any external registry edits first. */
-	regShimSyncHotMirror();
-
 	/* Release requests the audio worker retired since the last call,
 	 * on this caller thread. */
 	free_retired_preset_requests(h);
@@ -1772,13 +2247,6 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 	 * only installs this immutable snapshot, never the file. */
 	std::wstring local(path);
 	DfxPresetSnapshot *snapshot = h->dsp->prefetchPreset(local);
-
-	bool inited;
-	{
-		std::lock_guard<std::mutex> lk(h->preset_mtx);
-		h->pending_preset_path.assign(path);
-		inited = h->dsp_inited.load(std::memory_order_acquire);
-	}
 
 	if (snapshot == NULL) {
 		/* Prefetch failed: do not queue a NULL snapshot for the audio
@@ -1798,66 +2266,16 @@ extern "C" int fxpw_load_preset(FXPW *h, const wchar_t *path)
 	 * anything: an in-flight audio attempt captured with an older epoch
 	 * is rejected inside tryApplyPreset() after it takes the engine
 	 * lock, and the queued request (if any) is withdrawn below. */
-	unsigned long epoch =
-		h->preset_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+	h->preset_epoch.fetch_add(1, std::memory_order_acq_rel);
 	PresetRequest *superseded =
 		h->pending_preset_request.exchange(NULL, std::memory_order_acq_rel);
 	free_preset_request(h, superseded);
 
-	if (inited) {
-		/* The engine is already running in the normal GUI case. Applying
-		 * the preset now is enough; leaving a request queued would make
-		 * dsp_setup() push the preset a second time on the next buffer
-		 * and overwrite restored session values. Only queue when the
-		 * immediate apply did not land. */
-		int rc = push_preset(h, snapshot);
-		if (rc != 0) {
-			/* Busy or failed: hand the parsed snapshot to the audio
-			 * worker (no file I/O there) to retry on a 500 ms
-			 * cadence. */
-			PresetRequest *req = new (std::nothrow) PresetRequest{
-				snapshot, epoch,
-				h->session_seq.load(std::memory_order_acquire), 0,
-				h->clock_ms.load(std::memory_order_relaxed) + 500.0
-			};
-			if (req == NULL) {
-				h->dsp->freePresetSnapshot(snapshot);
-				invalidate_gate(h);
-				return -1;
-			}
-			PresetRequest *replaced =
-				h->pending_preset_request.exchange(
-					req, std::memory_order_acq_rel);
-			free_preset_request(h, replaced);
-		} else {
-			h->dsp->freePresetSnapshot(snapshot);
-		}
-		invalidate_gate(h);
-		return rc;
-	}
-
-	/* Not initialized yet: try immediately (the call no-ops engine-side
-	 * when not ready). If it applied, do not queue the same snapshot --
-	 * dsp_setup() would apply it a second time. Otherwise leave the
-	 * parsed snapshot queued for the next buffer without file access. */
+	/* applyPreset takes the control lock. A failure here is final: the
+	 * caller keeps showing the previous selection, so a later callback
+	 * must not silently install the rejected preset over newer edits. */
 	int rc = push_preset(h, snapshot);
-	if (rc == 0) {
-		h->dsp->freePresetSnapshot(snapshot);
-		invalidate_gate(h);
-		return 0;
-	}
-	PresetRequest *req = new (std::nothrow) PresetRequest{
-		snapshot, epoch, h->session_seq.load(std::memory_order_acquire), 0,
-		h->clock_ms.load(std::memory_order_relaxed)
-	};
-	if (req == NULL) {
-		h->dsp->freePresetSnapshot(snapshot);
-		invalidate_gate(h);
-		return -1;
-	}
-	PresetRequest *replaced =
-		h->pending_preset_request.exchange(req, std::memory_order_acq_rel);
-	free_preset_request(h, replaced);
+	h->dsp->freePresetSnapshot(snapshot);
 	invalidate_gate(h);
 	return rc;
 }
@@ -1884,9 +2302,10 @@ extern "C" int fxpw_get_power(FXPW *h)
 
 extern "C" void fxpw_set_effect_value(FXPW *h, int effect, float value)
 {
-	if (h == NULL || effect < 0 || effect >= (int)DfxDsp::Effect::NumEffects)
+	if (h == NULL || effect < 0 || effect >= (int)DfxDsp::Effect::NumEffects || !isfinite(value))
 		return;
-	regShimSyncHotMirror();
+	// A single slider move can update both bypass and effect strength.
+	RegShimWriteBatch batch;
 	if (value < 0.0f)
 		value = 0.0f;
 	if (value > 10.0f)
@@ -1920,7 +2339,8 @@ extern "C" float fxpw_get_eq_band_boostcut(FXPW *h, int band)
 
 extern "C" void fxpw_set_eq_band(FXPW *h, int band, float freq, float gain)
 {
-	if (h == NULL)
+	if (h == NULL || band < 0 || band >= h->dsp->getNumEqBands() ||
+	    !isfinite(freq) || !isfinite(gain))
 		return;
 	regShimSyncHotMirror();
 	h->dsp->setEqBandFrequency(band, freq);
@@ -1934,31 +2354,12 @@ extern "C" int fxpw_preset_name(FXPW *h, const wchar_t *path, char *out, size_t 
 		return -1;
 
 	if (h != NULL) {
-		/* getPresetInfo frees a stack-garbage handle when a file does not
-		 * parse (upstream leaves its out-parameter uninitialized on the
-		 * failure paths). Gate on the CLASS1 header here — implemented
-		 * inline because upstream's own valsCheckFileType() closes its
-		 * stream twice for exactly the valid CLASS1 files we would feed
-		 * it (Valsfile.cpp). The Rust scan already rejects structurally
-		 * invalid files, so this is the second gate. */
-		char header_path[1024];
-		if (wcstombs(header_path, path, sizeof(header_path) - 1) != (size_t)-1) {
-			header_path[sizeof(header_path) - 1] = '\0';
-			FILE *header = fopen(header_path, "r");
-			if (header != NULL) {
-				char first_line[16] = "";
-				const char *read = fgets(first_line, sizeof(first_line), header);
-				fclose(header);
-				if (read != NULL && strncmp(first_line, "CLASS1", 6) == 0) {
-					DfxPreset info = h->dsp->getPresetInfo(path);
-					if (!info.name.empty()) {
-						size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
-						if (n != (size_t)-1) {
-							out[n] = '\0';
-							return 0;
-						}
-					}
-				}
+		DfxPreset info = h->dsp->getPresetInfo(path);
+		if (!info.name.empty()) {
+			size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
+			if (n != (size_t)-1) {
+				out[n] = '\0';
+				return 0;
 			}
 		}
 	}
@@ -1988,26 +2389,53 @@ extern "C" int fxpw_save_preset(FXPW *h, const wchar_t *name, const wchar_t *dir
 
 extern "C" int fxpw_route_default(FXPW *h, int on)
 {
-	if (h == NULL)
+	if (h == nullptr)
 		return -1;
 	std::lock_guard<std::mutex> lock(h->output_mutex);
 	auto snapshot = h->outputs->snapshot();
-	if (on != 0) {
-		bool ok = snapshot.defaultSink == h->sink_name ||
-			  h->outputs->setDefault(h->sink_name);
-		/* Remember the intent even when setDefault fails during an
-		 * outage: the reconnect re-asserts the default from this flag. */
-		h->output_state.routed = 1;
-		h->restore_pending = false;
-		return ok ? 0 : -1;
+	auto &state = h->output_state;
+	// A previous request can still be in flight. Send a changed intention
+	// even if the last published default already matches the new choice.
+	const bool changed = (on != 0) != (state.routed != 0);
+	state.routed = on != 0;
+	// Direct also clears a saved, rejected output that was shown as
+	// disconnected even when the bridge never managed to route to it.
+	h->outputs_changed.store(true, std::memory_order_release);
+	h->restore_pending = !state.routed;
+	if (state.routed) {
+		if (!changed && snapshot->defaultSink == h->sink_name)
+			return 0;
+		return h->outputs->requestDefault(h->sink_name) ? 0 : -1;
 	}
-	const auto *target = saucefx::chooseOutput(snapshot,
-		h->output_state.preferred_name, h->output_state.preferred_port);
-	bool ok = target == nullptr || snapshot.defaultSink == target->name ||
-		  h->outputs->setDefault(target->name);
-	h->output_state.routed = 0;
-	h->restore_pending = target == nullptr;
-	return ok ? 0 : -1;
+	const auto *target = saucefx::chooseOutput(*snapshot, state.preferred_name, state.preferred_port);
+	if (target == nullptr)
+		return snapshot->connected ? 0 : -1; // a late device is restored by update_output
+	if (!changed && snapshot->defaultSink == target->name) {
+		h->restore_pending = snapshot->pendingDefaults != 0;
+		return 0;
+	}
+	return h->outputs->requestDefault(target->name) ? 0 : -1;
+}
+
+extern "C" int fxpw_output_pending(FXPW *h)
+{
+	if (h == nullptr)
+		return 0;
+	std::lock_guard<std::mutex> lock(h->output_mutex);
+	const auto snapshot = h->outputs->snapshot();
+	const auto &state = h->output_state;
+	if (!snapshot->connected || snapshot->pendingDefaults ||
+	    (state.routed && snapshot->defaultSink != h->sink_name))
+		return 1;
+	const auto *target = saucefx::chooseOutput(*snapshot, state.preferred_name, state.preferred_port);
+	if (target == nullptr)
+		return 0;
+	if (state.routed && (!h->has_render || target->name != state.active_name))
+		return 1;
+	if (!state.routed && h->restore_pending && snapshot->defaultSink != target->name)
+		return 1;
+	return (state.routed || h->port_pending) && target->name == state.preferred_name &&
+		target->hasAvailablePort(state.preferred_port) && target->activePort != state.preferred_port;
 }
 
 extern "C" int fxpw_is_routed_default(FXPW *h)
@@ -2023,20 +2451,25 @@ extern "C" int fxpw_is_connected(FXPW *h)
 	return h != NULL && h->connected.load(std::memory_order_acquire);
 }
 
+extern "C" int fxpw_take_outputs_changed(FXPW *h)
+{
+	return h && h->outputs_changed.exchange(false, std::memory_order_acq_rel);
+}
+
 extern "C" size_t fxpw_get_outputs(FXPW *h, FXPWOutput *outputs, size_t capacity)
 {
 	if (h == nullptr)
 		return 0;
 	auto snapshot = h->outputs->snapshot();
 	size_t count = 0;
-	for (const auto &device : snapshot.devices) {
+	for (const auto &device : snapshot->devices) {
 		auto add = [&](const saucefx::OutputPort *port) {
 			if (outputs != nullptr && count < capacity) {
 				auto &entry = outputs[count];
 				entry = {};
 				snprintf(entry.name, sizeof(entry.name), "%s", device.name.c_str());
 				snprintf(entry.description, sizeof(entry.description), "%s", device.description.c_str());
-				entry.available = snapshot.connected && (port == nullptr || port->available);
+				entry.available = snapshot->connected && (port == nullptr || port->available);
 				if (port != nullptr) {
 					snprintf(entry.port, sizeof(entry.port), "%s", port->name.c_str());
 					snprintf(entry.port_description, sizeof(entry.port_description), "%s", port->description.c_str());
@@ -2062,6 +2495,8 @@ extern "C" void fxpw_get_output_state(FXPW *h, FXPWOutputState *state)
 		return;
 	std::lock_guard<std::mutex> lock(h->output_mutex);
 	*state = h->output_state;
+	if (!h->has_render)
+		state->active_name[0] = state->active_port[0] = '\0';
 }
 
 extern "C" int fxpw_set_output(FXPW *h, const char *name, const char *port)
@@ -2070,7 +2505,7 @@ extern "C" int fxpw_set_output(FXPW *h, const char *name, const char *port)
 		return -1;
 	std::string wanted = name != nullptr ? name : "";
 	std::string wantedPort = port != nullptr ? port : "";
-	if (wanted == h->sink_name || wanted == "SauceFX" || wanted == "auto_null" ||
+	if (wanted == h->sink_name || wanted == "SauceFX" || saucefx::isFallbackSink(wanted) ||
 	    wanted.find_first_of("\r\n") != std::string::npos ||
 	    wantedPort.find_first_of("\r\n") != std::string::npos ||
 	    wanted.size() >= sizeof(h->output_state.preferred_name) ||
@@ -2078,29 +2513,50 @@ extern "C" int fxpw_set_output(FXPW *h, const char *name, const char *port)
 		return -1;
 	if (wanted.empty())
 		wantedPort.clear();
-	std::lock_guard<std::mutex> lock(h->output_mutex);
+	std::unique_lock<std::mutex> lock(h->output_mutex);
 	auto snapshot = h->outputs->snapshot();
-	for (const auto &device : snapshot.devices)
-		if (device.name == wanted && !wantedPort.empty() &&
-		    device.available(wantedPort) && device.activePort != wantedPort)
-			if (!h->outputs->setPort(wanted, wantedPort))
-				return -1;
+	h->port_pending = false;
+	for (const auto &device : snapshot->devices) {
+		if (device.name != wanted || !device.hasAvailablePort(wantedPort))
+			continue;
+		// Queue the newest selection behind any earlier request. On a
+		// failed submission the loop retries it from the saved preference.
+		if (device.activePort != wantedPort || wantedPort != h->output_state.preferred_port) {
+			h->port_pending = true;
+			h->outputs->requestPort(wanted, wantedPort);
+		}
+		break;
+	}
 	snprintf(h->output_state.preferred_name, sizeof(h->output_state.preferred_name), "%s", wanted.c_str());
 	snprintf(h->output_state.preferred_port, sizeof(h->output_state.preferred_port), "%s", wantedPort.c_str());
+	// The menu includes a disconnected preference even when there was no
+	// device change. Switching back to Automatic must remove that row.
+	h->outputs_changed.store(true, std::memory_order_release);
+	lock.unlock();
+	h->wake.signal();
 	return 0;
+}
+
+extern "C" int fxpw_spectrum_active(FXPW *h)
+{
+	return h && h->power_on.load(std::memory_order_acquire) &&
+		h->connected.load(std::memory_order_acquire) &&
+		!h->settled.load(std::memory_order_acquire);
 }
 
 extern "C" void fxpw_get_spectrum(FXPW *h, float *bands, int count)
 {
 	if (bands == NULL || count <= 0)
 		return;
-	if (h == NULL)
-	{
+	// A suspended graph has no more blocks to decay the last published
+	// magnitudes. Return silence so an exposed view can drain its history.
+	if (!fxpw_spectrum_active(h)) {
 		for (int i = 0; i < count; i++)
 			bands[i] = 0.0f;
 		return;
 	}
 
+	h->spectrum_requested.store(true, std::memory_order_relaxed);
 	/* The engine's analyzer requires the array size to match its
 	 * configured band count exactly (spectrumGetBandValues returns
 	 * NOT_OKAY otherwise), so stage internally with the real size.
