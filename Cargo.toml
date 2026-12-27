@@ -13,8 +13,12 @@ license = "AGPL-3.0-or-later"
 # fractional glyph positions + Slight FreeType hinting + grayscale masks by
 # default (the verified reference-matching combo; SAUCEFX_SKIA_HINTING /
 # SAUCEFX_SKIA_LCD / SAUCEFX_SKIA_SUBPIXEL env toggles for A/B), plus the
-# `saucefx: renderer=<surface>` diagnostic line emitted from set_surface().
+# `saucefx: renderer=<surface>` diagnostic line emitted from set_surface()
+# and a software surface fix for stale Wayland buffer ages after resizing.
 # Re-vendor from the matching registry crate whenever slint is bumped and
-# carry both patches forward.
+# carry these patches forward.
 [patch.crates-io]
 i-slint-renderer-skia = { path = "third-party/i-slint-renderer-skia" }
+# accesskit_unix 0.24.2 leaves the accessible controls of destroyed windows
+# exported forever. Keep this patch until upstream tears down those objects.
+accesskit_unix = { path = "third-party/accesskit_unix" }
