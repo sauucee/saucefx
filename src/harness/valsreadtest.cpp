@@ -7,20 +7,24 @@
  * files still parse to the expected values.
  */
 
+#include <DfxDsp.h>
 #include "codedefs.h"
 #include "vals.h"
 #include "GraphicEq.h"
 #include "sos.h"
 
 #include <cstdio>
+#include <clocale>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include <unistd.h>
 #include <dirent.h>
+#include <sys/stat.h>
 
 namespace {
 
@@ -171,6 +175,8 @@ const char *kV9Header =
 
 int main(int argc, char **argv)
 {
+	// The file format is UTF-8 even in a process using the C locale.
+	std::setlocale(LC_CTYPE, "C");
 	char tmpl[] = "/tmp/valsreadtestXXXXXX";
 	char *dir_buf = mkdtemp(tmpl);
 	if (dir_buf == NULL) {
@@ -178,6 +184,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	std::string dir(dir_buf);
+	setenv("FXSOUND_REG_FILE", (dir + "/registry.txt").c_str(), 1);
 
 	const std::string header7(kHeader7), main1(kMain1),
 		app_counts(kAppCounts), app_body(kAppBody), eq_body(kEqBody),
@@ -203,6 +210,20 @@ int main(int argc, char **argv)
 
 	/* --- Empty / header-only / non-numeric fields. --- */
 	expectRejected(dir, "empty.fac", "");
+	expectRejected(dir, "wrong-header.fac",
+	               replaceOnce(good7, "CLASS1 : Effect Type", "CLASS2 : Effect Type"));
+	expectRejected(dir, "embedded-nul.fac",
+	               replaceOnce(good7, "Unit Test", std::string("Bad\0name", 8)));
+	expectRejected(dir, "invalid-utf8.fac", replaceOnce(good7, "Unit Test", "bad\xff"));
+	expectRejected(dir, "long-line.fac",
+	               replaceOnce(good7, "Unit Test", std::string(512, 'a')));
+	expectRejected(dir, "extra-fields.fac", good_v9 + "Band 3\n");
+	expectRejected(dir, "bad-double-flag.fac",
+	               replaceOnce(good_double, "1: Double Params Flag", "2: Double Params Flag"));
+	expectRejected(dir, "bad-main2.fac",
+	               replaceOnce(good_double, "10: Main_2 0", "128: Main_2 0"));
+	expectRejected(dir, "bad-string-index.fac",
+	               replaceOnce(good7, "String[0]:", "String[2]:"));
 	expectRejected(dir, "header-only.fac", "CLASS1 : Effect Type\n");
 	expectRejected(dir, "version-only.fac",
 	               "CLASS1 : Effect Type\n9: Version\n");
@@ -272,6 +293,24 @@ int main(int argc, char **argv)
 	expectRejected(dir, "eqflag-junk.fac",
 	               replaceOnce(good_v9, "1: On/Off Flag",
 	                           "on: On/Off Flag"));
+	expectRejected(dir, "missing-flag.fac",
+	               replaceOnce(good_v9, "1: On/Off Flag\n", ""));
+	expectRejected(dir, "eqflag-out-of-range.fac",
+	               replaceOnce(good_v9, "1: On/Off Flag", "2: On/Off Flag"));
+	expectRejected(dir, "wrong-flag.fac",
+	               replaceOnce(good_v9, "1: On/Off Flag", "1: Something Else"));
+	expectRejected(dir, "midi-overflow.fac",
+	               replaceOnce(good_v9, "3: Main 3", "128: Main 3"));
+	expectRejected(dir, "midi-underflow.fac",
+	               replaceOnce(good_v9, "3: Main 3", "-1: Main 3"));
+	expectRejected(dir, "shifted-bands.fac",
+	               replaceOnce(good_v9, "Band 2", "Band 1"));
+	expectRejected(dir, "wrong-label.fac",
+	               replaceOnce(good_v9, "250: CF", "250: Boost/Cut"));
+	expectRejected(dir, "bad-gain.fac",
+	               replaceOnce(good_v9, "2: Boost/Cut", "21: Boost/Cut"));
+	expectRejected(dir, "bad-frequency.fac",
+	               replaceOnce(good_v9, "250: CF", "25000: CF"));
 	expectRejected(dir, "bandcf-junk.fac",
 	               replaceOnce(good_v9, "   250: CF", "   : CF"));
 
@@ -331,12 +370,15 @@ int main(int argc, char **argv)
 	{
 		/* CRLF: the writer emits LF, but Windows-authored presets use
 		 * CRLF. Numeric parsing stops at the ':', so CRLF is accepted
-		 * (the comment keeps a trailing '\r', cosmetic only). */
+		 * and the name must not retain a carriage return. */
 		std::string crlf7 = replaceAll(good7, "\n", "\r\n");
 		std::string crlf9 = replaceAll(good_v9, "\n", "\r\n");
 		PT_HANDLE *ch = expectAccepted(dir, "crlf7.fac", crlf7);
 		if (ch != NULL) {
 			int main0 = -1;
+			wchar_t *name = nullptr;
+			check(valsGetComment(ch, &name) == OKAY && name &&
+			      std::wcscmp(name, L"Unit Test") == 0, "clean CRLF name");
 			check(valsGetMainParamValue(ch, 0, &main0) == OKAY &&
 			      main0 == 1, "crlf7 main param 0");
 			valsFreeUp(&ch);
@@ -398,6 +440,9 @@ int main(int argc, char **argv)
 	/* --- Valid files still parse with identical values. --- */
 	PT_HANDLE *hdl = expectAccepted(dir, "good7.fac", good7);
 	if (hdl != NULL) {
+		int proper = 0;
+		check(valsCheckFileType(widen(dir + "/good7.fac").data(), &proper, nullptr) == OKAY &&
+		      proper, "valid header check");
 		int total = -1, main0 = -1, iv = -1;
 		realtype rv = 0;
 		wchar_t *comment = NULL;
@@ -413,6 +458,17 @@ int main(int argc, char **argv)
 		      "good7 app real 0");
 		valsFreeUp(&hdl);
 	}
+	{
+		const auto fifo = dir + "/pipe.fac";
+		check(mkfifo(fifo.c_str(), 0600) == 0, "create preset FIFO");
+		alarm(3);
+		check(valsRead(widen(fifo).data(), 0, nullptr, &hdl) != OKAY && !hdl,
+		      "a preset FIFO must fail without waiting for a writer");
+		int proper = 1;
+		check(valsCheckFileType(widen(fifo).data(), &proper, nullptr) == OKAY && !proper,
+		      "reject a FIFO during header checks");
+		alarm(0);
+	}
 
 	hdl = expectAccepted(dir, "good9.fac", good_v9);
 	if (hdl != NULL) {
@@ -423,7 +479,54 @@ int main(int argc, char **argv)
 		if (eq != NULL)
 			check(GraphicEqGetNumBands(eq, &nb) == OKAY && nb == 2,
 			      "good9 eq band count");
+		std::filesystem::create_symlink("/dev/full", dir + "/full.fac");
+		wchar_t full[] = L"full.fac";
+		check(valsSave(hdl, widen(dir).data(), full) != OKAY,
+		      "buffered write/close failure must reach caller");
 		valsFreeUp(&hdl);
+	}
+
+	/* A late bad parameter used to replace the first effect even though the
+	 * overall preset failed. No knob or EQ gain may change on rejection. */
+	{
+		DfxDsp dsp;
+		dsp.setEffectValue(DfxDsp::Fidelity, 8.0f);
+		dsp.setEqBandBoostCut(3, 3.0f);
+		const float effect = dsp.getEffectValue(DfxDsp::Fidelity);
+		const float gain = dsp.getEqBandBoostCut(3);
+		const std::string settings = v9_header + main1 +
+			"7: Number of Application Dependent Integers\n"
+			"0: Number of Application Dependent Reals\n"
+			"0: Number of Application Dependent Strings\n"
+			"1: Integer[0]\n1: Integer[1]\n1: Integer[2]\n1: Integer[3]\n"
+			"1: Integer[4]\n0: Integer[5]\n2: Integer[6]\n" + eq_body;
+		const auto path = dir + "/candidate.fac";
+		for (const auto &bad : {replaceOnce(settings, "3: Main 3", "128: Main 3"),
+		                        replaceOnce(settings, "0: Integer[5]", "2: Integer[5]"), good_v9}) {
+			writeFile(path, bad);
+			auto *snapshot = dsp.prefetchPreset(widen(path));
+			check(snapshot == nullptr, "invalid controls must not be queued for RT apply");
+			dsp.freePresetSnapshot(snapshot);
+			check(dsp.loadPreset(widen(path)) != OKAY, "invalid controls accepted by DSP");
+			check(dsp.getEffectValue(DfxDsp::Fidelity) == effect &&
+			      dsp.getEqBandBoostCut(3) == gain, "rejected preset changed live state");
+		}
+		writeFile(path, settings);
+		check(dsp.exportPreset(widen(path), L"Copy", widen(dir)) == OKAY &&
+		      dsp.getEffectValue(DfxDsp::Fidelity) == effect &&
+		      dsp.getEqBandBoostCut(3) == gain, "export changed live state");
+		writeFile(path, replaceOnce(settings, "1: Integer[0]", "0: Integer[0]"));
+		auto *disabled = dsp.prefetchPreset(widen(path));
+		check(disabled != nullptr && dsp.applyPreset(disabled) == OKAY &&
+		      dsp.getEffectValue(DfxDsp::Fidelity) == 0.0f,
+		      "a disabled stored effect must stay off on apply");
+		dsp.freePresetSnapshot(disabled);
+		const std::wstring name = std::wstring(70, L'音') + L" 🎧 (2)";
+		const auto wide = widen(dir);
+		check(dsp.savePreset(name, wide) == OKAY, "save long Unicode name");
+		const auto saved = wide + L"/" + name + L".fac";
+		check(dsp.getPresetInfo(saved).name == name && dsp.loadPreset(saved) == OKAY,
+		      "Unicode preset with suffix must round-trip");
 	}
 
 	hdl = expectAccepted(dir, "good-double.fac", good_double);
@@ -488,31 +591,7 @@ int main(int argc, char **argv)
 	}
 
 	/* Clean up the temp files. */
-	const char *names[] = {
-		"trunc7.fac", "trunc9.fac", "empty.fac", "header-only.fac",
-		"version-only.fac", "no-count.fac", "bad-count.fac",
-		"version-big.fac", "version-neg.fac", "version-nan.fac",
-		"version-junk.fac", "version-inf.fac", "version-overflow.fac",
-		"elements-high.fac", "elements-neg.fac",
-		"ints-high.fac", "ints-neg.fac", "ints-junk.fac", "reals-high.fac",
-		"strings-high.fac", "strings-neg.fac", "bands-high.fac",
-		"bands-zero.fac", "bands-neg.fac", "bands-junk.fac",
-		"eqflag-junk.fac", "bandcf-junk.fac",
-		"app-real-nan.fac", "app-real-inf.fac", "app-real-neginf.fac",
-		"app-real-infinity.fac", "app-real-overflow.fac",
-		"cf-nan.fac", "cf-inf.fac", "cf-overflow.fac",
-		"boost-nan.fac", "boost-neginf.fac", "boost-overflow.fac",
-		"main-int-overflow.fac", "main-int-underflow.fac",
-		"app-int-overflow.fac", "count-overflow.fac",
-		"mid-main-trunc.fac", "mid-int-trunc.fac", "mid-real-trunc.fac",
-		"mid-band-trunc.fac",
-		"crlf7.fac", "crlf9.fac", "real-exp.fac", "real-exp-upper.fac",
-		"real-plus.fac", "version-exp.fac", "cf-exp.fac",
-		"good7.fac", "good9.fac", "good-double.fac"
-	};
-	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-		std::remove((dir + "/" + names[i]).c_str());
-	rmdir(dir.c_str());
+	std::filesystem::remove_all(dir);
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "FAIL %d check(s)\n", g_failures);
