@@ -30,6 +30,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 /* Standard includes */
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include "codedefs.h" /* Company common defines */
 #include "platform.h" /* Targets a specific DSP card       */
@@ -96,7 +97,6 @@ DSP_FUNC_DEF int DSPS_DLY_INIT(float *fp_params, float *fp_memory, long l_memsiz
 	long i;
  
 	#define FPVAL *(volatile float *)
-	#define LPVAL *(volatile long *) 
 
 	if( i_init_flag & DSPS_INIT_PARAMS )
 	{
@@ -136,15 +136,9 @@ DSP_FUNC_DEF int DSPS_DLY_INIT(float *fp_params, float *fp_memory, long l_memsiz
 		FPVAL(ELEM7_GAIN) = 0.0;
 		FPVAL(ELEM7_PAN_GAIN_LEFT) = 0.0;
 		FPVAL(ELEM7_PAN_GAIN_RIGHT) = 0.0;
-		/* Initialize delay values */
-		*(volatile long *)(ELEM0_DELAY) = 1;
-		*(volatile long *)(ELEM1_DELAY) = 1;
-		*(volatile long *)(ELEM2_DELAY) = 1;
-		*(volatile long *)(ELEM3_DELAY) = 1;
-		*(volatile long *)(ELEM4_DELAY) = 1;
-		*(volatile long *)(ELEM5_DELAY) = 1;
-		*(volatile long *)(ELEM6_DELAY) = 1;
-		*(volatile long *)(ELEM7_DELAY) = 1;
+		/* Each delay occupies one 32-bit parameter slot, also on LP64. */
+		for (i = 0; i < NUM_ELEMS; i++)
+			*(volatile int32_t *)(ELEM0_DELAY + i) = 1;
 	}
 
 	if( i_init_flag & DSPS_INIT_MEMORY )
@@ -198,7 +192,7 @@ DSP_FUNC_DEF int DSPS_DLY_INIT(float *fp_params, float *fp_memory, long l_memsiz
 		{	/* Init old delay values */
 			unsigned j;
 			for(j=0; j<NUM_ELEMS; j++)
-				old_delay[j] =  (float)*(volatile long *)(ELEM0_DELAY + j);
+				old_delay[j] = (float)*(volatile int32_t *)(ELEM0_DELAY + j);
 		}
 
 		/* Place variables into state array */
@@ -361,7 +355,7 @@ DSP_FUNC_DEF void DSPS_DLY_PROCESS(long *lp_data, int l_length,
 	  
 	  {	  /* Loop to filter delay settings- looping was faster */
 		  unsigned j;
-		  volatile long *delay = (volatile long *)(ELEM0_DELAY);
+		  volatile int32_t *delay = (volatile int32_t *)(ELEM0_DELAY);
 		  for(j=0; j<NUM_ELEMS; j++)
 		  {
 			/* Hardware version filters delay changes, no filtering on soft dsp */

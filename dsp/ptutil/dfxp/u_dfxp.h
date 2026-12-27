@@ -20,6 +20,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef _U_DFXP_H_
 #define _U_DFXP_H_ 
 
+#include <atomic>
+#include <memory>
 #include "pt_defs.h"
 //#include "CWaveFile.h" // This must come first because it must come before any codedefs.h due to the mmgr module */
 #include "slout.h"
@@ -37,12 +39,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  // Up through DFX 9.301 this was set to 65536L, but "smart" buffer handling allowed us to set this to a smaller size.
 #define DAW_MAX_BUFFER_SIZE 16384L
 
- // Maximum supported internal (ie used for internal processing) and external
- // (ie used by application in calls to us) sampling rates.
- // When the application sample rate is larger then our max internal rate, down sampling is used.
+ // Process every supported format at its native sampling rate.
 #define DAW_INIT_SAMPLING_FREQ         44100.0
 #define DAW_MAX_SAMPLING_FREQ				192000.0
-#define DAW_MAX_INTERNAL_SAMPLING_FREQ 48000.0
 #define DAW_MIN_SAMPLING_FREQ				16000.0
 #define DAW_INIT_BITS_PER_SAMPLE        16
 #define DAW_MAX_BITS_PER_SAMPLE         32
@@ -60,7 +59,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #define DFXP_INIT_SAMPLING_FREQ          DAW_INIT_SAMPLING_FREQ
 #define DFXP_MAX_SAMPLING_FREQ			  DAW_MAX_SAMPLING_FREQ
-#define DFXP_MAX_INTERNAL_SAMPLING_FREQ  DAW_MAX_INTERNAL_SAMPLING_FREQ
 #define DFXP_MIN_SAMPLING_FREQ			  DAW_MIN_SAMPLING_FREQ
 #define DFXP_INIT_BITS_PER_SAMPLE        DAW_INIT_BITS_PER_SAMPLE
 #define DFXP_MAX_BITS_PER_SAMPLE         DAW_MAX_BITS_PER_SAMPLE
@@ -148,10 +146,14 @@ struct midi_to_dsp_qnt_hdls {
 /****** Eq info *******/
 struct dfxp_eq_info_type {
 
-	/* Graphic Eq handle */
+	/* Control settings and optional audio-thread-only filter state. The
+	 * standalone dfxp API has no concurrent control thread. */
 	PT_HANDLE *graphicEq_hdl;
+	PT_HANDLE *audio_eq;
+	PT_HANDLE *processingHandle() const { return audio_eq ? audio_eq : graphicEq_hdl; }
 
 	int i_processing_on;
+	int was_processing;
 };
 
 /* Trace info */
@@ -165,6 +167,7 @@ struct dfxp_trace_info_type {
 struct dfxp_spectrum_info_type {
 	PT_HANDLE *spectrum_hdl;
 	int sample_sets_since_last_spectrum_save;
+	bool enabled = true; // audio thread only
 };
 
 
@@ -182,9 +185,6 @@ struct dfxp_universal_type {
    int last_called_bps;
    int last_called_srate;
    int last_called_valid_bits;
-
-	/* For internal float buffer, MAX times 8 for 7.1 surround sound signals. */
-	realtype f_samples[DAW_MAX_BUFFER_SIZE * 8];
 
 	wchar_t wcp_dfx_ui_path[PT_MAX_PATH_STRLEN]; /* C:\Program Files\DFX\dfx.exe" */
 
@@ -227,9 +227,12 @@ struct dfxpHdlType {
 	long l_host_buffer_delay_msecs;
 	int processing_only;
 
-	// Buffers for internal signal manipulations
-	realtype r_samples[DFXP_SAMPLE_BUFFER_SIZE];
-	realtype r_samples_reordered[DFXP_SAMPLE_BUFFER_SIZE];
+	// Only integer PCM and multichannel layouts need conversion workspace.
+	std::unique_ptr<realtype[]> r_samples;
+	std::unique_ptr<realtype[]> r_samples_reordered;
+	struct {
+		bool center, sub, rear, side;
+	} surround_active;
 
 
 	/* Qnt handles */
@@ -274,6 +277,7 @@ struct dfxpHdlType {
 	int binaural_headphone_on_flag;
 
 	int processing_override;
+	int processing_bypass;
 
 	/* Eq info */
 	struct dfxp_eq_info_type eq;
@@ -285,7 +289,8 @@ struct dfxpHdlType {
 	int i_communicate_slowly_count;
 
 	/* Total audio processed time in the session in milliseconds */
-	unsigned long ul_total_msecs_audio_processed_time;
+	static_assert(std::atomic<unsigned long>::is_always_lock_free);
+	std::atomic<unsigned long> ul_total_msecs_audio_processed_time{0};
 
 	/* Shared memory */
 	PT_HANDLE *hp_sharedUtil;
@@ -306,6 +311,7 @@ int dfxp_CommunicateBypassSettings(PT_HANDLE *);
 int dfxp_CommunicateFidelity(PT_HANDLE *);
 int dfxp_CommunicateAmbience(PT_HANDLE *);
 int dfxp_CommunicateDynamicBoost(PT_HANDLE *);
+int dfxp_AdvanceSilence(PT_HANDLE *, int);
 int dfxp_CommunicateSpaciousness(PT_HANDLE *);
 int dfxp_CommunicateBassBoost(PT_HANDLE *);
 int dfxp_CommunicateVocalReduction(PT_HANDLE *);
@@ -367,7 +373,7 @@ int dfxp_RegistryGetDfxUniversalUiFullpath(PT_HANDLE *, wchar_t *);
 
 
 /* dfxpSession.cpp */
-int dfxp_SessionWriteIntegerValue(PT_HANDLE *, wchar_t *, int);
+int dfxp_SessionWriteIntegerValue(PT_HANDLE *, const wchar_t *, int);
 int dfxp_SessionReadIntegerValue(PT_HANDLE *, wchar_t *, int, int *);
 int dfxp_SessionWriteRealValue(PT_HANDLE *, wchar_t *, realtype);
 int dfxp_SessionReadRealValue(PT_HANDLE *, wchar_t *, realtype, realtype *);

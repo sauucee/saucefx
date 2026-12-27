@@ -6,7 +6,7 @@
  * push 16-bit PCM in chunks through processAudio().
  *
  * Usage:
- *   fxdspharness <in.wav> <out.wav> [preset.fac] [srate_report] [ch_report]
+ *   fxdspharness <in.wav> <out.wav> [preset.fac]
  *
  * The harness prints per-run diagnostics (preset load result, processing
  * time, realtime ratio, spectrum band values) to stdout, and the DSP's
@@ -14,8 +14,10 @@
  */
 
 #include <DfxDsp.h>
+#include <ptutil/include/dfxpDefs.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cwchar>
 #include <chrono>
 #include <cstring>
@@ -140,8 +142,8 @@ bool writeWave(const std::string &path, const WavInfo &info, const std::vector<s
 		return false;
 	}
 
-	unsigned long sub_fmt = 16 + 2 * (unsigned long)info.samples.size();
-	unsigned long file_size = 12 + 8 + 16 + 8 + sub_fmt;
+	unsigned long data_bytes = 2 * (unsigned long)samples.size();
+	unsigned long file_size = 12 + 8 + 16 + 8 + data_bytes;
 
 	std::vector<unsigned char> hdr;
 	auto push32 = [&hdr](unsigned long v) {
@@ -167,11 +169,14 @@ bool writeWave(const std::string &path, const WavInfo &info, const std::vector<s
 	push16((unsigned long)(info.channels * (info.bps / 8)));
 	push16((unsigned long)info.bps);
 	hdr.insert(hdr.end(), 'd'), hdr.insert(hdr.end(), 'a'), hdr.insert(hdr.end(), 't'), hdr.insert(hdr.end(), 'a');
-	push32(sub_fmt);
+	push32(data_bytes);
 
-	fwrite(hdr.data(), 1, hdr.size(), fp);
-	fwrite(samples.data(), 2, samples.size(), fp);
-	fclose(fp);
+	bool written = fwrite(hdr.data(), 1, hdr.size(), fp) == hdr.size() &&
+	               fwrite(samples.data(), 2, samples.size(), fp) == samples.size();
+	if (fclose(fp) != 0 || !written) {
+		*err = "could not write complete output file";
+		return false;
+	}
 	return true;
 }
 
@@ -186,11 +191,17 @@ int main(int argc, char **argv)
 	std::vector<char> reg_buf(reg_path.begin(), reg_path.end());
 	reg_buf.push_back('\0');
 	int reg_fd = mkstemp(reg_buf.data());
-	if (reg_fd >= 0) {
-		close(reg_fd);
-		setenv("FXSOUND_REG_FILE", reg_buf.data(), 1);
-		unlink(reg_buf.data());
+	if (reg_fd < 0) {
+		std::cerr << "FAIL creating an isolated registry\n";
+		return 1;
 	}
+	close(reg_fd);
+	if (setenv("FXSOUND_REG_FILE", reg_buf.data(), 1) != 0) {
+		unlink(reg_buf.data());
+		return 1;
+	}
+	// Register before the DSP creates its flusher, so the last write happens first.
+	std::atexit([] { unlink(std::getenv("FXSOUND_REG_FILE")); });
 
 	if (argc < 3) {
 		std::cout << "usage: fxdspharness <in.wav> <out.wav> [preset.fac]\n";
@@ -243,20 +254,8 @@ int main(int argc, char **argv)
 			dsp.setEqBandBoostCut(b, dsp.getEqBandBoostCut(b));
 		}
 		std::cout << "preset loaded ok (" << num_bands << " eq bands)\n";
-		/* DSP diagnostics: echo the effect values that landed in state,
-		 * plus the first EQ band values, so preset loading is observable. */
-		const char *effect_names[] = {"Fidelity", "Ambience", "Surround", "DynBoost", "Bass"};
-		for (int e = 0; e < DfxDsp::Effect::NumEffects; e++)
-			std::cout << "  effect " << effect_names[e] << " = " << dsp.getEffectValue(static_cast<DfxDsp::Effect>(e)) << "\n";
-		for (int b = 0; b < num_bands && b < 4; b++)
-			std::cout << "  eq band " << b << ": cf=" << dsp.getEqBandFrequency(b) << " gain=" << dsp.getEqBandBoostCut(b) << "\n";
 	}
 
-	/* DfxDspPrivate::isPowerOn() semantically reports the bypass session
-	 * flag (true = BYPASSED), and the shipped GUI never calls it. We track
-	 * authorization by arguing: after powerOn(true) the BYPASS registry
-	 * value is 0; we verify the contrary case is exercised by the actual
-	 * signal diff below, so no gate here. */
 	auto num_bands = dsp.getNumEqBands();
 	/* DSP diagnostics: echo the DSP state so preset loading is
 	 * observable with and without a preset. */
@@ -269,6 +268,10 @@ int main(int argc, char **argv)
 		std::cout << "  eq band " << b << ": cf=" << dsp.getEqBandFrequency(b) << " gain=" << dsp.getEqBandBoostCut(b) << "\n";
 
 	dsp.powerOn(true);
+	if (!dsp.isPowerOn()) {
+		std::cerr << "FAIL powering on the DSP\n";
+		return 1;
+	}
 
 	std::vector<short int> out_samples(wav.samples.size());
 	const int chunk_frames = 1024; /* 1024 sample-sets per processAudio call */

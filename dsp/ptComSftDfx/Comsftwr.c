@@ -33,6 +33,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 
 #include <time.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <malloc.h>
 #include <stdio.h>
@@ -68,7 +69,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 int COMSFTWR_DECL comSftwrWriteParam(PT_HANDLE *hp_comSftwr, long l_offset, long l_val)
 {
-	float *flt_ptr;
+	const int32_t word = (int32_t)l_val;
 	struct comSftwrHdlType *cast_handle;
 
 	cast_handle = (struct comSftwrHdlType *)hp_comSftwr;
@@ -76,8 +77,6 @@ int COMSFTWR_DECL comSftwrWriteParam(PT_HANDLE *hp_comSftwr, long l_offset, long
 	if (cast_handle == NULL) 
 		return(NOT_OKAY);
 
-
-	flt_ptr = (float *)&l_val;
 
 #ifdef COMSFTWR_MESSAGE_BOXES
 
@@ -91,7 +90,7 @@ int COMSFTWR_DECL comSftwrWriteParam(PT_HANDLE *hp_comSftwr, long l_offset, long
 
 #endif
 
-	cast_handle->dsp_params[l_offset] = *flt_ptr;
+	memcpy(&cast_handle->dsp_params[l_offset], &word, sizeof(word));
 
 
 	/* Set the recue pending flag */

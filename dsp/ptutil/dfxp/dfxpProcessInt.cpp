@@ -90,16 +90,15 @@ int dfxpModifyShortIntSamples(PT_HANDLE *hp_dfxp, short int *sip_input_samples,
 		(cast_handle->slout1)->Message_Wide(FIRST_LINE, L"dfxpModifyShortIntSamples(): Calling mthConvertIntBufToRealtype()");
 
 	/* Convert incoming 8 bit, 16 bit, 20 bit, 24 bit or 32 bit int buffer to 32 bit floats */
+	realtype *samples = cast_handle->r_samples.get();
+	if (!samples)
+		return NOT_OKAY;
 	if (mthConvertIntBufToRealtype(total_num_samples, cast_handle->bits_per_sample, 
-		                            cast_handle->valid_bits, sip_input_samples, 
-											 cast_handle->r_samples) != OKAY)
+		                            cast_handle->valid_bits, sip_input_samples, samples) != OKAY)
 	   return(NOT_OKAY);
 
-	// If surround sound, set sample reorder flag
-	if ( (cast_handle->num_channels_out == 6) || (cast_handle->num_channels_out == 8) )
-		i_reorder = IS_TRUE;
-	else
-		i_reorder = IS_FALSE;
+	// Quad PCM needs the same front/rear separation as float input.
+	i_reorder = cast_handle->num_channels_out > 2;
 
 	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_int_samples_done))
 	{
@@ -107,7 +106,7 @@ int dfxpModifyShortIntSamples(PT_HANDLE *hp_dfxp, short int *sip_input_samples,
 		(cast_handle->slout1)->Message_Wide(FIRST_LINE, cast_handle->wcp_msg1);
 	}
 
-	if (dfxpModifyRealtypeSamples(hp_dfxp, cast_handle->r_samples, i_num_sample_sets, i_reorder) != OKAY)
+	if (dfxpModifyRealtypeSamples(hp_dfxp, samples, i_num_sample_sets, i_reorder) != OKAY)
 		return(NOT_OKAY);
 
 	/* Convert processed buffer back to int buffer format. Note that this
@@ -122,8 +121,7 @@ int dfxpModifyShortIntSamples(PT_HANDLE *hp_dfxp, short int *sip_input_samples,
 	}
 
 	if (mthConvertRealtypeBufToIntBuf(total_num_samples, cast_handle->bits_per_sample, 
-		                               cast_handle->valid_bits, cast_handle->r_samples, 
-												 sip_output_samples) != OKAY)
+		                               cast_handle->valid_bits, samples, sip_output_samples) != OKAY)
 		return(NOT_OKAY);
 
 	if ((cast_handle->trace.mode) && (!cast_handle->trace.i_process_int_samples_done))

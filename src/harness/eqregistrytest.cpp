@@ -12,27 +12,55 @@
 
 #include <DfxDsp.h>
 
+#include "dfxp.h"
 #include "reg.h"
 #include "reg_linux.h"
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
+#include <poll.h>
+#include <pthread.h>
 #include <unistd.h>
+#include <sys/inotify.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
+
+// Only this executable interposes pthread_create. Fail calls made on the
+// designated test thread without changing process limits or other threads.
+static thread_local bool refuseThreadStart = false;
+static thread_local unsigned refusedStarts = 0;
+
+extern "C" int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+			      void *(*start)(void *), void *arg) noexcept
+{
+	if (refuseThreadStart) {
+		++refusedStarts;
+		return EAGAIN;
+	}
+	static const auto create = reinterpret_cast<decltype(&pthread_create)>(
+		dlsym(RTLD_NEXT, "pthread_create"));
+	return create ? create(thread, attr, start, arg) : ENOSYS;
+}
 
 namespace {
 
@@ -268,15 +296,635 @@ struct HotKeyCase {
 	bool is_float2;
 };
 
+bool writeKey(std::wstring key, std::wstring value)
+{
+	return regCreateKey_Wide(REG_CURRENT_USER, key.data(), value.data()) == 0;
+}
+
+bool exactValue(std::wstring key, const std::wstring &expected)
+{
+	int exists = 0;
+	std::vector<wchar_t> text(expected.size() + 2);
+	return regReadKey_Wide(REG_CURRENT_USER, key.data(), &exists, text.data(), text.size()) == 0 &&
+	       exists && expected == text.data();
+}
+
+/* Count actual store replacements. Include MOVED_FROM so repeated renames
+ * to the same filename cannot be coalesced into a single notification. */
+template <typename Write>
+int countReplacements(const fs::path &file, Write write)
+{
+	const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	int count = 0;
+	if (inotify_add_watch(fd, file.parent_path().c_str(), IN_MOVED_FROM | IN_MOVED_TO) < 0 ||
+	    !write()) {
+		close(fd);
+		return -1;
+	}
+	alignas(inotify_event) char buffer[4096];
+	for (;;) {
+		const ssize_t len = read(fd, buffer, sizeof(buffer));
+		if (len < 0 && errno == EINTR)
+			continue;
+		if (len <= 0) {
+			if (len == 0 || errno != EAGAIN)
+				count = -1;
+			break;
+		}
+		for (ssize_t at = 0; at < len; ) {
+			const auto *event = reinterpret_cast<const inotify_event *>(buffer + at);
+			if (event->mask & IN_Q_OVERFLOW) {
+				close(fd);
+				return -1;
+			}
+			if ((event->mask & IN_MOVED_TO) && file.filename() == event->name)
+				++count;
+			at += sizeof(inotify_event) + event->len;
+		}
+	}
+	close(fd);
+	return count;
+}
+
+/* Each case starts before the parent's first registry access. Use exit(),
+ * not _exit(), to exercise the actual shutdown order of the lazy cache and
+ * the background writer even when the last write still cannot be saved. */
+template <typename Check>
+bool runStoreCase(const fs::path &dir, const char *name, Check check)
+{
+	const auto file = dir / name;
+	fflush(nullptr);
+	pid_t pid = fork();
+	if (pid == 0) {
+		alarm(10);
+		setenv("FXSOUND_REG_FILE", file.c_str(), 1);
+		std::exit(check(file) ? 0 : 1);
+	}
+	int status = 0;
+	if (pid < 0 || waitpid(pid, &status, 0) != pid ||
+	    !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		std::fprintf(stderr, "FAIL registry %s (status %d)\n", name, status);
+		return false;
+	}
+	std::printf("PASS registry %s\n", name);
+	return true;
+}
+
+bool runStoreFailureChecks(const fs::path &dir)
+{
+	const std::wstring prefix = L"SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
+	const auto power = prefix + L"byAll";
+	const auto band = prefix + L"EQ\\Band17";
+	bool ok = runStoreCase(dir, "idle-and-wake", [&](const auto &file) {
+		regShimPrimeHotMirror();
+		std::this_thread::sleep_for(50ms);
+		// Subtract the same process without its flusher. Instrumented
+		// builds may have their own periodic maintenance threads.
+		auto idleSwitches = [] {
+			struct rusage before{}, after{};
+			getrusage(RUSAGE_SELF, &before);
+			std::this_thread::sleep_for(500ms);
+			getrusage(RUSAGE_SELF, &after);
+			return after.ru_nvcsw - before.ru_nvcsw;
+		};
+		const auto running = idleSwitches();
+		regShimFlushAndJoin();
+		const auto sleeps = running - idleSwitches();
+		std::printf("Idle flusher extra voluntary context switches in 500 ms: %ld\n", sleeps);
+		// A 20 ms poll produces about 25 additional switches.
+		if (sleeps > 8)
+			return false;
+		regShimPrimeHotMirror();
+		// Repeatedly cross the drain/wait boundary, including worker
+		// restarts. No explicit flush may be needed to persist a final edit.
+		for (int i = 0; i < 32; ++i) {
+			if (i && i % 8 == 0) {
+				regShimFlushAndJoin();
+				regShimPrimeHotMirror();
+			}
+			{
+				RtThreadMarker marker;
+				if (!writeKey(power, std::to_wstring(i)))
+					return false;
+			}
+			const auto deadline = std::chrono::steady_clock::now() + 1s;
+			while (readRegistryStore(file)["byAll"] != std::to_string(i)) {
+				if (std::chrono::steady_clock::now() >= deadline)
+					return false;
+				std::this_thread::sleep_for(1ms);
+			}
+		}
+		return regShimRtLockCount() == 0;
+	});
+	ok &= runStoreCase(dir, "flusher-unavailable", [&](const auto &file) {
+		refuseThreadStart = true;
+		try {
+			DfxDsp dsp;
+			regShimPrimeHotMirror();
+			if (!refusedStarts || dsp.getNumEqBands() <= 0 || !writeKey(power, L"1"))
+				return false;
+		} catch (const std::system_error &error) {
+			std::fprintf(stderr, "Registry thread failure escaped startup: %s\n", error.what());
+			return false;
+		}
+		const auto attempts = refusedStarts;
+		{
+			RtThreadMarker marker;
+			if (!writeKey(band, L"2.75"))
+				return false;
+		}
+		refuseThreadStart = false;
+		auto store = readRegistryStore(file);
+		if (attempts != refusedStarts || store["byAll"] != "1" || store.count("EQ\\Band17") ||
+		    !expectRtValue(band, L"2.75", "live EQ without flusher"))
+			return false;
+		regShimFlushAndJoin();
+		return readRegistryStore(file)["EQ\\Band17"] == "2.75" && regShimRtLockCount() == 0;
+	});
+	ok &= runStoreCase(dir, "flusher-restart", [&](const auto &file) {
+		refuseThreadStart = true;
+		try {
+			regShimPrimeHotMirror();
+		} catch (const std::system_error &) {
+			return false;
+		}
+		{
+			RtThreadMarker marker;
+			if (!writeKey(power, L"1"))
+				return false;
+		}
+		refuseThreadStart = false;
+		regShimPrimeHotMirror();
+		// Re-priming should start the worker and drain the old edit on its own.
+		const auto deadline = std::chrono::steady_clock::now() + 1s;
+		while (readRegistryStore(file)["byAll"] != "1") {
+			if (std::chrono::steady_clock::now() >= deadline)
+				return false;
+			std::this_thread::sleep_for(1ms);
+		}
+		return refusedStarts && regShimRtLockCount() == 0;
+	});
+	ok &= runStoreCase(dir, "unchanged-controls", [&](const auto &file) {
+		if (!writeKey(power, L"1") || !writeKey(band, L"3.50") ||
+		    !editRegistryFileValue(file, L"EQ\\Band17", L"4.00"))
+			return false;
+		// Even a no-op must pick up other controls changed on disk.
+		const int unchanged = countReplacements(file, [&] {
+			return writeKey(power, L"1") && expectRtValue(band, L"4.00", "unchanged control refresh");
+		});
+		// A matching in-memory value alone cannot prove the file matches.
+		if (!editRegistryFileValue(file, L"byAll", L"0"))
+			return false;
+		const int changed = countReplacements(file, [&] { return writeKey(power, L"1"); });
+		std::printf("Control store replacements: unchanged %d, externally changed %d\n", unchanged, changed);
+		auto stored = readRegistryStore(file);
+		return unchanged == 0 && changed == 1 && stored["byAll"] == "1" &&
+		       stored["EQ\\Band17"] == "4.00" && regShimRtLockCount() == 0;
+	});
+	ok &= runStoreCase(dir, "startup-writes", [&](const auto &file) {
+		auto start = [] {
+			DfxDsp dsp;
+			return dsp.getNumEqBands() > 0;
+		};
+		const int fresh = countReplacements(file, start);
+		const auto defaults = readRegistryStore(file);
+		// Force a date from a previous launch, even if this test runs
+		// twice in one second. Legacy metadata must remain intact.
+		const std::wstring date = L"SOFTWARE\\DFX\\13\\23\\date_last_used";
+		if (!writeKey(date, L"1") || !writeKey(band, L"2.75"))
+			return false;
+		const int repeated = countReplacements(file, start);
+		std::printf("Startup store replacements: fresh %d, repeated %d\n", fresh, repeated);
+		return fresh > 0 && repeated == 0 && !defaults.empty() &&
+		       exactValue(date, L"1") && exactValue(band, L"2.75");
+	});
+	ok &= runStoreCase(dir, "tuned-track-reads", [&](const auto &file) {
+		const auto key = prefix + L"dfxTunedTrackPlaying";
+		wchar_t product[] = L"DFX";
+		PT_HANDLE *handle = nullptr;
+		if (dfxpInit(&handle, product, 23, 14, 1, 0, 0, 0, 0, 0, 0, nullptr) != 0)
+			return false;
+		auto check = [&](int expected) {
+			RtThreadMarker marker;
+			int actual = -1;
+			return dfxpGetDfxTunedTrackPlaying(handle, &actual) == 0 && actual == expected;
+		};
+		bool matched = check(0);
+		// The integer consumer runs on every audio buffer. Its legacy
+		// grammar accepts a leading minus and zeroes, but no plus or blanks.
+		for (const auto &[text, value] : std::vector<std::pair<std::wstring, int>>{
+			     {L"00", 0}, {L"01", 1}, {L"-02", -2}, {L"+1", 0}, {L" 1", 0},
+			     {L"invalid", 0}, {L"1", 1}, {L"0", 0}}) {
+			matched &= writeKey(key, text) && check(value) && exactValue(key, text);
+		}
+		matched &= editRegistryFileValue(file, L"dfxTunedTrackPlaying", L"003");
+		regShimSyncHotMirror();
+		matched &= check(3) && exactValue(key, L"003");
+		{
+			RegShimWriteBatch batch;
+			matched &= writeKey(key, L"2") && check(2);
+		}
+		matched &= check(2);
+		std::printf("Tuned track values matched %d, RT lookups locked %llu times\n",
+		            matched, regShimRtLockCount());
+		return dfxpQuit(&handle) == 0 && matched && regShimRtLockCount() == 0;
+	});
+	ok &= runStoreCase(dir, "preset-writes", [&](const auto &file) {
+		DfxDsp dsp;
+		if (dsp.setSignalFormat(32, 2, 48000, 32) != 0)
+			return false;
+		dsp.powerOn(true);
+		dsp.setEqBandBoostCut(0, -3.0f);
+		dsp.setEqBandBoostCut(16, 3.5f);
+		if (dsp.savePreset(L"Batch", dir.wstring()) != 0)
+			return false;
+		auto *snapshot = dsp.prefetchPreset((dir / "Batch.fac").wstring());
+		if (!snapshot)
+			return false;
+		dsp.setEqBandBoostCut(0, 0.0f);
+		dsp.setEqBandBoostCut(16, 0.0f);
+		auto apply = [&] {
+			RegShimWriteBatch batch;
+			return dsp.applyPreset(snapshot) == 0;
+		};
+		const int changed = countReplacements(file, apply);
+		auto saved = readRegistryStore(file);
+		const int repeated = countReplacements(file, apply);
+		dsp.freePresetSnapshot(snapshot);
+		std::printf("Preset store replacements: changed %d, repeated %d\n", changed, repeated);
+		return changed == 1 && repeated == 0 && saved["EQ\\Band1"] == "-3.00" &&
+		       saved["EQ\\Band17"] == "3.50" && saved["EQ\\on"] == "1" &&
+		       readRegistryStore(file) == saved;
+	});
+	ok &= runStoreCase(dir, "batch-live-controls", [&](const auto &file) {
+		if (!writeKey(power, L"1") || !writeKey(band, L"0.00"))
+			return false;
+		const int writes = countReplacements(file, [&] {
+			RegShimWriteBatch batch;
+			{
+				RegShimWriteBatch inner;
+				if (!writeKey(power, L"0") || !writeKey(band, L"-2.25"))
+					return false;
+			}
+			// Each bridge setter syncs before editing. During a session
+			// restore that must not publish the intermediate preset.
+			regShimSyncHotMirror();
+			if (!expectRtValue(band, L"-2.25", "live batched EQ"))
+				return false;
+			// A newer RT edit must survive the GUI drain without waking a
+			// writer that publishes an incomplete set of preset controls.
+			bool updated = false;
+			std::thread audio([&] {
+				RtThreadMarker marker;
+				updated = writeKey(band, L"4.50");
+			});
+			audio.join();
+			std::this_thread::sleep_for(50ms);
+			return updated && readRegistryStore(file)["byAll"] == "1" &&
+			       expectRtValue(band, L"4.50", "newer RT edit");
+		});
+		auto saved = readRegistryStore(file);
+		return writes == 1 && saved["byAll"] == "0" && saved["EQ\\Band17"] == "4.50" &&
+		       regShimRtLockCount() == 0;
+	});
+	ok &= runStoreCase(dir, "batch-retry", [&](const auto &file) {
+		const auto restored = dir / "restored";
+		if (!editRegistryFileValue(restored, L"unrelated", L"saved"))
+			return false;
+		regShimPrimeHotMirror();
+		std::this_thread::sleep_for(50ms);
+		fs::create_directory_symlink(dir, file);
+		{
+			RegShimWriteBatch batch;
+			if (!writeKey(power, L"1") || !writeKey(band, L"2.50"))
+				return false;
+		}
+		if (!expectRtValue(power, L"1", "live batched power during outage") ||
+		    !expectRtValue(band, L"2.50", "live batched EQ during outage"))
+			return false;
+		// No further edits or sync calls should be needed to merge the batch.
+		fs::rename(restored, file);
+		const auto deadline = std::chrono::steady_clock::now() + 2s;
+		do {
+			auto saved = readRegistryStore(file);
+			if (saved["byAll"] == "1" && saved["EQ\\Band17"] == "2.50")
+				return saved["unrelated"] == "saved" && regShimRtLockCount() == 0;
+			std::this_thread::sleep_for(10ms);
+		} while (std::chrono::steady_clock::now() < deadline);
+		return false;
+	});
+	ok &= runStoreCase(dir, "gui-only-retry", [&](const auto &file) {
+		regShimPrimeHotMirror();
+		std::this_thread::sleep_for(50ms);
+		fs::create_directory(file);
+		if (!writeKey(power, L"1"))
+			return false;
+		std::this_thread::sleep_for(50ms);
+		fs::remove(file);
+		// No RT write or explicit sync should be needed after recovery.
+		const auto deadline = std::chrono::steady_clock::now() + 2s;
+		while (readRegistryStore(file)["byAll"] != "1") {
+			if (std::chrono::steady_clock::now() >= deadline)
+				return false;
+			std::this_thread::sleep_for(10ms);
+		}
+		return true;
+	});
+	ok &= runStoreCase(dir, "failed-write-shutdown", [&](const auto &file) {
+		std::ofstream(file) << "not a directory";
+		setenv("FXSOUND_REG_FILE", (file / "registry.txt").c_str(), 1);
+		regShimPrimeHotMirror();
+		{
+			RtThreadMarker marker;
+			if (!writeKey(power, L"1"))
+				return false;
+		}
+		const auto start = std::clock();
+		std::this_thread::sleep_for(500ms);
+		const double cpu = double(std::clock() - start) / CLOCKS_PER_SEC;
+		regShimFlushAndJoin();
+		std::printf("Registry unavailable for 500 ms, used %.3f s CPU\n", cpu);
+		return cpu < 0.15 && regShimRtLockCount() == 0;
+	});
+	ok &= runStoreCase(dir, "failed-write-backoff", [&](const auto &file) {
+		// Make writes fail after the temporary file is created. Watching
+		// that private directory counts attempts even for privileged CI.
+		struct rlimit normal{};
+		if (getrlimit(RLIMIT_FSIZE, &normal) != 0)
+			return false;
+		const struct rlimit full{0, normal.rlim_max};
+		std::signal(SIGXFSZ, SIG_IGN);
+		regShimPrimeHotMirror();
+		const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+		if (fd < 0 || inotify_add_watch(fd, dir.c_str(), IN_CREATE) < 0 ||
+		    setrlimit(RLIMIT_FSIZE, &full) != 0)
+			return false;
+		auto nextAttempt = [&](int timeout_ms) {
+			struct pollfd pfd{fd, POLLIN, 0};
+			int rc = poll(&pfd, 1, timeout_ms);
+			if (rc <= 0)
+				return rc;
+			alignas(inotify_event) char buf[4096];
+			return read(fd, buf, sizeof(buf)) > 0 ? 1 : -1;
+		};
+		auto audioEdit = [&](const wchar_t *value) {
+			RtThreadMarker marker;
+			return writeKey(power, value);
+		};
+		// The next automatic retry after 0.5 s and 1 s should wait 2 s.
+		if (!audioEdit(L"1") || nextAttempt(1500) != 1 || nextAttempt(1500) != 1 ||
+		    nextAttempt(2000) != 1 || nextAttempt(750) != 0)
+			return false;
+		// A GUI edit saves the entire pending batch right away on recovery.
+		if (setrlimit(RLIMIT_FSIZE, &normal) != 0 || !writeKey(band, L"4.25") ||
+		    nextAttempt(1000) != 1 || readRegistryStore(file)["byAll"] != "1")
+			return false;
+		// A separate outage starts over with a short retry. A new RT edit
+		// must not wait out the previous outage's delay.
+		if (setrlimit(RLIMIT_FSIZE, &full) != 0 || !audioEdit(L"0") ||
+		    nextAttempt(900) != 1 || nextAttempt(900) != 1)
+			return false;
+		close(fd);
+		// Shutdown performs a final drain without waiting for the deadline.
+		if (setrlimit(RLIMIT_FSIZE, &normal) != 0 || !audioEdit(L"1") || !audioEdit(L"0"))
+			return false;
+		const auto start = std::chrono::steady_clock::now();
+		regShimFlushAndJoin();
+		auto saved = readRegistryStore(file);
+		return std::chrono::steady_clock::now() - start < 750ms &&
+		       saved["byAll"] == "0" && saved["EQ\\Band17"] == "4.25" &&
+		       regShimRtLockCount() == 0;
+	});
+	ok &= runStoreCase(dir, "fifo-store", [&](const auto &file) {
+		alarm(3);
+		if (mkfifo(file.c_str(), 0600) != 0)
+			return false;
+		regShimPrimeHotMirror();
+		if (!writeKey(power, L"1") || writeKey(prefix + L"unknown", L"123"))
+			return false;
+		regShimSyncHotMirror();
+		if (!fs::is_fifo(file) || !expectRtValue(power, L"1", "FIFO bypass") ||
+		    regShimRtLockCount() != 0)
+			return false;
+		fs::remove(file);
+		regShimFlushAndJoin();
+		return readRegistryStore(file)["byAll"] == "1";
+	});
+	ok &= runStoreCase(dir, "stale-fifo", [&](const auto &file) {
+		alarm(3);
+		const auto stale = file.string() + ".tmp." + std::to_string(getpid());
+		if (mkfifo(stale.c_str(), 0600) != 0 || !writeKey(power, L"1"))
+			return false;
+		regShimFlushAndJoin();
+		return fs::is_fifo(stale) && readRegistryStore(file)["byAll"] == "1";
+	});
+	ok &= runStoreCase(dir, "stale-sibling", [&](const auto &file) {
+		const auto stale = file.string() + ".tmp." + std::to_string(getpid());
+		std::ofstream(stale) << "unrelated";
+		if (!writeKey(power, L"1"))
+			return false;
+		regShimFlushAndJoin();
+		std::string value;
+		std::ifstream(stale) >> value;
+		return value == "unrelated" && readRegistryStore(file)["byAll"] == "1";
+	});
+	ok &= runStoreCase(dir, "dangling-store", [&](const auto &file) {
+		fs::create_symlink(dir / "missing-store", file);
+		if (!writeKey(power, L"0") || writeKey(prefix + L"unknown", L"1"))
+			return false;
+		regShimFlushAndJoin();
+		return fs::is_symlink(file) && expectRtValue(power, L"0", "dangling symlink");
+	});
+	ok &= runStoreCase(dir, "live-controls-and-retry", [&](const auto &file) {
+		DfxDsp dsp;
+		dsp.powerOn(true);
+		if (!expectRtValue(power, L"0", "power on"))
+			return false;
+		const auto saved = dir / "saved";
+		fs::rename(file, saved);
+		fs::create_directory_symlink(dir, file);
+		{
+			RtThreadMarker marker;
+			if (!writeKey(band, L"2.75") || !dsp.tryPowerOn(true))
+				return false;
+		}
+		dsp.powerOn(false);
+		regShimSyncHotMirror();
+		if (!expectRtValue(power, L"1", "live bypass during outage") ||
+		    !expectRtValue(band, L"2.75", "live EQ during outage") ||
+		    regShimRtLockCount() != 0)
+			return false;
+		if (!editRegistryFileValue(saved, L"unrelated", L"saved") ||
+		    !editRegistryFileValue(saved, L"byHeadphone", L"42"))
+			return false;
+		fs::rename(saved, file);
+		const auto deadline = std::chrono::steady_clock::now() + 3s;
+		do {
+			auto store = readRegistryStore(file);
+			if (store["EQ\\Band17"] == "2.75" && store["byAll"] == "1" &&
+			    store["unrelated"] == "saved") {
+				/* The rename can be observed before the worker has finished
+				 * publishing the merged controls. Join before checking them. */
+				regShimFlushAndJoin();
+				return expectRtValue(prefix + L"byHeadphone", L"42", "recovered mirror");
+			}
+			std::this_thread::sleep_for(10ms);
+		} while (std::chrono::steady_clock::now() < deadline);
+		return false;
+	});
+	ok &= runStoreCase(dir, "full-store-recovery", [&](const auto &file) {
+		if (!writeKey(power, L"0") || !writeKey(band, L"1.00"))
+			return false;
+		/* Fail actual buffered writes, including when running as root. */
+		struct rlimit normal{};
+		if (getrlimit(RLIMIT_FSIZE, &normal) != 0)
+			return false;
+		struct rlimit full{0, normal.rlim_max};
+		std::signal(SIGXFSZ, SIG_IGN);
+		if (setrlimit(RLIMIT_FSIZE, &full) != 0)
+			return false;
+		bool live = writeKey(power, L"1") && !writeKey(prefix + L"unknown", L"123");
+		{
+			RtThreadMarker marker;
+			live &= writeKey(band, L"-4.25");
+		}
+		regShimFlushAndJoin();
+		auto before = readRegistryStore(file);
+		if (setrlimit(RLIMIT_FSIZE, &normal) != 0 || !live ||
+		    before["byAll"] != "0" || before["EQ\\Band17"] != "1.00" ||
+		    !expectRtValue(power, L"1", "pending bypass") ||
+		    !expectRtValue(band, L"-4.25", "pending EQ"))
+			return false;
+		regShimPrimeHotMirror();
+		regShimFlushAndJoin();
+		auto after = readRegistryStore(file);
+		return after["byAll"] == "1" && after["EQ\\Band17"] == "-4.25";
+	});
+	ok &= runStoreCase(dir, "unreadable-store", [&](const auto &file) {
+		if (!writeKey(power, L"1"))
+			return false;
+		fs::permissions(file, fs::perms::none);
+		/* A privileged test runner may still be able to read mode 000. */
+		if (access(file.c_str(), R_OK) == 0)
+			return true;
+		bool rejected = !writeKey(prefix + L"unknown", L"123");
+		fs::permissions(file, fs::perms::owner_read);
+		return rejected && readRegistryStore(file)["byAll"] == "1";
+	});
+	ok &= runStoreCase(dir, "preserve-on-read-error", [&](const auto &file) {
+		if (!writeKey(power, L"1"))
+			return false;
+		fs::rename(file, dir / "original");
+		fs::create_directory_symlink(dir, file);
+		regShimSyncHotMirror();
+		return expectRtValue(power, L"1", "failed read preserves mirror") &&
+		       !writeKey(prefix + L"unknown", L"123") && fs::is_symlink(file);
+	});
+	// A bad tail must not publish a plausible prefix or let an edit replace
+	// unrelated data. Keep the pending control live until the file is fixed.
+	auto rejectedStore = [&](const fs::path &file) {
+		if (exactValue(L"unrelated", L"old"))
+			return false;
+		const int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+		if (fd < 0 || inotify_add_watch(fd, file.c_str(), IN_OPEN | IN_DELETE_SELF) < 0)
+			return false;
+		if (writeKey(L"unrelated", L"new") || !writeKey(power, L"1"))
+			return false;
+		regShimFlushAndJoin();
+		pollfd event{fd, POLLIN, 0};
+		const int reopened = poll(&event, 1, 0);
+		close(fd);
+		if (reopened != 0 || !expectRtValue(power, L"1", "pending while damaged"))
+			return false;
+		std::ofstream(file) << "4|unrelated\tsaved\n";
+		regShimSyncHotMirror();
+		return exactValue(L"unrelated", L"saved") && readRegistryStore(file)["byAll"] == "1";
+	};
+	ok &= runStoreCase(dir, "sparse-store", [&](const auto &file) {
+		std::ofstream(file) << "4|unrelated\told\n";
+		fs::resize_file(file, 2 * 1024 * 1024);
+		return rejectedStore(file);
+	});
+	ok &= runStoreCase(dir, "oversized-row", [&](const auto &file) {
+		std::ofstream(file) << "4|unrelated\told\n4|large\t" << std::string(16384, 'a');
+		return rejectedStore(file);
+	});
+	ok &= runStoreCase(dir, "too-many-rows", [&](const auto &file) {
+		std::ofstream out(file);
+		out << "4|unrelated\told\n";
+		for (int i = 0; i < 4096; ++i)
+			out << "4|" << i << "\t0\n";
+		out.close();
+		return rejectedStore(file);
+	});
+	ok &= runStoreCase(dir, "incomplete-row", [&](const auto &file) {
+		std::ofstream(file) << "4|unrelated\told\nunfinished key";
+		return rejectedStore(file);
+	});
+	ok &= runStoreCase(dir, "nul-in-row", [&](const auto &file) {
+		std::ofstream(file) << "4|unrelated\told\n4|damaged\tabc" << '\0' << "def\n";
+		return rejectedStore(file);
+	});
+	ok &= runStoreCase(dir, "row-write-limit", [&](const auto &file) {
+		std::ofstream(file) << "4|unrelated\told\ttext";
+		return !writeKey(L"oversize", std::wstring(16384, 'x')) &&
+		       !writeKey(L"broken", L"extra\nline") &&
+		       writeKey(L"legacy", std::wstring(4096, 'x')) &&
+		       exactValue(L"legacy", std::wstring(4096, 'x')) &&
+		       exactValue(L"unrelated", L"old\ttext");
+	});
+	ok &= runStoreCase(dir, "entry-write-limit", [&](const auto &file) {
+		std::ofstream out(file);
+		for (int i = 0; i < 4096; ++i)
+			out << "4|" << i << "\t0\n";
+		out.close();
+		return !writeKey(L"new", L"1") && writeKey(L"0", L"1") && exactValue(L"4095", L"0");
+	});
+	ok &= runStoreCase(dir, "byte-write-limit", [&](const auto &file) {
+		const std::string row = "4|legacy\t";
+		const std::string value(16384 - row.size() - 1, 'x');
+		std::ofstream out(file);
+		for (int i = 0; i < 64; ++i)
+			out << row << value << '\n';
+		out.close();
+		return !writeKey(L"new", L"1") && fs::file_size(file) == 1024 * 1024 &&
+		       writeKey(L"legacy", L"shorter") && writeKey(L"new", L"1");
+	});
+	ok &= runStoreCase(dir, "same-size-replacement", [&](const auto &file) {
+		if (!writeKey(power, L"1"))
+			return false;
+		const auto replacement = dir / "replacement";
+		editRegistryFileValue(replacement, L"byAll", L"0");
+		fs::last_write_time(replacement, fs::last_write_time(file));
+		fs::rename(replacement, file);
+		regShimSyncHotMirror();
+		return expectRtValue(power, L"0", "same-sized atomic replacement");
+	});
+	ok &= runStoreCase(dir, "empty-xdg-home", [&](const auto &home) {
+		setenv("HOME", home.c_str(), 1);
+		setenv("XDG_STATE_HOME", "", 1);
+		setenv("FXSOUND_REG_FILE", "", 1);
+		return writeKey(power, L"0") &&
+		       fs::exists(home / ".local/state/saucefx/registry.txt");
+	});
+	ok &= runStoreCase(dir, "relative-xdg-home", [&](const auto &home) {
+		fs::create_directory(home);
+		fs::current_path(home);
+		setenv("HOME", home.c_str(), 1);
+		setenv("XDG_STATE_HOME", "relative-state", 1);
+		unsetenv("FXSOUND_REG_FILE");
+		return writeKey(power, L"0") && !fs::exists(home / "relative-state") &&
+		       fs::exists(home / ".local/state/saucefx/registry.txt");
+	});
+	return ok;
+}
+
 bool runShimChecks(const fs::path &registry)
 {
 	const std::wstring prefix = L"SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
 	auto full = [&](const wchar_t *suffix) { return prefix + suffix; };
-	auto writeKey = [](const std::wstring &k, const wchar_t *v) {
-		std::wstring kc = k;
-		std::wstring vc = v;
-		return regCreateKey_Wide(REG_CURRENT_USER, &kc[0], &vc[0]) == 0;
-	};
 	bool ok = true;
 
 	if (regShimHotKeyCount() != kHotKeyExpected) {
@@ -297,13 +945,14 @@ bool runShimChecks(const fs::path &registry)
 	}
 
 	/* First-prime path: with a fresh store and nothing primed yet, when the
-	 * very first registry access is a write (upsertOne first=true), the
+	 * very first registry access is a write, the
 	 * whole table must be built and RT reads served lock-free. Runs in a
 	 * forked child so the parent's lazy-prime state stays untouched. */
 	{
 		fs::path child_registry =
 			registry.parent_path() / "registry-first-write.txt";
 		std::string child_path = child_registry.string();
+		fflush(nullptr);
 		pid_t pid = fork();
 		if (pid == 0) {
 			setenv("FXSOUND_REG_FILE", child_path.c_str(), 1);
@@ -596,7 +1245,17 @@ bool runShimChecks(const fs::path &registry)
 			}
 		});
 		for (int i = 0; i < 100 && !bad.load(std::memory_order_acquire); ++i) {
-			if (!writeKey(headphone, (i & 1) ? L"1" : L"2")) {
+			const wchar_t *value = (i & 1) ? L"1" : L"2";
+			/* Alternate ordinary writes and a full mirror refresh. Even
+			 * while an external change is published, an RT reader must
+			 * never wait on the file lock. */
+			if (i % 3 == 0) {
+				if (!editRegistryFileValue(registry, L"byHeadphone", value)) {
+					bad.store(true, std::memory_order_release);
+					break;
+				}
+				regShimSyncHotMirror();
+			} else if (!writeKey(headphone, value)) {
 				bad.store(true, std::memory_order_release);
 				break;
 			}
@@ -648,7 +1307,7 @@ int main(int argc, char **argv)
 	}
 
 	int result = 0;
-	if (!runShimChecks(registry)) {
+	if (!runStoreFailureChecks(work_dir) || !runShimChecks(registry)) {
 		fs::remove_all(work_dir);
 		return 1;
 	}

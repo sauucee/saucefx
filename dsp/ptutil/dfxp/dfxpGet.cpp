@@ -28,7 +28,11 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "dfxp.h" 
 #include "DfxSdk.h"
 #include "qnt.h"
+#include "midi.h"
 #include "spectrum.h"
+#ifdef __linux__
+#include "../../../src/shims/reg_linux.h"
+#endif
 
 /*
  * FUNCTION: dfxpGetKnobValue() 
@@ -128,6 +132,10 @@ int dfxp_GetKnobValue_MIDI(PT_HANDLE *hp_dfxp, int i_knob_type, int *ip_midi_val
 	/* Get the midi value */
    if (dfxp_SessionReadIntegerValue(hp_dfxp, wcp_key_name, default_value, ip_midi_value) != OKAY)
 		return(NOT_OKAY);
+	// A stale setting must not index beyond the MIDI quantizer and prevent
+	// the entire engine from starting before a preset can be restored.
+	if (*ip_midi_value < MIDI_MIN_VALUE || *ip_midi_value > MIDI_MAX_VALUE)
+		*ip_midi_value = default_value;
 
 	return(OKAY);
 }
@@ -346,6 +354,15 @@ int dfxpGetDfxTunedTrackPlaying(PT_HANDLE *hp_dfxp, int *ip_dfx_tuned_track_play
 		return(OKAY);
 
 	i_default_dfx_tuned_track_playing = IS_FALSE;
+
+#ifdef __linux__
+	// The Linux DFX mirror is primed at startup, before processing begins.
+	if (cast_handle->vendor_code != 0 && wcscmp(cast_handle->wcp_product_name, L"DFX") == 0)
+	{
+		*ip_dfx_tuned_track_playing = regShimTunedTrackPlaying();
+		return(OKAY);
+	}
+#endif
 
 	if (dfxp_SessionReadIntegerValue(hp_dfxp, DFXP_REGISTRY_DFX_TUNED_TRACK_PLAYING_WIDE, 
 												i_default_dfx_tuned_track_playing, ip_dfx_tuned_track_playing) != OKAY)

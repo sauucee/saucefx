@@ -159,8 +159,10 @@ int filtCalcParametric(struct filt2ndOrderBoostCutShelfFilterType *f)
 	/* Limit low freq Q */
     if( f->r_center_freq < FILT_Q_UPPER_LIMIT_FREQ )
     {
-    	maxQ = (f->r_center_freq - FILT_Q_LOWER_LIMIT_FREQ) * FILT_Q_LIMIT_SCALE
-    		   + FILT_Q_LOWER_LIMIT;
+        // Imported bands can reach 10 Hz. Extrapolating below the 20 Hz
+        // endpoint makes Q negative and boosts the whole audible spectrum.
+        maxQ = fmaxf(0.0f, f->r_center_freq - FILT_Q_LOWER_LIMIT_FREQ) * FILT_Q_LIMIT_SCALE
+             + FILT_Q_LOWER_LIMIT;
         if( f->Q > maxQ )
         	f->Q = maxQ;
     }

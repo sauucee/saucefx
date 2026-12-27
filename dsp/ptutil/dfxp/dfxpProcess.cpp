@@ -23,6 +23,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <windows.h>
 #include <stdio.h>
 #include <time.h>
+#include <new>
 
 #include "u_dfxp.h" 
 #include "dfxp.h"
@@ -97,25 +98,9 @@ int dfxpBeginProcess(PT_HANDLE *hp_dfxp, int i_bits_per_sample, int i_num_channe
 	cast_handle->internal_sampling_freq = r_sample_rate; //Sampling rate used internally for processing
 	cast_handle->sampling_period = (realtype)1.0/(cast_handle->sampling_freq);
 	cast_handle->internal_sampling_period = cast_handle->sampling_period;
+	// Fractional blocks and ultrasonic input must survive intact. The legacy
+	// 2x/4x path dropped input frames and repeated output samples.
 	cast_handle->internal_rate_ratio = 1;
-
-	// If the actual signal sampling rate is greater than the max internal rate, the
-	// internal rates will be reduced.
-	if( r_sample_rate > (realtype)DFXP_MAX_INTERNAL_SAMPLING_FREQ )
-	{
-		if(r_sample_rate < (realtype)DFXP_MAX_SAMPLING_FREQ)
-		{
-			cast_handle->internal_sampling_freq = r_sample_rate/(realtype)2.0;
-			cast_handle->internal_sampling_period = (realtype)1.0/(cast_handle->internal_sampling_freq);
-			cast_handle->internal_rate_ratio = 2;
-		}
-		else // 192khz case
-		{
-			cast_handle->internal_sampling_freq = r_sample_rate/(realtype)4.0;
-			cast_handle->internal_sampling_period = (realtype)1.0/(cast_handle->internal_sampling_freq);
-			cast_handle->internal_rate_ratio = 4;
-		}
-	}
 
 	/* Check to see if this format is supported */
 	if( (r_sample_rate  > (realtype)DFXP_MAX_SAMPLING_FREQ) ||
@@ -130,6 +115,20 @@ int dfxpBeginProcess(PT_HANDLE *hp_dfxp, int i_bits_per_sample, int i_num_channe
 	}
 	else
 		cast_handle->unsupported_format_flag = IS_FALSE;
+
+	// The desktop stream is always float stereo and needs neither buffer.
+	// Reserve workspace once at format negotiation for the offline PCM and
+	// surround paths, never when rendering or switching presets.
+	if (i_bits_per_sample != 32 && !cast_handle->r_samples) {
+		cast_handle->r_samples.reset(new (std::nothrow) realtype[DFXP_SAMPLE_BUFFER_SIZE]);
+		if (!cast_handle->r_samples)
+			return NOT_OKAY;
+	}
+	if (i_num_channels > 2 && !cast_handle->r_samples_reordered) {
+		cast_handle->r_samples_reordered.reset(new (std::nothrow) realtype[DFXP_SAMPLE_BUFFER_SIZE]);
+		if (!cast_handle->r_samples_reordered)
+			return NOT_OKAY;
+	}
 
 	/* Reinitialize the dynamic qnt handles */
    if (dfxp_InitDynamicQnts(hp_dfxp) != OKAY)

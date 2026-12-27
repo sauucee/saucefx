@@ -49,6 +49,16 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #define DFXP_MIN_EFFECTIVE_MIDI_AMBIENCE 12
 
+int dfxp_AdvanceSilence(PT_HANDLE *hp_dfxp, int frames)
+{
+	auto *handle = reinterpret_cast<dfxpHdlType *>(hp_dfxp);
+	if (!handle || !handle->com_hdl_front)
+		return NOT_OKAY;
+	// The capture gate is stereo. The front pair is its only processor.
+	return comLongIntWrite(handle->com_hdl_front,
+		MAXIMIZE_SILENT_FRAMES + DSP_PLAY_OPTIMIZER_PARAM_OFFSET, frames);
+}
+
 /*
  * FUNCTION: dfxp_CommunicateInit() 
  * DESCRIPTION:
@@ -134,44 +144,21 @@ int dfxp_ComLoadAndRun(PT_HANDLE *hp_dfxp)
 	if (cast_handle == NULL)
 		return(OKAY);
 
-	int stereo_flag;
-
-	if (cast_handle->num_channels_out == 1)
-		stereo_flag = IS_FALSE;
-	else
-		stereo_flag = IS_TRUE;
-
-	if( cast_handle->num_channels_out == 1 )
-	{
-		if (comSoftDspLoadAndRunNonShared(cast_handle->com_hdl_front, DFXP_DSP_FUNCTION_NAME, cast_handle->internal_sampling_freq, 
-										stereo_flag, (short)DFXP_DSP_INTERNAL_BIT_WIDTH) != OKAY)
-			return(NOT_OKAY);
-	}
-
-	if( cast_handle->num_channels_out >= 2 )
-	{
-		// Front and rear channels as stereo
-		if (comSoftDspLoadAndRunNonShared(cast_handle->com_hdl_front, DFXP_DSP_FUNCTION_NAME, cast_handle->internal_sampling_freq, 
-										stereo_flag, (short)DFXP_DSP_INTERNAL_BIT_WIDTH) != OKAY)
-			return(NOT_OKAY);
-
-		if (comSoftDspLoadAndRunNonShared(cast_handle->com_hdl_rear, DFXP_DSP_FUNCTION_NAME, cast_handle->internal_sampling_freq, 
-										stereo_flag, (short)DFXP_DSP_INTERNAL_BIT_WIDTH) != OKAY)
-			return(NOT_OKAY);
-
-		if (comSoftDspLoadAndRunNonShared(cast_handle->com_hdl_side, DFXP_DSP_FUNCTION_NAME, cast_handle->internal_sampling_freq, 
-										stereo_flag, (short)DFXP_DSP_INTERNAL_BIT_WIDTH) != OKAY)
-			return(NOT_OKAY);
-
-		// Center and Subwoofer as mono
-		if (comSoftDspLoadAndRunNonShared(cast_handle->com_hdl_center, DFXP_DSP_FUNCTION_NAME, cast_handle->internal_sampling_freq, 
-										IS_FALSE, (short)DFXP_DSP_INTERNAL_BIT_WIDTH) != OKAY)
-			return(NOT_OKAY);
-
-		if (comSoftDspLoadAndRunNonShared(cast_handle->com_hdl_subwoofer, DFXP_DSP_FUNCTION_NAME, cast_handle->internal_sampling_freq, 
-										IS_FALSE, (short)DFXP_DSP_INTERNAL_BIT_WIDTH) != OKAY)
-			return(NOT_OKAY);
-	}
+	// Keep the parameter handles for every layout, but only allocate and
+	// initialize delay lines for channels that actually process audio. A
+	// format change calls this again before the new channels are used.
+	const int channels = cast_handle->num_channels_out;
+	cast_handle->surround_active = {};
+	auto load = [&](PT_HANDLE *processor, int stereo) {
+		return comSoftDspLoadAndRunNonShared(processor, DFXP_DSP_FUNCTION_NAME,
+			cast_handle->internal_sampling_freq, stereo, DFXP_DSP_INTERNAL_BIT_WIDTH);
+	};
+	if (load(cast_handle->com_hdl_front, channels > 1) != OKAY ||
+		(channels >= 4 && load(cast_handle->com_hdl_rear, IS_TRUE) != OKAY) ||
+		(channels == 8 && load(cast_handle->com_hdl_side, IS_TRUE) != OKAY) ||
+		(channels >= 6 && load(cast_handle->com_hdl_center, IS_FALSE) != OKAY) ||
+		(channels >= 6 && load(cast_handle->com_hdl_subwoofer, IS_FALSE) != OKAY))
+		return NOT_OKAY;
 
    return(OKAY);
 }
@@ -415,6 +402,7 @@ int dfxp_CommunicateBypassSettings(PT_HANDLE *hp_dfxp)
 	}
 
 	/* Send the master bypass */
+	cast_handle->processing_bypass = bypass_all;
 	// Force master bypass on SurroundSound channels when in stereo or mono mode.
 	if (comLongIntWrite(cast_handle->com_hdl_front, DSP_PLAY_BYPASS_ON, bypass_all) != OKAY)
 		return(NOT_OKAY);
@@ -616,20 +604,15 @@ int dfxp_CommunicateAmbience(PT_HANDLE *hp_dfxp)
 	if( dsp_lat6_coeff > (realtype)0.5 )
 		dsp_lat6_coeff = (realtype)0.5;
 
-	// For lower setting of ambience, warp wet/dry settings
-	// Note that 0 setting covers value from 0 to 12 and ambience is bypassed for 12 and below
-	if( pc_liveliness > 40 )
-	{
-		// Note that these are the fixed values used in version 6 and earlier
-		wet_gain = (realtype)(0.21 * 1.3);
-		dry_gain = (realtype)(0.69 * 1.3);
-	}
-	else
-	{
-		// Do warping so that at low pc_liveness wet is tending to zero.
-		wet_gain = (realtype)((pc_liveliness - 12) * (1.0/(40 - 12)) * (0.21 * 1.3));
-		dry_gain = (realtype)0.897 + (realtype)((40 - pc_liveliness) * (1.0/(40 - 12))) * (realtype)(1.0 - 0.897);
-	}
+	// Bypass tests the original MIDI value. Music2 scales it by 0.34,
+	// so subtracting the original threshold here inverted the first two
+	// steps and muted step 3. Join the existing mix at step 4 (17).
+	double mix = (pc_liveliness - 12) / 28.0;
+	if (music_mode != DFX_UI_MUSIC_MODE_MUSIC1 && pc_liveliness < 17)
+		mix = pc_liveliness * (5.0 / (17 * 28));
+	mix = fmin(1.0, fmax(0.0, mix));
+	wet_gain = (realtype)(0.273 * mix);
+	dry_gain = (realtype)(1.0 - 0.103 * mix);
 		
 	// Ambience will always be bypassed on subwoofer channel, so don't send to that one
 	if (comRealWrite(cast_handle->com_hdl_front, DRY_GAIN + DSP_PLAY_LEX_PARAM_OFFSET, dry_gain) != OKAY)
@@ -708,11 +691,15 @@ int dfxp_CommunicateDynamicBoost(PT_HANDLE *hp_dfxp)
 
 	switch(music_mode)
 	{
-	case  DFX_UI_MUSIC_MODE_MUSIC2 :
-		pc_gain_boost = (int)((realtype)(DFXP_MUSIC_MODE2_DYNAMIC_BOOST_FACTOR) * pc_gain_boost);
-		break;
+	case DFX_UI_MUSIC_MODE_MUSIC2 :
 	case DFX_UI_MUSIC_MODE_SPEECH :
-		pc_gain_boost = (int)((realtype)(DFXP_SPEECH_MODE_DYNAMIC_BOOST_FACTOR) * pc_gain_boost);
+		// Preserve the old curve through 5/10 (MIDI 64 -> 115) and
+		// the 10/10 ceiling. Spread the remaining range over the top
+		// half instead of clipping every value above 5.6 to maximum.
+		if (pc_gain_boost <= 64)
+			pc_gain_boost = (int)(DFXP_MUSIC_MODE2_DYNAMIC_BOOST_FACTOR * pc_gain_boost);
+		else
+			pc_gain_boost = 115 + (pc_gain_boost - 64) * (MIDI_MAX_VALUE - 115) / (MIDI_MAX_VALUE - 64);
 		break;
 	}
 
@@ -1342,11 +1329,14 @@ int dfxp_LexCommunicateSize(PT_HANDLE *hp_dfxp)
 	/* After roomsize has been sent, we need to make the DSP reinitialize all the memory pointers. */
 	if (comMemReInitialize(cast_handle->com_hdl_front, cast_handle->internal_sampling_freq) != OKAY)
 		return(NOT_OKAY);
-	if (comMemReInitialize(cast_handle->com_hdl_rear, cast_handle->internal_sampling_freq) != OKAY)
+	if (cast_handle->num_channels_out >= 4 &&
+		comMemReInitialize(cast_handle->com_hdl_rear, cast_handle->internal_sampling_freq) != OKAY)
 		return(NOT_OKAY);
-	if (comMemReInitialize(cast_handle->com_hdl_side, cast_handle->internal_sampling_freq) != OKAY)
+	if (cast_handle->num_channels_out == 8 &&
+		comMemReInitialize(cast_handle->com_hdl_side, cast_handle->internal_sampling_freq) != OKAY)
 		return(NOT_OKAY);
-	if (comMemReInitialize(cast_handle->com_hdl_center, cast_handle->internal_sampling_freq) != OKAY)
+	if (cast_handle->num_channels_out >= 6 &&
+		comMemReInitialize(cast_handle->com_hdl_center, cast_handle->internal_sampling_freq) != OKAY)
 		return(NOT_OKAY);
 
 	return(OKAY);
