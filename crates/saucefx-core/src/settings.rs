@@ -100,6 +100,21 @@ pub fn parse_settings(text: &str) -> GuiSettings {
             settings.first_listen_hinted = value.trim().eq_ignore_ascii_case("on");
         }
     }
+    // Match fxpw_set_output and the NUL-terminated FXPWOutputState buffers.
+    // A rejected identity would prevent restoring the route and can also
+    // block subsequent settings saves. Keep valid unplugged devices intact.
+    let device = settings.output_device.as_str();
+    let port = settings.output_port.as_str();
+    if matches!(device, "" | "SauceFX" | "auto_null")
+        || device.starts_with("auto_null.")
+        || device.len() >= 512
+        || port.len() >= 256
+        || !is_single_line(device)
+        || !is_single_line(port)
+    {
+        settings.output_device.clear();
+        settings.output_port.clear();
+    }
     settings
 }
 

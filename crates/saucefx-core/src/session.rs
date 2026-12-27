@@ -146,6 +146,9 @@ pub fn parse_session(text: &str) -> Result<PresetSession, SessionError> {
     if version != SESSION_VERSION {
         return Err(SessionError::UnsupportedVersion(version));
     }
+    if !is_single_line(&preset_path) || !factory_preset.as_deref().is_none_or(is_single_line) {
+        return Err(SessionError::UnrepresentableName);
+    }
     if effects_seen != SESSION_EFFECT_COUNT {
         return Err(SessionError::MissingEffects);
     }
@@ -222,7 +225,22 @@ fn is_single_line(name: &str) -> bool {
     !name.contains(['\r', '\n', '\0'])
 }
 
-/// Render `preset-session.txt`, LF-terminated, with six-decimal numbers.
+// Keep the legacy six decimal places, and any extra digits required to
+// round-trip a custom EQ value. Rounding two nearby centres to the same
+// number can cause restore to assign both bands the same gain.
+fn push_eq_value(text: &mut String, value: f32) {
+    use std::fmt::Write;
+    let start = text.len();
+    write!(text, "{value}").unwrap();
+    match text[start..].split_once('.') {
+        Some((_, decimals)) if decimals.len() < 6 => text.push_str(&"000000"[decimals.len()..]),
+        None => text.push_str(".000000"),
+        _ => {}
+    }
+    text.push('\n');
+}
+
+/// Render `preset-session.txt`, LF-terminated, with at least six decimal places.
 ///
 /// Returns [`SessionError::BandCountOutOfRange`] when `eq_bands` is 0 or larger
 /// than the arrays can hold, instead of indexing past them, and
@@ -260,10 +278,11 @@ pub fn encode_session(session: &PresetSession) -> Result<String, SessionError> {
     }
     text.push_str(&format!("bands={}\n", session.eq_bands));
     for band in 0..session.eq_bands {
-        let freq = f64::from(session.eq_freqs[band]);
-        let gain = f64::from(session.eq_gains[band]);
-        text.push_str(&format!("eq{band}freq={freq:.6}\n"));
-        text.push_str(&format!("eq{band}gain={gain:.6}\n"));
+        use std::fmt::Write;
+        write!(text, "eq{band}freq=").unwrap();
+        push_eq_value(&mut text, session.eq_freqs[band]);
+        write!(text, "eq{band}gain=").unwrap();
+        push_eq_value(&mut text, session.eq_gains[band]);
     }
     Ok(text)
 }
@@ -299,9 +318,14 @@ mod tests {
 
     #[test]
     fn a_preset_path_with_a_line_break_cannot_be_encoded() {
-        // Linux allows '\n' in file names and the preset scanner offers such
-        // files, so the host must treat this rejection as one file's problem:
-        // the session goes unsaved, but the settings must still be written.
+        // A manually edited selection must be safe to save again.
+        let text = encode_session(&valid_session()).unwrap();
+        for field in ["preset=Bad\rName.fac", "factory-preset=Bad\0Name.fac"] {
+            assert_eq!(
+                parse_session(&format!("{text}{field}\n")),
+                Err(SessionError::UnrepresentableName)
+            );
+        }
         let mut session = valid_session();
         session.preset_path = "/presets/Bad\nName.fac".to_string();
         assert_eq!(

@@ -127,6 +127,59 @@ fn invalid_values_fall_back_and_names_keep_their_identity() {
 }
 
 #[test]
+fn an_unusable_output_falls_back_to_automatic_without_losing_other_settings() {
+    use saucefx_core::settings::{ThemeMode, encode_settings, parse_settings};
+
+    let long_device = "é".repeat(256);
+    let long_port = "é".repeat(128);
+    for (device, port) in [
+        ("bad\0usb", "headphones"),
+        ("bad\rdevice", ""),
+        ("usb", "bad\0port"),
+        ("usb", "bad\rport"),
+        ("SauceFX", "headphones"),
+        ("auto_null", ""),
+        ("auto_null.2", ""),
+        (&long_device, ""),
+        ("usb", &long_port),
+        ("", "orphan-port"),
+    ] {
+        for (mode, routed) in [("system", false), ("saucefx", true)] {
+            let text = format!(
+                "theme=light\nautostart=off\noutput={mode}\noutput-device={device}\noutput-port={port}\nhinted=on\n"
+            );
+            let saved = parse_settings(&text);
+            assert_eq!(
+                saved,
+                GuiSettings {
+                    theme: ThemeMode::Light,
+                    autostart: false,
+                    output_routed: routed,
+                    first_listen_hinted: true,
+                    ..GuiSettings::default()
+                },
+                "{text:?}"
+            );
+            assert_eq!(parse_settings(&encode_settings(&saved).unwrap()), saved);
+        }
+    }
+}
+
+#[test]
+fn valid_disconnected_outputs_survive_even_at_the_engine_size_limits() {
+    use saucefx_core::settings::{encode_settings, parse_settings};
+
+    let device = format!("{}x", "é".repeat(255));
+    let port = format!("{}y", "é".repeat(127));
+    let saved = parse_settings(&format!(
+        "output-device=auto_null\noutput-port={port}\noutput-device={device}\n"
+    ));
+    assert_eq!(saved.output_device, device);
+    assert_eq!(saved.output_port, port);
+    assert_eq!(parse_settings(&encode_settings(&saved).unwrap()), saved);
+}
+
+#[test]
 fn encode_writes_the_exact_key_text() {
     use saucefx_core::settings::{GuiSettings, ThemeMode, encode_settings};
 
