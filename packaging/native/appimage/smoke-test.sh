@@ -8,10 +8,9 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 IMAGE=$(realpath "${1:?pass the AppImage path}")
 if [ "${2:-}" != --isolated ]; then
-    if [ "${SAUCEFX_TEST_WAYLAND:-0}" = 1 ]; then
-        exec dbus-run-session -- bash "$0" "$IMAGE" --isolated
-    fi
-    exec dbus-run-session -- xvfb-run -a bash "$0" "$IMAGE" --isolated
+    mode=x11
+    if [ "${SAUCEFX_TEST_WAYLAND:-0}" = 1 ]; then mode=wayland; fi
+    exec "$SCRIPT_DIR/run-test-session.sh" "$mode" bash "$0" "$IMAGE" --isolated
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-native-test.XXXXXX")
@@ -32,6 +31,7 @@ export HOME="$WORK/home" GIO_USE_VFS=local
 export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
 unset APPDIR APPIMAGE APPIMAGE_EXTRACT_AND_RUN FXSOUND_REG_FILE PIPEWIRE_REMOTE PULSE_RUNTIME_PATH
+unset PIPEWIRE_CONFIG_DIR WIREPLUMBER_CONFIG_DIR
 mkdir -p "$XDG_RUNTIME_DIR" "$HOME" "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d"
 chmod 700 "$XDG_RUNTIME_DIR"
 cat > "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d/90-isolated.conf" <<'EOF'
@@ -50,22 +50,7 @@ pipewire-pulse >"$WORK/pulse.log" 2>&1 &
 PIDS+=("$!")
 wireplumber >"$WORK/wireplumber.log" 2>&1 &
 PIDS+=("$!")
-for ((i=0; i<100; ++i)); do if pactl info >/dev/null 2>&1; then break; fi; sleep 0.05; done
-# A listening Pulse socket is not enough: WirePlumber must first grant the
-# manager access to factories/default metadata (slower on busy desktops).
-MODULE=
-for ((i=0; i<100; ++i)); do
-    if MODULE=$(env PULSE_PROP=media.category=Manager pactl load-module \
-        module-null-sink sink_name=AppImageTestOutput 2>"$WORK/setup.log"); then break; fi
-    sleep 0.1
-done
-test -n "$MODULE"
-for ((i=0; i<100; ++i)); do
-    if env PULSE_PROP=media.category=Manager pactl set-default-sink AppImageTestOutput \
-        2>"$WORK/setup.log"; then break; fi
-    sleep 0.1
-done
-test "$(pactl get-default-sink)" = AppImageTestOutput
+bash "$SCRIPT_DIR/setup-test-output.sh" "$PULSE_SERVER" 2>"$WORK/setup.log"
 
 # Use a directory containing spaces, and launch from an unrelated cwd.
 mkdir -p "$WORK/Portable App"
@@ -215,3 +200,30 @@ if [ -n "${SAUCEFX_EQ_PARITY_OUT:-}" ]; then
     /usr/bin/python3 "$SCRIPT_DIR/capture-eq-parity.py" "$APP_STATE_DIR/preset-session.txt" \
         "$APPDIR_TEST/usr/share/saucefx/presets/Factsoft" "$SAUCEFX_EQ_PARITY_OUT"
 fi
+
+# Quit during a reserved restart must reach the waiting replacement. The
+# old window used to consume its own forwarded marker in a tight loop.
+SAUCEFX_RESTART_READY_PATH="$WORK/ready" SAUCEFX_RESTART_ACK_PATH="$WORK/mapped" \
+    "$APPDIR_TEST/AppRun" --restart-wait >"$WORK/replacement.log" 2>&1 &
+REPLACEMENT_PID=$!
+PIDS+=("$REPLACEMENT_PID")
+for ((i=0; i<200; ++i)); do
+    if [ -f "$WORK/ready" ]; then break; fi
+    kill -0 "$REPLACEMENT_PID"
+    sleep 0.05
+done
+test -f "$WORK/ready"
+kill -0 "$APP_PID" "$REPLACEMENT_PID"
+timeout 5 "$APPDIR_TEST/AppRun" --quit >"$WORK/quit.log" 2>&1
+for pid in "$APP_PID" "$REPLACEMENT_PID"; do
+    for ((i=0; i<100; ++i)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "FAIL: process $pid survived Quit during a reserved restart" >&2
+        exit 1
+    fi
+    wait "$pid"
+done
+test ! -e "$WORK/mapped"
+test ! -e "$XDG_RUNTIME_DIR/app/io.github.sauucee.SauceFX/quit.request"
+test ! -e "$APP_STATE_DIR/quit.request"
+echo "PASS: desktop Quit cancelled a reserved restart and stopped both processes"
