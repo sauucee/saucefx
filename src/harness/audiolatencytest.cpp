@@ -124,10 +124,183 @@ static void cancelledStartup()
 	require(!engine.ready && engine.state != FXPW_STATE_RUN,
 		"a pending Quit must win over the final startup tick");
 	set_error(&engine, "startup cancelled");
-	bridge_thread_main(&engine);
+	char name[16]{};
+	std::thread worker([&] {
+		bridge_thread_main(&engine);
+		pthread_getname_np(pthread_self(), name, sizeof(name));
+	});
+	worker.join();
+	require(strcmp(name, "saucefx-worker") == 0, "idle benchmark must identify the bridge worker");
 	require(engine.session_seq == 0 && engine.loop == nullptr,
 		"a cancelled worker must not open a new audio session");
 	puts("PASS: cancellation before worker startup and at the final startup tick");
+}
+
+static void idleWorkerDeadlines()
+{
+	using namespace std::chrono_literals;
+	FXPW engine{};
+	engine.quiet = true;
+	engine.state = FXPW_STATE_RUN;
+	engine.holding_capture = false;
+	engine.settled = true;
+	engine.output_stable = true;
+	const auto tick = std::chrono::steady_clock::now();
+	const auto interval = [&] { return worker_interval(&engine, tick); };
+	require(interval() >= 30s, "healthy idle graph still polls every second");
+	engine.output_stable = false;
+	require(interval() == 1s, "silent output failure must retry promptly");
+	// A graph event advanced the worker clock 900 ms into a one-second
+	// backoff. Starting another full second here would nearly double it.
+	for (auto *retry : {&engine.route_retry_at, &engine.port_retry_at, &engine.render_retry_at}) {
+		*retry = tick + 100ms;
+		require(interval() == 100ms, "an unrelated event must not restart the output retry delay");
+		*retry = tick + 1ms;
+		require(interval() == 100ms, "imminent retries must still advance the worker clock");
+		*retry = tick - 1ms;
+		require(interval() == 1s, "expired retries must not keep polling");
+		*retry = {};
+	}
+	engine.render_retry_at = tick + 800ms;
+	engine.port_retry_at = tick + 350ms + 1us;
+	require(interval() == 351ms, "service the earliest retry without rounding it down");
+	engine.output_stable = true;
+	require(interval() >= 30s, "a successful connection must cancel the short wait");
+	engine.quiet = false;
+	require(interval() <= 1s, "CLI statistics must continue while idle");
+	engine.quiet = true;
+	engine.settled = false;
+	require(interval() <= 100ms, "audio wake must restore the active deadline");
+	engine.settled = true;
+	engine.holding_capture = true;
+	require(interval() <= 100ms, "failed graph release must retry promptly");
+	engine.holding_capture = false;
+	engine.state = FXPW_STATE_PREFILL;
+	require(interval() <= 100ms, "negotiation must keep the startup deadline");
+	puts("PASS: only a healthy, silent desktop graph sleeps between notifications");
+}
+
+static void directConfirmationDuringBackoff()
+{
+	using namespace std::chrono;
+	FXPW engine{};
+	engine.restore_pending = true;
+	const auto now = steady_clock::now();
+	engine.route_retry_at = now + 1s;
+	saucefx::OutputDevice speakers{};
+	speakers.name = "speakers";
+	saucefx::OutputSnapshot snapshot{};
+	snapshot.defaultSink = speakers.name;
+	update_default(&engine, snapshot, &speakers, now);
+	require(engine.restore_pending, "a disconnected snapshot cannot confirm Direct");
+	snapshot.connected = true;
+	snapshot.pendingDefaults = 1;
+	update_default(&engine, snapshot, &speakers, now);
+	require(engine.restore_pending, "the current default can predate a queued route change");
+	snapshot.pendingDefaults = 0;
+	snapshot.defaultSink = "SauceFX";
+	update_default(&engine, snapshot, &speakers, now);
+	require(engine.restore_pending, "a stale default must not cancel a Direct retry");
+	snapshot.defaultSink = speakers.name;
+	update_default(&engine, snapshot, &speakers, now);
+	require(!engine.restore_pending, "a retry delay must not defer confirmation of Direct");
+	// A later system change belongs to the user, even with a pinned output.
+	snapshot.defaultSink = "hdmi";
+	update_default(&engine, snapshot, &speakers, now + 2s);
+	require(!engine.restore_pending, "Direct must leave a newer system choice alone");
+	puts("PASS: Direct releases the system default as soon as the server confirms the switch");
+}
+
+static void idleWorkerNotifications()
+{
+	using namespace std::chrono;
+	pw_init(nullptr, nullptr);
+	FXPW engine{};
+	engine.quiet = true;
+	engine.state = FXPW_STATE_RUN;
+	engine.holding_capture = false;
+	engine.settled = true;
+	engine.outputs = std::make_unique<saucefx::OutputMonitor>("SauceFX");
+	engine.loop = pw_loop_new(nullptr);
+	require(engine.loop, "create local worker loop");
+	// An empty eventfd alone could also mean no notification was sent.
+	struct Probe {
+		FXPW *engine;
+		bool fired;
+	} probe{&engine, false};
+	engine.stream_event = pw_loop_add_io(engine.loop, engine.wake.fd, SPA_IO_IN, false,
+		[](void *data, int fd, uint32_t mask) {
+			auto &probe = *static_cast<Probe *>(data);
+			probe.fired = true;
+			stream_changed(probe.engine, fd, mask);
+		}, &probe);
+	require(engine.stream_event, "register the worker notification");
+	// Bound a lost notification without waiting for the full idle fallback.
+	bool expired = false;
+	auto *watchdog = pw_loop_add_timer(engine.loop, [](void *data, uint64_t) {
+		*static_cast<bool *>(data) = true;
+	}, &expired);
+	require(watchdog, "create worker watchdog");
+	pw_loop_enter(engine.loop);
+	const auto notified = [&](auto send) {
+		probe.fired = expired = false;
+		timespec limit{4, 0};
+		require(pw_loop_update_timer(engine.loop, watchdog, &limit, nullptr, false) >= 0,
+			"arm worker watchdog");
+		engine.output_stable = true;
+		// An old one-second fallback would return immediately here, before
+		// the control thread signals the real PipeWire loop.
+		auto tick = steady_clock::now() - 2s;
+		std::thread control([&] {
+			std::this_thread::sleep_for(50ms);
+			send();
+		});
+		worker_iteration(&engine, tick);
+		control.join();
+		eventfd_t pending;
+		return probe.fired && !expired && !engine.failed &&
+			eventfd_read(engine.wake.fd, &pending) < 0 && errno == EAGAIN;
+	};
+	const bool changed = notified([&] { fxpw_set_output(&engine, "headphones", ""); });
+	const bool stopped = notified([&] { request_stop(&engine); });
+	pw_loop_leave(engine.loop);
+	pw_loop_destroy_source(engine.loop, watchdog);
+	session_teardown(&engine);
+	pw_deinit();
+	require(changed, "an idle worker must block until the output choice arrives and consume it");
+	require(stopped && engine.stop_requested, "Quit must interrupt a long idle wait");
+	puts("PASS: the sleeping PipeWire worker handles output changes and Quit");
+}
+
+static void captureOnSinkAnnouncement()
+{
+	// A player can already be sending to the new sink. Service only the
+	// registry event and worker notification, with no 100 ms timer tick.
+	// Connect to our own context so no desktop server or device is used.
+	pw_init(nullptr, nullptr);
+	FXPW engine{};
+	engine.quiet = true;
+	engine.loop = pw_loop_new(nullptr);
+	require(engine.loop, "create local PipeWire loop");
+	engine.ctx = pw_context_new(engine.loop, nullptr, 0);
+	require(engine.ctx, "create local PipeWire context");
+	engine.core = pw_context_connect_self(engine.ctx, nullptr, 0);
+	require(engine.core, "connect to local PipeWire context");
+	engine.state = FXPW_STATE_WAIT;
+	engine.lease.tag = "test";
+	strcpy(engine.sink_name, "SauceFX");
+	const spa_dict_item items[] = {
+		{PW_KEY_NODE_NAME, "SauceFX"}, {PW_KEY_MEDIA_CLASS, "Audio/Sink"},
+		{PW_KEY_OBJECT_PATH, "saucefx/test"}, {PW_KEY_OBJECT_SERIAL, "151"},
+	};
+	const spa_dict props = SPA_DICT_INIT(items, 4);
+	on_global(&engine, 42, PW_PERM_R, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, &props);
+	stream_changed(&engine, engine.wake.fd, SPA_IO_IN);
+	const bool started = engine.capture && engine.state == FXPW_STATE_PREFILL;
+	session_teardown(&engine);
+	pw_deinit();
+	require(started, "capture must start on sink announcement before the first polling tick");
+	puts("PASS: capture starts as soon as the virtual sink is announced");
 }
 
 static void outputMenuChanges()
@@ -891,10 +1064,15 @@ static void idleTransitions()
 			require(!engine.settled, "must hold the audio graph until the DSP settles");
 	}
 	require(engine.settled, "release the graph once both silence guards have passed");
+	eventfd_t events;
+	require(eventfd_read(engine.wake.fd, &events) == 0 && events == 1,
+		"silent buffers must notify the worker only once on release");
 	engine.silence_through -= std::chrono::minutes(2);
 	capture.samples.front() = 0.125f;
 	capture_process(&engine);
 	require(!engine.settled && !engine.gate.skipping, "the first sample must resume processing");
+	require(eventfd_read(engine.wake.fd, &events) == 0 && events == 1,
+		"the first nonzero sample must wake the sleeping worker");
 	std::fill(capture.samples.begin(), capture.samples.end(), 0.0f);
 	capture_process(&engine);
 	require(!engine.settled, "a brief tone must re-arm the tail guard");
@@ -961,6 +1139,10 @@ int main()
 		idleTransitions();
 		slowSilentBlocks();
 		cancelledStartup();
+		idleWorkerDeadlines();
+		directConfirmationDuringBackoff();
+		idleWorkerNotifications();
+		captureOnSinkAnnouncement();
 		outputMenuChanges();
 		renderTargetLoss();
 		invalidAudioChunks();

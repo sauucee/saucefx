@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
 #include <filesystem>
@@ -291,8 +292,9 @@ struct FXPW {
 	FXPWOutputState output_state{};
 	bool restore_pending;
 	bool port_pending;
-	double route_retry_ms;
-	double port_retry_ms;
+	bool output_stable = false; // worker only, false until a route is confirmed
+	std::chrono::steady_clock::time_point route_retry_at;
+	std::chrono::steady_clock::time_point port_retry_at;
 	std::chrono::steady_clock::time_point render_retry_at;
 	SinkLease lease;
 
@@ -1084,6 +1086,9 @@ static void on_global(void *data, uint32_t id, uint32_t permissions,
 		const auto *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
 		a->sink_serial = serial ? serial : "";
 		log_info(a, "virtual sink node %u (%s)", id, name);
+		// Clients can play into the sink as soon as Pulse publishes it.
+		// Attach after this registry batch instead of waiting up to 100 ms.
+		a->wake.signal();
 	}
 
 	if (media_class != NULL &&
@@ -1448,8 +1453,31 @@ static bool connect_render(FXPW *a, const std::string &name, uint32_t id)
 	return true;
 }
 
+static void update_default(FXPW *a, const saucefx::OutputSnapshot &snapshot,
+			   const saucefx::OutputDevice *target, std::chrono::steady_clock::time_point now)
+{
+	if (!snapshot.connected || snapshot.pendingDefaults)
+		return;
+	const bool routed = a->output_state.routed;
+	if (!routed && (!a->restore_pending || !target))
+		return;
+	// Processed audio follows a headset change. Direct restores the physical
+	// output once, then leaves newer system choices alone. Back off writes
+	// only, since the server can confirm a switch during a previous retry.
+	const char *wanted = routed ? a->sink_name : target->name.c_str();
+	if (snapshot.defaultSink == wanted) {
+		a->restore_pending = false;
+	} else if (now >= a->route_retry_at) {
+		a->outputs->requestDefault(wanted);
+		a->route_retry_at = now + std::chrono::seconds(1);
+	}
+}
+
 static void update_output(FXPW *a)
 {
+	// A missed lock, incomplete snapshot or rejected operation might not
+	// generate another event. Keep the short retry until all are resolved.
+	a->output_stable = false;
 	if (a->capture == nullptr || a->rate.load(std::memory_order_acquire) == 0)
 		return;
 	// Do not hold up the graph while the GUI publishes a new preference.
@@ -1458,6 +1486,10 @@ static void update_output(FXPW *a)
 		return;
 	auto snapshot = a->outputs->snapshot();
 	auto &state = a->output_state;
+	// The event loop can wake well after its last timer tick. Base all
+	// route retries on real elapsed time, including the first call back.
+	const auto now = std::chrono::steady_clock::now();
+	std::string port;
 	const auto *target = saucefx::chooseOutput(*snapshot, state.preferred_name,
 						  state.preferred_port);
 	uint32_t id = 0;
@@ -1475,8 +1507,7 @@ static void update_output(FXPW *a)
 	} else {
 		// Retry limits belong to the failing device. Do not leave the
 		// fallback muted for a second after a quick plug and unplug.
-		if (id != a->render_node_id || (a->render_failed &&
-		    std::chrono::steady_clock::now() >= a->render_retry_at)) {
+		if (id != a->render_node_id || (a->render_failed && now >= a->render_retry_at)) {
 			a->render_failed = !connect_render(a, target->name, id);
 			a->render_node_id = id;
 			a->render_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -1489,7 +1520,6 @@ static void update_output(FXPW *a)
 		}
 		/* A remembered jack can return on the same ALSA sink, or after
 		 * a Bluetooth profile switch recreates its sink. */
-		std::string port;
 		if ((state.routed || a->port_pending) && target->name == state.preferred_name &&
 		    target->hasAvailablePort(state.preferred_port)) {
 			if (target->activePort == state.preferred_port)
@@ -1504,33 +1534,14 @@ static void update_output(FXPW *a)
 			if (best != nullptr)
 				port = best->name;
 		}
-		if (!port.empty() && port != target->activePort &&
-		    a->clock_ms.load(std::memory_order_relaxed) >= a->port_retry_ms) {
+		if (!port.empty() && port != target->activePort && now >= a->port_retry_at) {
 			a->outputs->requestPort(target->name, port);
-			a->port_retry_ms =
-				a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
+			a->port_retry_at = now + std::chrono::seconds(1);
 		}
 	}
-	if (snapshot->connected && !snapshot->pendingDefaults &&
-	    a->clock_ms.load(std::memory_order_relaxed) >= a->route_retry_ms) {
-		if (state.routed && snapshot->defaultSink != a->sink_name) {
-			/* An OS headset/default change updates automaticSink. Keep
-			 * system streams going through the processor after retargeting. */
-			a->outputs->requestDefault(a->sink_name);
-			a->route_retry_ms =
-				a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
-		} else if (!state.routed && a->restore_pending && target != nullptr) {
-			// A request can be rejected or lost as Pulse reconnects. Only
-			// the server's next snapshot can confirm the physical default.
-			if (snapshot->defaultSink == target->name) {
-				a->restore_pending = false;
-			} else {
-				a->outputs->requestDefault(target->name);
-				a->route_retry_ms =
-					a->clock_ms.load(std::memory_order_relaxed) + 1000.0;
-			}
-		}
-	}
+	update_default(a, *snapshot, target, now);
+	a->output_stable = a->has_render && snapshot->connected && !snapshot->pendingDefaults &&
+		port.empty() && !a->restore_pending && (!state.routed || snapshot->defaultSink == a->sink_name);
 }
 
 static void sync_capture_hold(FXPW *a)
@@ -1552,20 +1563,9 @@ static void sync_capture_hold(FXPW *a)
 	}
 }
 
-static void stream_changed(void *data, int fd, uint32_t)
-{
-	eventfd_t events;
-	if (eventfd_read(fd, &events) < 0)
-		return;
-	auto *a = static_cast<FXPW *>(data);
-	if (!a->capture || a->stop_requested || a->failed || a->reconnect_requested)
-		return;
-	sync_capture_hold(a);
-	update_output(a);
-}
-
 static void connect_streams(FXPW *a)
 {
+	a->state.store(FXPW_STATE_CONNECT, std::memory_order_release);
 	uint8_t pod[1024];
 	spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod, sizeof(pod));
 	const spa_pod *params[] = {stream_format(builder)};
@@ -1621,6 +1621,20 @@ static void connect_streams(FXPW *a)
 	log_info(a, "capture connected; waiting for format negotiation...");
 }
 
+static void stream_changed(void *data, int fd, uint32_t)
+{
+	eventfd_t events;
+	if (eventfd_read(fd, &events) < 0)
+		return;
+	auto *a = static_cast<FXPW *>(data);
+	if (a->stop_requested || a->failed || a->reconnect_requested)
+		return;
+	if (a->state == FXPW_STATE_WAIT && a->sink_node_id)
+		return connect_streams(a);
+	sync_capture_hold(a);
+	update_output(a);
+}
+
 static void timer_tick(FXPW *a, uint64_t expirations)
 {
 	if (a->stop_requested || a->failed || a->reconnect_requested)
@@ -1632,7 +1646,6 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 	switch (a->state.load(std::memory_order_acquire)) {
 	case FXPW_STATE_WAIT:
 		if (a->sink_node_id != 0) {
-			a->state.store(FXPW_STATE_CONNECT, std::memory_order_release);
 			connect_streams(a);
 		} else if (now > 5000.0) {
 			/* Fatal before the pipeline ever ran; during a reconnect the
@@ -1883,8 +1896,9 @@ static void session_teardown(FXPW *a)
 	a->has_render.store(false, std::memory_order_release);
 	a->render_rate_match.store(nullptr, std::memory_order_release);
 	a->render_position.store(nullptr, std::memory_order_release);
-	a->route_retry_ms = 0.0;
-	a->port_retry_ms = 0.0;
+	a->output_stable = false;
+	a->route_retry_at = {};
+	a->port_retry_at = {};
 	a->render_retry_at = {};
 	/* retry_ms is an absolute deadline on clock_ms, which restarts from 0
 	 * below; a stale value from the previous session would delay a
@@ -1900,6 +1914,40 @@ static void session_teardown(FXPW *a)
 	saucefx_gate_reset(&a->gate);
 	a->clock_ms.store(0.0, std::memory_order_relaxed);
 	a->connected.store(false, std::memory_order_release);
+}
+
+static std::chrono::milliseconds worker_interval(const FXPW *a, std::chrono::steady_clock::time_point tick)
+{
+	using namespace std::chrono;
+	if (a->holding_capture || !a->settled || a->state != FXPW_STATE_RUN)
+		return 100ms;
+	// The quiet desktop host has no periodic statistics to print. Stream
+	// activity, device changes, new preferences and Quit all signal wake.
+	if (a->output_stable)
+		return a->quiet ? 60s : 1s;
+	// An unrelated event can advance tick just short of a retry. Don't
+	// start another full second then. A shorter wait than one clock tick
+	// would spin without running timer_tick() to service the deadline.
+	milliseconds interval = 1s;
+	for (auto retry : {a->route_retry_at, a->port_retry_at, a->render_retry_at})
+		if (retry > tick)
+			interval = std::min(interval, ceil<milliseconds>(retry - tick));
+	return std::max(100ms, interval);
+}
+
+static void worker_iteration(FXPW *a, std::chrono::steady_clock::time_point &tick)
+{
+	using namespace std::chrono;
+	const auto next = tick + worker_interval(a, tick);
+	const auto timeout = ceil<milliseconds>(next - steady_clock::now()).count();
+	int rc = pw_loop_iterate(a->loop, timeout > 0 ? (int)timeout : 0);
+	if (rc < 0 && rc != -EINTR)
+		return bridge_failure(a, "PipeWire event loop failed");
+	const auto elapsed = duration_cast<milliseconds>(steady_clock::now() - tick).count() / 100;
+	if (elapsed > 0) {
+		tick += milliseconds(elapsed * 100);
+		timer_tick(a, elapsed);
+	}
 }
 
 /* Only the worker ever touches the PipeWire loop. An early Quit used to
@@ -1932,25 +1980,9 @@ static void run_session(FXPW *a)
 
 	log_info(a, "waiting for the '%s' node...", a->sink_name);
 	pw_loop_enter(a->loop);
-	using namespace std::chrono;
-	auto tick = steady_clock::now();
-	while (!a->stop_requested && !a->failed && !a->reconnect_requested) {
-		// While asleep, wake on actual stream, routing or stop events. The
-		// one-second fallback services retries even after a missed event.
-		const bool idle = !a->holding_capture && a->settled && a->state == FXPW_STATE_RUN;
-		const auto next = tick + milliseconds(idle ? 1000 : 100);
-		const auto timeout = ceil<milliseconds>(next - steady_clock::now()).count();
-		int rc = pw_loop_iterate(a->loop, timeout > 0 ? (int)timeout : 0);
-		if (rc < 0 && rc != -EINTR) {
-			bridge_failure(a, "PipeWire event loop failed");
-			break;
-		}
-		const auto elapsed = duration_cast<milliseconds>(steady_clock::now() - tick).count() / 100;
-		if (elapsed > 0) {
-			tick += milliseconds(elapsed * 100);
-			timer_tick(a, elapsed);
-		}
-	}
+	auto tick = std::chrono::steady_clock::now();
+	while (!a->stop_requested && !a->failed && !a->reconnect_requested)
+		worker_iteration(a, tick);
 	if (!a->lease.may_exist)
 		release_native_default(a);
 	if (a->stop_requested) {
@@ -1962,6 +1994,7 @@ static void run_session(FXPW *a)
 
 static void bridge_thread_main(FXPW *a)
 {
+	pthread_setname_np(pthread_self(), "saucefx-worker");
 	pw_init(NULL, NULL);
 	a->reconnect_backoff_ms = 500;
 
@@ -2202,18 +2235,23 @@ extern "C" FXPW *fxpw_start_cancellable(const char *sink_name,
 			       bypass, stats, quiet, err, errsz, cancel, ctx);
 }
 
-extern "C" void fxpw_stop(FXPW *h)
+static void request_stop(FXPW *h)
 {
-	if (h == NULL)
-		return;
-
-	h->outputs->beginShutdown();
 	{
 		std::lock_guard<std::mutex> lk(h->mtx);
 		h->stop_requested.store(true, std::memory_order_release);
 	}
 	h->cv.notify_all();
 	h->wake.signal();
+}
+
+extern "C" void fxpw_stop(FXPW *h)
+{
+	if (h == NULL)
+		return;
+
+	h->outputs->beginShutdown();
+	request_stop(h);
 	if (h->worker.joinable())
 		h->worker.join();
 	/* Persist any deferred registry writes and stop the shim flusher
@@ -2402,10 +2440,18 @@ extern "C" int fxpw_route_default(FXPW *h, int on)
 	// disconnected even when the bridge never managed to route to it.
 	h->outputs_changed.store(true, std::memory_order_release);
 	h->restore_pending = !state.routed;
+	// A failed submission produces no Pulse callback. Wake the worker so
+	// it can retry even if the desktop has been silent for a long time.
+	const auto request = [&](const std::string &sink) {
+		if (h->outputs->requestDefault(sink))
+			return 0;
+		h->wake.signal();
+		return -1;
+	};
 	if (state.routed) {
 		if (!changed && snapshot->defaultSink == h->sink_name)
 			return 0;
-		return h->outputs->requestDefault(h->sink_name) ? 0 : -1;
+		return request(h->sink_name);
 	}
 	const auto *target = saucefx::chooseOutput(*snapshot, state.preferred_name, state.preferred_port);
 	if (target == nullptr)
@@ -2414,7 +2460,7 @@ extern "C" int fxpw_route_default(FXPW *h, int on)
 		h->restore_pending = snapshot->pendingDefaults != 0;
 		return 0;
 	}
-	return h->outputs->requestDefault(target->name) ? 0 : -1;
+	return request(target->name);
 }
 
 extern "C" int fxpw_output_pending(FXPW *h)
