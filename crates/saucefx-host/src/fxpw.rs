@@ -102,6 +102,8 @@ struct FxpwOutputStateRaw {
 // save dialog and a status readout later.
 #[allow(dead_code)]
 unsafe extern "C" {
+    fn regShimBeginWriteBatch();
+    fn regShimEndWriteBatch();
     fn fxpw_start(
         sink_name: *const c_char,
         preset_path: *const c_wchar_t,
@@ -161,6 +163,22 @@ unsafe extern "C" {
         state: *mut c_int,
         ring_frames: *mut c_int,
     );
+}
+
+/// Restore the preset and all unsaved edits as one registry write. This
+/// synchronously runs on the host thread, never on the audio callback.
+pub fn with_control_batch<T>(apply: impl FnOnce() -> T) -> T {
+    struct Batch;
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            // SAFETY: the guard cannot escape this synchronous scope.
+            unsafe { regShimEndWriteBatch() };
+        }
+    }
+    // SAFETY: the matching end runs on this thread even during unwinding.
+    unsafe { regShimBeginWriteBatch() };
+    let _batch = Batch;
+    apply()
 }
 
 /// Linux `wchar_t` is 32-bit UTF-32, so a Rust string converts code unit by

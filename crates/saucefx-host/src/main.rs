@@ -8,6 +8,7 @@ mod paths;
 mod picker;
 mod portal_picker;
 mod presets;
+mod saved_state;
 mod single_instance;
 mod updater;
 mod visualizer;
@@ -17,16 +18,17 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use saucefx_core::session::{PresetSession, SESSION_MAX_BANDS, encode_session, parse_session};
-use saucefx_core::settings::{GuiSettings, ThemeMode, encode_settings, parse_settings};
+use saucefx_core::session::{PresetSession, SESSION_MAX_BANDS};
+use saucefx_core::settings::{GuiSettings, ThemeMode};
 use saucefx_core::state::BAND_COUNT;
 use saucefx_core::updates::UpdateStatus;
 use saucefx_ui::AppWindow;
 use saucefx_ui::binding::{MenuRow, UiBinding};
+use saved_state::{SaveMode, SavedState, read_file};
 use slint::{ComponentHandle, Timer, TimerMode};
 
 const OUTPUT_INTERVAL_MS: u64 = 1000;
-const SAVE_INTERVAL_MS: u64 = 2000;
+const SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Boot-phase window captions (audit-036 #1): the user sees what the window
 /// is doing while the audio stack lags, the desktop shell carries the state,
@@ -53,8 +55,7 @@ fn now_ms() -> u64 {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var("HOME")
-        .ok()
+    std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -63,7 +64,7 @@ fn home_dir() -> PathBuf {
 fn state_dir() -> PathBuf {
     paths::app_dir(
         &home_dir(),
-        std::env::var("XDG_STATE_HOME").ok().as_deref(),
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
         ".local/state",
     )
 }
@@ -71,7 +72,7 @@ fn state_dir() -> PathBuf {
 fn data_dir() -> PathBuf {
     paths::app_dir(
         &home_dir(),
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
         ".local/share",
     )
 }
@@ -80,12 +81,12 @@ fn user_preset_dir() -> PathBuf {
     data_dir().join("presets")
 }
 
-/// Match the previous host's autostart path, including Flatpak's host-side
-/// ~/.config/autostart exception.
+/// The Flatpak login entry lives in the host's XDG config directory.
 fn config_dir() -> PathBuf {
     paths::config_dir(
         &home_dir(),
-        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOST_XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("FLATPAK_ID").is_some(),
     )
 }
@@ -95,10 +96,6 @@ fn preset_library_dir() -> PathBuf {
     let root = std::env::var("SAUCEFX_ROOT").ok().map(PathBuf::from);
     let exe = std::fs::read_link("/proc/self/exe").ok();
     presets::library_dir(root.as_deref(), exe.as_deref())
-}
-
-fn read_file(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
 }
 
 /// Output menu rows from the engine. Row 1 is Automatic; an empty device
@@ -139,64 +136,14 @@ fn output_rows(entries: Vec<fxpw::OutputEntry>) -> Vec<MenuRow> {
     rows
 }
 
-/// Restore the live session (selected preset + unsaved tweaks + power).
-/// Returns false when no usable session exists (first launch).
-fn restore_session(binding: &Rc<RefCell<UiBinding>>, state_dir: &Path) -> bool {
-    let Some(text) = read_file(&state_dir.join("preset-session.txt")) else {
-        return false;
-    };
-    let Ok(session) = parse_session(&text) else {
-        return false;
-    };
-    let index = binding
-        .borrow()
-        .find_preset_by_path(&session.preset_path)
-        .or_else(|| {
-            session
-                .factory_preset_basename()
-                .and_then(|basename| binding.borrow().find_preset_by_basename(basename))
-        });
-    if let Some(index) = index {
-        binding.borrow_mut().choose_preset(index);
-    }
-    let mut ui = binding.borrow_mut();
-    if !ui.restore_live_values(&session.effects, &session.eq_gains) {
-        return false;
-    }
-    if session.power != ui.power() {
-        ui.toggle_power();
-    }
-    true
-}
-
-/// State files are rewritten in place every few seconds; an in-place write
-/// would leave a truncated file behind a crash or power loss, and the next
-/// start would silently fall back to the Default preset. Write to a sibling
-/// temp file and rename it over the target, so a reader sees either the old
-/// complete file or the new complete one.
-fn write_state_file(path: &Path, text: &str) -> bool {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let written = tempfile::NamedTempFile::new_in(dir).and_then(|tmp| {
-        use std::io::Write as _;
-        tmp.as_file().write_all(text.as_bytes())?;
-        tmp.persist(path).map(|_| ()).map_err(|e| e.error)
-    });
-    match written {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("saucefx: could not write {}: {e}", path.display());
-            false
-        }
-    }
-}
-
 /// Write settings.txt and preset-session.txt when their content changed.
 fn save_state(
     binding: &Rc<RefCell<UiBinding>>,
     engine: &fxpw::FxpwEngine,
     state_dir: &Path,
     factory_dir: &Path,
-    last_written: &RefCell<(String, String)>,
+    last_written: &RefCell<SavedState>,
+    mode: SaveMode,
 ) {
     let binding = binding.borrow();
     let output = binding.state().output();
@@ -217,21 +164,6 @@ fn save_state(
         output_port: output.preferred_port.clone(),
         first_listen_hinted: binding.first_listen_hinted(),
     };
-    // settings.txt and preset-session.txt are independent state: a failure to
-    // encode one must not block the other's write. encode_session fails on a
-    // preset path containing a line break (the scanner admits such file names)
-    // or an engine reporting no EQ bands; bailing out of the whole save there
-    // used to drop every settings write — theme, accent, autostart, output
-    // preference — for as long as the unencodable selection persisted.
-    if let Ok(settings_text) = encode_settings(&gui) {
-        let mut last = last_written.borrow_mut();
-        if last.0 != settings_text
-            && write_state_file(&state_dir.join("settings.txt"), &settings_text)
-        {
-            last.0 = settings_text;
-        }
-    }
-
     let path = binding.selected_preset_path().to_string();
     let factory_preset = if !path.is_empty() && Path::new(&path).parent() == Some(factory_dir) {
         Path::new(&path)
@@ -255,14 +187,9 @@ fn save_state(
         eq_freqs,
         eq_gains,
     };
-    if let Ok(session_text) = encode_session(&session) {
-        let mut last = last_written.borrow_mut();
-        if last.1 != session_text
-            && write_state_file(&state_dir.join("preset-session.txt"), &session_text)
-        {
-            last.1 = session_text;
-        }
-    }
+    last_written
+        .borrow_mut()
+        .save(state_dir, gui, session, mode);
 }
 
 /// Wait for the actual native window: before the event loop starts, Slint's
@@ -397,10 +324,6 @@ fn main() {
     // surface, is still mapped — so the session UI needs the handle:
     // share it as an Rc and pass it down to run_ui.
     let lock = Rc::new(lock);
-    let settings = read_file(&state.join("settings.txt"))
-        .map(|text| parse_settings(&text))
-        .unwrap_or_default();
-
     // At login the session audio stack can lag the app by seconds, so the
     // start is retried within a budget instead of leaving a windowless
     // process behind (the boot failure reported while testing 0.3.3). A
@@ -410,14 +333,7 @@ fn main() {
     // phase, which shows the window and spends the whole budget on the UI
     // thread. Only the headless login keeps the windowless first attempt.
     if !auto_start_launch {
-        run_boot_phase(
-            settings,
-            state,
-            factory_dir,
-            0,
-            String::new(),
-            Rc::clone(&lock),
-        );
+        run_boot_phase(state, factory_dir, 0, String::new(), Rc::clone(&lock));
     }
     let engine = match fxpw::FxpwEngine::start_cancellable(&state).map_err(|error| {
         eprintln!("saucefx: {error}; retrying the audio engine");
@@ -479,7 +395,6 @@ fn main() {
                 }
                 None if show_requested.get() => {
                     run_boot_phase(
-                        settings.clone(),
                         state,
                         factory_dir,
                         attempts.get(),
@@ -500,7 +415,6 @@ fn main() {
                     // phase instead of a silent exit.
                     if single_instance::consume_show_request(&state) {
                         run_boot_phase(
-                            settings.clone(),
                             state,
                             factory_dir,
                             attempts.get(),
@@ -520,7 +434,6 @@ fn main() {
     // enter it from its retry loop as well.
     let ui = run_ui(
         engine,
-        &settings,
         state,
         factory_dir,
         auto_start_launch,
@@ -557,7 +470,6 @@ struct RunningUi {
 /// the caller must keep the returned UI alive while the event loop runs.
 fn run_ui(
     engine: Rc<RefCell<fxpw::FxpwEngine>>,
-    settings: &GuiSettings,
     state: PathBuf,
     factory_dir: PathBuf,
     auto_start_launch: bool,
@@ -567,6 +479,12 @@ fn run_ui(
     // Construct only the model here. On native Wayland even constructing a
     // hidden window can register a top-level window with the desktop shell.
     let binding = Rc::new(RefCell::new(UiBinding::new()));
+    // Save As, Import and autosave must agree about what is on disk.
+    let mut profile = SavedState::load(&state);
+    let loaded_settings = profile.settings();
+    let settings_readable = loaded_settings.is_some();
+    let settings = loaded_settings.unwrap_or_default();
+    let session = profile.session();
 
     {
         let mut binding = binding.borrow_mut();
@@ -597,7 +515,10 @@ fn run_ui(
     // row order is not fixed, so the catalog's default row index is not
     // reliably Default. Loading it here also keeps the engine from running
     // preset-less until the user picks one.
-    if !restore_session(&binding, &state) {
+    if !session.is_some_and(|session| {
+        fxpw::with_control_batch(|| binding.borrow_mut().restore_session(&session))
+    }) {
+        profile.reject_session();
         let default = binding.borrow().find_preset_by_basename("Default.fac");
         match default {
             Some(index) => {
@@ -624,39 +545,51 @@ fn run_ui(
     // overwritten on the next launch.
     {
         let saved = binding.borrow().autostart();
-        let launch = autostart::resolve_launch(
-            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saucefx")),
-            std::env::var("FLATPAK_ID").ok().as_deref(),
-            std::env::var("APPIMAGE").ok().as_deref(),
-            &data_dir(),
-        );
-        let entry = autostart::autostart_entry(&launch.0, &launch.1);
         let file = autostart::autostart_file(&config_dir());
-        let existing = std::fs::read_to_string(&file).ok();
-        let (enabled, write) = autostart::startup_plan(saved, existing.as_deref());
-        if enabled != saved {
-            binding.borrow_mut().set_autostart(enabled);
-        }
-        if write && !autostart::apply_autostart(enabled, &file, &entry) {
-            // A transient write failure must not rewrite the saved
-            // preference into settings.txt: the switch keeps the user's
-            // choice and the next start retries the registration. The
-            // toggle handler, by contrast, reflects the real outcome of
-            // an explicit user action.
-            binding
-                .borrow_mut()
-                .show_toast("Could not update the login item.");
+        match autostart::startup_enabled(saved, read_file(&file)) {
+            Ok(enabled) => {
+                binding.borrow_mut().set_autostart(enabled);
+                // A failed refresh keeps the user's choice for the next start.
+                if settings_readable
+                    && enabled
+                    && !autostart::write_current(true, &file, &data_dir())
+                {
+                    binding
+                        .borrow_mut()
+                        .show_toast("Could not update the login item.");
+                }
+            }
+            Err(error) => {
+                eprintln!("saucefx: preserving unreadable {}: {error}", file.display());
+                binding
+                    .borrow_mut()
+                    .show_toast("Could not read the login item. It was left unchanged.");
+            }
         }
     }
 
-    if auto_start_launch {
+    if profile.read_failed() {
+        binding.borrow_mut().show_toast(
+            "Some settings couldn't be read. SauceFX will leave those files untouched until restart.",
+        );
+    } else if profile.session_rejected() {
+        binding.borrow_mut().show_toast(
+            "Couldn't restore the session. Your first edit will back up the previous file.",
+        );
+    }
+    let last_written = Rc::new(RefCell::new(profile));
+
+    if auto_start_launch || last_written.borrow().session_rejected() {
         save_state(
             &binding,
             &engine.borrow(),
             &state,
             &factory_dir,
-            &RefCell::new((String::new(), String::new())),
+            &last_written,
+            SaveMode::Immediate,
         );
+    }
+    if auto_start_launch {
         if std::env::var_os("SAUCEFX_TRACE_SPECTRUM").is_some() {
             eprintln!("saucefx: login audio ready; no window created");
         }
@@ -781,6 +714,7 @@ fn run_ui(
         let pending_ack = Rc::clone(&pending_ack);
         let handshake = Rc::clone(&handshake);
         let dialog = Rc::clone(&dialog);
+        let last_written = Rc::clone(&last_written);
         update_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
             // Restart handshake (issue #41): once a replacement was
             // spawned, this window is the activation token's origin
@@ -816,7 +750,8 @@ fn run_ui(
                             &engine.borrow(),
                             &state,
                             &factory_dir,
-                            &RefCell::new((String::new(), String::new())),
+                            &last_written,
+                            SaveMode::Immediate,
                         );
                         engine.borrow_mut().stop();
                         // Free the single-instance lock (flock LOCK_UN)
@@ -853,12 +788,18 @@ fn run_ui(
         let engine = Rc::clone(&engine);
         let state = state.clone();
         let factory_dir = factory_dir.clone();
-        let last_written = Rc::new(RefCell::new((String::new(), String::new())));
         let quit_last = Rc::clone(&last_written);
         let dialog = Rc::clone(&dialog);
         window.on_quit_clicked(move || {
             dialog.borrow_mut().cancel();
-            save_state(&binding, &engine.borrow(), &state, &factory_dir, &quit_last);
+            save_state(
+                &binding,
+                &engine.borrow(),
+                &state,
+                &factory_dir,
+                &quit_last,
+                SaveMode::Immediate,
+            );
             engine.borrow_mut().stop();
             let _ = slint::quit_event_loop();
         });
@@ -874,7 +815,6 @@ fn run_ui(
         .window()
         .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
 
-    let last_written = Rc::new(RefCell::new((String::new(), String::new())));
     // Save dialog -> confirm: the engine writes the live state as
     // <name>.fac into the user preset directory (sanitized, never
     // overwriting an existing file or display name), the library is
@@ -924,6 +864,7 @@ fn run_ui(
                 &state,
                 &factory_dir,
                 &last_written,
+                SaveMode::Immediate,
             );
         });
     }
@@ -1011,6 +952,7 @@ fn run_ui(
                             &state,
                             &factory_dir,
                             &last_written,
+                            SaveMode::Immediate,
                         );
                     }
                     message
@@ -1029,18 +971,28 @@ fn run_ui(
     {
         let binding = Rc::clone(&binding);
         let window_weak = window.as_weak();
-        let launch = autostart::resolve_launch(
-            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("saucefx")),
-            std::env::var("FLATPAK_ID").ok().as_deref(),
-            std::env::var("APPIMAGE").ok().as_deref(),
-            &data_dir(),
-        );
-        let entry = autostart::autostart_entry(&launch.0, &launch.1);
         let file = autostart::autostart_file(&config_dir());
+        let engine = Rc::clone(&engine);
+        let state = state.clone();
+        let factory_dir = factory_dir.clone();
+        let last_written = Rc::clone(&last_written);
         window.on_autostart_changed(move |enabled| {
-            if autostart::apply_autostart(enabled, &file, &entry) {
+            if enabled == binding.borrow().autostart() {
+                return;
+            }
+            let persist = |enabled| {
                 binding.borrow_mut().set_autostart(enabled);
-            } else {
+                save_state(
+                    &binding,
+                    &engine.borrow(),
+                    &state,
+                    &factory_dir,
+                    &last_written,
+                    SaveMode::Immediate,
+                );
+                last_written.borrow().settings_saved()
+            };
+            if !autostart::toggle(enabled, &file, &data_dir(), persist) {
                 binding
                     .borrow_mut()
                     .show_toast("Could not update the login item.");
@@ -1173,20 +1125,17 @@ fn run_ui(
         let engine = Rc::clone(&engine);
         let state = state.clone();
         let factory_dir = factory_dir.clone();
-        let last_written = Rc::new(RefCell::new((String::new(), String::new())));
-        save_timer.start(
-            TimerMode::Repeated,
-            Duration::from_millis(SAVE_INTERVAL_MS),
-            move || {
-                save_state(
-                    &binding,
-                    &engine.borrow(),
-                    &state,
-                    &factory_dir,
-                    &last_written,
-                );
-            },
-        );
+        let last_written = Rc::clone(&last_written);
+        save_timer.start(TimerMode::Repeated, SAVE_INTERVAL, move || {
+            save_state(
+                &binding,
+                &engine.borrow(),
+                &state,
+                &factory_dir,
+                &last_written,
+                SaveMode::Periodic(Instant::now()),
+            );
+        });
     }
 
     // A second launch dropped a show.request marker: bring the (possibly
@@ -1293,7 +1242,6 @@ fn set_boot_phase(window: &AppWindow, phase: BootPhase) {
 ///
 /// Runs the event loop until the session ends and never returns.
 fn run_boot_phase(
-    settings: GuiSettings,
     state: PathBuf,
     factory_dir: PathBuf,
     attempts_spent: u32,
@@ -1390,7 +1338,6 @@ fn run_boot_phase(
         let weak = window.as_weak();
         let phase = Rc::clone(&phase);
         let ui_slot = Rc::downgrade(&ui_slot);
-        let settings = settings.clone();
         let state = state.clone();
         let factory_dir = factory_dir.clone();
         let lock = Rc::clone(&lock);
@@ -1406,21 +1353,11 @@ fn run_boot_phase(
             };
             phase.set(BootPhase::Waiting);
             set_boot_phase(&window, BootPhase::Waiting);
-            spawn_boot_future(
-                &window,
-                &settings,
-                &state,
-                &factory_dir,
-                &phase,
-                0,
-                &ui_slot,
-                &lock,
-            );
+            spawn_boot_future(&window, &state, &factory_dir, &phase, 0, &ui_slot, &lock);
         });
     }
     spawn_boot_future(
         &window,
-        &settings,
         &state,
         &factory_dir,
         &phase,
@@ -1448,7 +1385,6 @@ fn run_boot_phase(
 /// parked future must not be the owner of the session timers.
 fn spawn_boot_future(
     window: &AppWindow,
-    settings: &GuiSettings,
     state: &Path,
     factory_dir: &Path,
     phase: &Rc<Cell<BootPhase>>,
@@ -1457,7 +1393,6 @@ fn spawn_boot_future(
     lock: &Rc<std::fs::File>,
 ) {
     let weak = window.as_weak();
-    let settings = settings.clone();
     let state = state.to_path_buf();
     let factory_dir = factory_dir.to_path_buf();
     let phase = Rc::clone(phase);
@@ -1503,16 +1438,8 @@ fn spawn_boot_future(
         // when this window was shown (audit-036 #1: no second Open).
         phase.set(BootPhase::Running);
         set_boot_phase(&window, BootPhase::Running);
-        let ui = run_ui(
-            engine,
-            &settings,
-            state,
-            factory_dir,
-            false,
-            Some(window),
-            lock,
-        )
-        .expect("attach the session UI to the boot window");
+        let ui = run_ui(engine, state, factory_dir, false, Some(window), lock)
+            .expect("attach the session UI to the boot window");
         *ui_slot.borrow_mut() = Some(ui);
     })
     .expect("run the audio wait on the UI thread");
