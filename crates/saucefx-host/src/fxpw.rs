@@ -1,12 +1,16 @@
-//! Safe FFI for the fxpw C API (`src/pwbridge/fxpw.h`). The handle is
-//! deliberately not `Send`: every call happens on the Slint event-loop
-//! thread, matching the fxpw threading contract (GUI thread controls, no
-//! concurrent fxpw_* calls).
+//! Safe FFI for the fxpw C API (`src/pwbridge/fxpw.h`). The handle
+//! stays on the event-loop thread after startup. Only a newly initialized,
+//! exclusively owned engine may move from the startup worker to that thread.
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_void};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Linux `wchar_t` is 32-bit UTF-32. fxpw is a Linux-only bridge, so the
@@ -23,20 +27,15 @@ const OUTPUT_NAME_LEN: usize = 512;
 const OUTPUT_PORT_LEN: usize = 256;
 const START_ERROR_LEN: usize = 512;
 
-/// Engine-start retry budget: at login the session audio stack (PipeWire,
-/// pipewire-pulse) can lag the app by seconds, and the bridge's sink wait
-/// blocks the whole process before any window exists. The retry keeps the
-/// autostarted app alive until the stack is up instead of leaving a
-/// windowless process behind.
+/// Login may precede the audio server. Share one retry budget across a
+/// headless login and a subsequent Open while startup is still pending.
 pub const ENGINE_START_MAX_ATTEMPTS: u32 = 30;
 pub const ENGINE_START_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Runs `attempt` up to `max_attempts` times, waiting
 /// `ENGINE_START_RETRY_DELAY` after every failed attempt, and returns the
 /// first success. None ends the budget: either every attempt failed, or the
-/// injected `sleep` returned true to abort it early — the headless login
-/// wait aborts when a deliberate Open asks to see the window. The `sleep`
-/// callback keeps the policy testable without real waiting.
+/// injected delay was interrupted by shutdown.
 pub fn start_with_retry<T>(
     mut attempt: impl FnMut() -> Result<T, String>,
     max_attempts: u32,
@@ -211,48 +210,114 @@ pub struct FxpwEngine {
     check_output_after: Option<Instant>,
 }
 
-/// Cancel hook for `fxpw_start_cancellable`: true while the desktop Quit
-/// request file exists. Only stats the path; the poll sites still consume
-/// the marker and decide the outcome.
-extern "C" fn quit_request_pending(ctx: *mut c_void) -> c_int {
-    use std::os::unix::ffi::OsStrExt;
-    let Some(path) = (unsafe { (ctx as *const CString).as_ref() }) else {
-        return 0;
-    };
-    let os = std::ffi::OsStr::from_bytes(path.as_bytes());
-    std::path::Path::new(os).exists() as c_int
+/// Only constructed on the startup worker, handed off once via join().
+struct FreshEngine(FxpwEngine);
+
+// SAFETY: fxpw's native worker owns its loop. The control handle has no
+// thread affinity but may only have one caller at a time. There are no
+// other references before join(), and Rc/RefCell are created only afterwards.
+unsafe impl Send for FreshEngine {}
+
+pub struct Startup {
+    cancelled: Arc<AtomicBool>,
+    worker: Option<JoinHandle<Result<FreshEngine, String>>>,
+    spawn_error: Option<String>,
+}
+
+impl Startup {
+    pub fn new() -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let worker = thread::Builder::new()
+            .name("audio-startup".into())
+            .spawn(move || {
+                let mut last_error = String::new();
+                start_with_retry(
+                    || {
+                        FxpwEngine::start_inner(&stop)
+                            .map(FreshEngine)
+                            .inspect_err(|err| {
+                                if !stop.load(Ordering::Acquire) {
+                                    eprintln!("saucefx: {err}; retrying the audio engine");
+                                }
+                                last_error.clone_from(err);
+                            })
+                    },
+                    ENGINE_START_MAX_ATTEMPTS,
+                    &mut |delay| {
+                        let deadline = Instant::now() + delay;
+                        while !stop.load(Ordering::Acquire) {
+                            let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                            else {
+                                return false;
+                            };
+                            thread::park_timeout(remaining);
+                        }
+                        true
+                    },
+                )
+                .ok_or(last_error)
+            });
+        match worker {
+            Ok(worker) => Self {
+                cancelled,
+                worker: Some(worker),
+                spawn_error: None,
+            },
+            Err(e) => Self {
+                cancelled,
+                worker: None,
+                spawn_error: Some(format!("Could not start the audio worker. {e}")),
+            },
+        }
+    }
+
+    /// Poll without blocking the window or the desktop's Open/Quit actions.
+    pub fn poll(&mut self) -> Option<Result<Rc<RefCell<FxpwEngine>>, String>> {
+        if let Some(error) = self.spawn_error.take() {
+            return Some(Err(error));
+        }
+        if !self.worker.as_ref()?.is_finished() {
+            return None;
+        }
+        let result = self
+            .worker
+            .take()?
+            .join()
+            .unwrap_or_else(|_| Err("The audio worker stopped unexpectedly.".into()));
+        Some(result.map(|engine| Rc::new(RefCell::new(engine.0))))
+    }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.cancelled.store(true, Ordering::Release);
+            worker.thread().unpark();
+            // If the engine won the race with close, dropping it here stops
+            // the worker and removes its sink before releasing the app lock.
+            let _ = worker.join();
+        }
+    }
+}
+
+extern "C" fn startup_cancelled(ctx: *mut c_void) -> c_int {
+    // fxpw checks the flag synchronously and never retains the context.
+    let stop = unsafe { &*ctx.cast::<AtomicBool>() };
+    stop.load(Ordering::Acquire) as c_int
 }
 
 impl FxpwEngine {
-    /// Bring up the "SauceFX" virtual sink and the capture/render streams.
-    /// Blocks until the pipeline started or failed (fxpw contract).
-    pub fn start() -> Result<Rc<RefCell<FxpwEngine>>, String> {
-        Self::start_inner(None, std::ptr::null_mut())
+    #[cfg(test)]
+    fn start() -> Result<Rc<RefCell<Self>>, String> {
+        Self::start_inner(&AtomicBool::new(false)).map(|engine| Rc::new(RefCell::new(engine)))
     }
 
-    /// Like `start`, but aborts the blocking wait when a desktop Quit
-    /// request file appears in `state_dir` (a half-alive audio server can
-    /// hold the start call for up to ~15 s).
-    pub fn start_cancellable(state_dir: &Path) -> Result<Rc<RefCell<FxpwEngine>>, String> {
-        let quit = crate::single_instance::quit_request_file(state_dir);
-        let quit_c = CString::new(quit.to_string_lossy().as_bytes())
-            .map_err(|_| "invalid quit request path".to_string())?;
-        // The callback reads the CString object itself, not its byte pointer.
-        Self::start_inner(
-            Some(quit_request_pending),
-            &quit_c as *const CString as *mut c_void,
-        )
-    }
-
-    fn start_inner(
-        cancel: Option<extern "C" fn(*mut c_void) -> c_int>,
-        ctx: *mut c_void,
-    ) -> Result<Rc<RefCell<FxpwEngine>>, String> {
+    fn start_inner(stop: &AtomicBool) -> Result<Self, String> {
         let mut err = vec![0 as c_char; START_ERROR_LEN];
-        let sink = CString::new("SauceFX").expect("fixed sink name");
         let handle = unsafe {
             fxpw_start_cancellable(
-                sink.as_ptr(),
+                c"SauceFX".as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
@@ -261,8 +326,8 @@ impl FxpwEngine {
                 1,
                 err.as_mut_ptr(),
                 err.len(),
-                cancel,
-                ctx,
+                Some(startup_cancelled),
+                std::ptr::from_ref(stop).cast_mut().cast(),
             )
         };
         if handle.is_null() {
@@ -282,7 +347,7 @@ impl FxpwEngine {
             check_output_after: None,
         };
         engine.refresh_band_freqs();
-        Ok(Rc::new(RefCell::new(engine)))
+        Ok(engine)
     }
 
     fn refresh_band_freqs(&mut self) {
@@ -424,21 +489,97 @@ impl FxpwEngine {
     }
 }
 
+impl Drop for FxpwEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Engine for FxpwEngine {
+    fn apply_power(&mut self, on: bool) {
+        if !self.handle.is_null() {
+            unsafe { fxpw_set_power(self.handle, on as c_int) };
+        }
+    }
+
+    fn apply_effect(&mut self, index: usize, value: f32) {
+        if !self.handle.is_null() {
+            unsafe { fxpw_set_effect_value(self.handle, index as c_int, value) };
+        }
+    }
+
+    fn apply_eq_band(&mut self, index: usize, hz: f32, gain: f32) {
+        if !self.handle.is_null()
+            && let Some(freq) = self.band_freqs.get_mut(index)
+        {
+            unsafe { fxpw_set_eq_band(self.handle, index as c_int, hz, gain) };
+            *freq = hz;
+        }
+    }
+
+    fn set_output_preference(&mut self, name: &str, port: &str) -> bool {
+        if self.handle.is_null() {
+            return false;
+        }
+        let (Ok(name), Ok(port)) = (CString::new(name), CString::new(port)) else {
+            return false;
+        };
+        unsafe { fxpw_set_output(self.handle, name.as_ptr(), port.as_ptr()) == 0 }
+    }
+
+    fn apply_output(&mut self, name: &str, port: &str, routed: bool) -> bool {
+        if self.handle.is_null() || (routed && !self.set_output_preference(name, port)) {
+            return false;
+        }
+        // Direct keeps the remembered physical output. Once the preference is
+        // accepted the worker retries a failed default switch on reconnect.
+        self.output_pending = unsafe { fxpw_route_default(self.handle, routed as c_int) != 0 };
+        self.check_output_after =
+            (!self.output_pending).then(|| Instant::now() + Duration::from_millis(750));
+        true
+    }
+
+    fn output_pending(&self) -> bool {
+        self.output_pending
+    }
+
+    fn band_freqs(&self) -> &[f32] {
+        &self.band_freqs
+    }
+
+    fn load_preset(&mut self, path: &str) -> Option<([f32; EFFECT_COUNT], [f32; BAND_COUNT])> {
+        if self.handle.is_null() {
+            return None;
+        }
+        let wide = wide(path);
+        if unsafe { fxpw_load_preset(self.handle, wide.as_ptr()) } != 0 {
+            return None;
+        }
+        self.refresh_band_freqs();
+        let mut effects = [0.0; EFFECT_COUNT];
+        for (index, value) in effects.iter_mut().enumerate() {
+            *value = unsafe { fxpw_get_effect_value(self.handle, index as c_int) };
+        }
+        let mut eq = [0.0; BAND_COUNT];
+        for (index, gain) in eq.iter_mut().enumerate() {
+            *gain = unsafe { fxpw_get_eq_band_boostcut(self.handle, index as c_int) };
+        }
+        Some((effects, eq))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use saucefx_ui::binding::UiBinding;
 
     #[test]
-    fn quit_request_callback_tracks_file_presence_without_consuming() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::single_instance::quit_request_file(dir.path());
-        let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        let ctx = &c as *const CString as *mut c_void;
-        assert_eq!(quit_request_pending(ctx), 0);
-        std::fs::write(&path, b"quit\n").unwrap();
-        assert_eq!(quit_request_pending(ctx), 1);
-        assert!(path.exists(), "the callback must not delete the request");
+    fn native_startup_observes_cancellation_before_connecting() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            FxpwEngine::start_inner(&stop).err().as_deref(),
+            Some("startup cancelled")
+        );
     }
 
     #[test]
@@ -761,84 +902,5 @@ mod tests {
             "RestartPhysicalOutput",
             "stop restores the saved physical device"
         );
-    }
-}
-
-impl Drop for FxpwEngine {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-impl Engine for FxpwEngine {
-    fn apply_power(&mut self, on: bool) {
-        if !self.handle.is_null() {
-            unsafe { fxpw_set_power(self.handle, on as c_int) };
-        }
-    }
-
-    fn apply_effect(&mut self, index: usize, value: f32) {
-        if !self.handle.is_null() {
-            unsafe { fxpw_set_effect_value(self.handle, index as c_int, value) };
-        }
-    }
-
-    fn apply_eq_band(&mut self, index: usize, hz: f32, gain: f32) {
-        if !self.handle.is_null()
-            && let Some(freq) = self.band_freqs.get_mut(index)
-        {
-            unsafe { fxpw_set_eq_band(self.handle, index as c_int, hz, gain) };
-            *freq = hz;
-        }
-    }
-
-    fn set_output_preference(&mut self, name: &str, port: &str) -> bool {
-        if self.handle.is_null() {
-            return false;
-        }
-        let (Ok(name), Ok(port)) = (CString::new(name), CString::new(port)) else {
-            return false;
-        };
-        unsafe { fxpw_set_output(self.handle, name.as_ptr(), port.as_ptr()) == 0 }
-    }
-
-    fn apply_output(&mut self, name: &str, port: &str, routed: bool) -> bool {
-        if self.handle.is_null() || (routed && !self.set_output_preference(name, port)) {
-            return false;
-        }
-        // Direct keeps the remembered physical output. Once the preference is
-        // accepted the worker retries a failed default switch on reconnect.
-        self.output_pending = unsafe { fxpw_route_default(self.handle, routed as c_int) != 0 };
-        self.check_output_after =
-            (!self.output_pending).then(|| Instant::now() + Duration::from_millis(750));
-        true
-    }
-
-    fn output_pending(&self) -> bool {
-        self.output_pending
-    }
-
-    fn band_freqs(&self) -> &[f32] {
-        &self.band_freqs
-    }
-
-    fn load_preset(&mut self, path: &str) -> Option<([f32; EFFECT_COUNT], [f32; BAND_COUNT])> {
-        if self.handle.is_null() {
-            return None;
-        }
-        let wide = wide(path);
-        if unsafe { fxpw_load_preset(self.handle, wide.as_ptr()) } != 0 {
-            return None;
-        }
-        self.refresh_band_freqs();
-        let mut effects = [0.0; EFFECT_COUNT];
-        for (index, value) in effects.iter_mut().enumerate() {
-            *value = unsafe { fxpw_get_effect_value(self.handle, index as c_int) };
-        }
-        let mut eq = [0.0; BAND_COUNT];
-        for (index, gain) in eq.iter_mut().enumerate() {
-            *gain = unsafe { fxpw_get_eq_band_boostcut(self.handle, index as c_int) };
-        }
-        Some((effects, eq))
     }
 }

@@ -1,4 +1,5 @@
 //! CI executable for the same update backend used by Settings. No audio.
+#[allow(dead_code, reason = "the probe exercises only the restart path")]
 #[path = "../src/single_instance.rs"]
 mod single_instance;
 #[path = "../src/updater.rs"]
@@ -221,9 +222,19 @@ fn main() {
         println!("{}", state.display());
         return;
     }
-    let lock = std::fs::File::create(single_instance::lock_file(&state)).unwrap();
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     if args.iter().any(|arg| arg == "--restart-wait") {
-        assert!(single_instance::acquire(&lock, Duration::from_secs(15)).unwrap());
+        let ack = PathBuf::from(std::env::var_os("SAUCEFX_RESTART_ACK_PATH").unwrap());
+        let ready = PathBuf::from(std::env::var_os(updater::RESTART_READY_ENV).unwrap());
+        assert_eq!(ready, ack.with_extension("ready"));
+        let lock = single_instance::Instance::claim(
+            &state,
+            runtime.as_deref(),
+            single_instance::Request::Restart(Some(&ready)),
+            updater::RESTART_LOCK_WAIT,
+        )
+        .unwrap()
+        .expect("reserve and claim the replacement lock");
         assert_eq!(
             std::fs::read_to_string("/app/version-marker").unwrap(),
             "new"
@@ -232,12 +243,20 @@ fn main() {
             std::fs::read_to_string(state.join("saved-before-restart")).unwrap(),
             "saved"
         );
+        std::fs::File::create_new(ack).unwrap();
         // The host's completion marker must not race a final lock release.
         drop(lock);
         std::fs::write(state.join("restarted-version"), "new").unwrap();
         return;
     }
-    assert!(single_instance::acquire(&lock, Duration::ZERO).unwrap());
+    let lock = single_instance::Instance::claim(
+        &state,
+        runtime.as_deref(),
+        single_instance::Request::Show,
+        Duration::ZERO,
+    )
+    .unwrap()
+    .expect("claim the original version's lock");
     let expect_current = args.iter().any(|arg| arg == "--expect-up-to-date");
     let expect_error = args.iter().any(|arg| arg == "--expect-error");
     let expect_source_unusable = args.iter().any(|arg| arg == "--expect-source-unusable");
@@ -285,14 +304,13 @@ fn main() {
         return;
     }
     assert!(matches!(expected, Expected::RestartRequired));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !updater.restart() {
-        assert!(
-            Instant::now() < deadline,
-            "update worker did not finish before restart"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let deadline = Instant::now() + updater::RESTART_LOCK_WAIT;
+    let dir = tempfile::tempdir_in(&state).unwrap();
+    let ack = dir.path().join("mapped");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // CI runs headlessly, without an activation token.
+    drop(sender);
+    assert!(updater.restart_with_token(receiver, ack.clone()));
     loop {
         while let Some(event) = updater.poll() {
             match event {
@@ -307,7 +325,16 @@ fn main() {
                     // Match main: persist first, then release the instance lock
                     // so the latest deployment can finish starting.
                     std::fs::write(state.join("saved-before-restart"), "saved").unwrap();
-                    drop(lock);
+                    assert!(ack.with_extension("ready").is_file());
+                    assert!(!ack.exists());
+                    lock.release();
+                    while !ack.is_file() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the replacement did not acknowledge the handoff"
+                        );
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                     return;
                 }
             }

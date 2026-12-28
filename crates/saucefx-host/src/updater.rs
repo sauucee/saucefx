@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_lite::io::AsyncReadExt;
 use futures_lite::{StreamExt, future};
@@ -21,8 +21,18 @@ const SERVICE: &str = "org.freedesktop.portal.Flatpak";
 const PATH: &str = "/org/freedesktop/portal/Flatpak";
 const MONITOR: &str = "org.freedesktop.portal.Flatpak.UpdateMonitor";
 const METHOD_TIMEOUT: Duration = Duration::from_secs(30);
+const SPAWN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+// The replacement may be running before the Spawn call returns. Allow the
+// entire method and confirmation budget, plus time for saving and teardown.
+pub const RESTART_LOCK_WAIT: Duration = METHOD_TIMEOUT
+    .saturating_add(SPAWN_CONFIRM_TIMEOUT)
+    .saturating_add(Duration::from_secs(20));
+pub const RESTART_READY_ENV: &str = "SAUCEFX_RESTART_READY_PATH";
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(15);
+// The first launch of a new deployment may rebuild Flatpak's loader cache
+// before the metadata reader runs. Cold sandboxes can take over a minute.
+// Bound the whole query separately from the restart handshake.
+const DEPLOYMENT_TIMEOUT: Duration = Duration::from_secs(75);
 /// How long the restart worker waits for the compositor's activation
 /// token before giving up and restarting without one (issue #41). Tokens
 /// normally arrive in milliseconds, so the wait only delays the rare miss.
@@ -58,17 +68,14 @@ impl Updater {
         Self::default()
     }
 
+    #[allow(dead_code, reason = "only the updater probe injects a verifier")]
     pub fn with_source_verifier(mut self, source_verifier: Arc<SourceVerifier>) -> Self {
         self.source_verifier = Some(source_verifier);
         self
     }
 
     pub fn start(&mut self) -> bool {
-        self.launch(false, None, None)
-    }
-
-    pub fn restart(&mut self) -> bool {
-        self.launch(true, None, None)
+        self.launch(None)
     }
 
     /// Restarts into the updated version, handing the replacement a Wayland
@@ -79,15 +86,10 @@ impl Updater {
     /// origin surface, which mutter refuses once destroyed (mutter#3811) —
     /// alive until the ack lands.
     pub fn restart_with_token(&mut self, token: Receiver<String>, ack_path: PathBuf) -> bool {
-        self.launch(true, Some(token), Some(ack_path))
+        self.launch(Some((token, ack_path)))
     }
 
-    fn launch(
-        &mut self,
-        restart: bool,
-        token: Option<Receiver<String>>,
-        ack_path: Option<PathBuf>,
-    ) -> bool {
+    fn launch(&mut self, restart: Option<(Receiver<String>, PathBuf)>) -> bool {
         if self.pending_terminal.is_some()
             || self
                 .worker
@@ -103,37 +105,48 @@ impl Updater {
         self.receiver = Some(receiver);
         self.pending_terminal = None;
         let source_verifier = self.source_verifier.clone();
-        self.worker = Some(thread::spawn(move || {
-            if !supported() {
-                let _ = sender.send(Event::Status(UpdateStatus::Unsupported));
-                return;
-            }
-            let _ = sender.send(Event::Status(UpdateStatus::Checking));
-            let result = future::block_on(async {
-                let connection = zbus::connection::Builder::session()
-                    .map_err(service_error)?
-                    .method_timeout(METHOD_TIMEOUT)
-                    .build()
-                    .await
-                    .map_err(service_error)?;
-                if restart {
-                    // Wait briefly for the activation token the UI thread
-                    // requested from the compositor. A missing or late token
-                    // must never block the restart: once the wait ends the
-                    // update proceeds exactly as before (issue #41).
-                    let activation = token.and_then(|rx| rx.recv_timeout(TOKEN_WAIT).ok());
-                    restart_latest(&connection, activation.as_deref(), ack_path.as_deref()).await?;
-                    let _ = sender.send(Event::RestartLaunched);
-                    Ok(())
-                } else {
-                    let running_deployment = read_running_deployment()?;
-                    update(&connection, &sender, &running_deployment, source_verifier).await
+        let worker = thread::Builder::new()
+            .name("flatpak-update".into())
+            .spawn(move || {
+                if !supported() {
+                    let _ = sender.send(Event::Status(UpdateStatus::Unsupported));
+                    return;
+                }
+                let _ = sender.send(Event::Status(UpdateStatus::Checking));
+                let result = future::block_on(async {
+                    let connection = zbus::connection::Builder::session()
+                        .map_err(service_error)?
+                        .method_timeout(METHOD_TIMEOUT)
+                        .build()
+                        .await
+                        .map_err(service_error)?;
+                    if let Some((token, ack_path)) = restart {
+                        // Wait briefly for the activation token the UI thread
+                        // requested from the compositor. A missing or late token
+                        // must never block the restart: once the wait ends the
+                        // update proceeds exactly as before (issue #41).
+                        let activation = token.recv_timeout(TOKEN_WAIT).ok();
+                        restart_latest(&connection, activation.as_deref(), &ack_path).await?;
+                        let _ = sender.send(Event::RestartLaunched);
+                        Ok(())
+                    } else {
+                        let running_deployment = read_running_deployment()?;
+                        update(&connection, &sender, &running_deployment, source_verifier).await
+                    }
+                });
+                if let Err(message) = result {
+                    let _ = sender.send(Event::Status(UpdateStatus::Failed(message)));
                 }
             });
-            if let Err(message) = result {
-                let _ = sender.send(Event::Status(UpdateStatus::Failed(message)));
+        match worker {
+            Ok(worker) => self.worker = Some(worker),
+            Err(e) => {
+                self.receiver = None;
+                self.pending_terminal = Some(Event::Status(UpdateStatus::Failed(format!(
+                    "Could not start the update service. {e}"
+                ))));
             }
-        }));
+        }
         true
     }
 
@@ -261,9 +274,12 @@ async fn update(
         let transaction = async {
             while let Some(message) = progress.next().await {
                 let (info,): (Info,) = message.body().deserialize().map_err(service_error)?;
-                let status =
-                    progress_status(&info, running, async { latest_deployment(&portal).await })
-                        .await?;
+                let status = progress_status(
+                    &info,
+                    running,
+                    check_deployment(Instant::now(), sender, latest_deployment(&portal)),
+                )
+                .await?;
                 if !status.busy() {
                     return Ok(status);
                 }
@@ -381,7 +397,7 @@ fn deployment_origin(installation: &Path, running: &Deployment) -> Result<String
         .join(&running.app_id)
         .join(&running.arch)
         .join(&running.branch)
-        .join(&running.commit)
+        .join(&running.checkout)
         .join("deploy");
     let bytes = std::fs::read(&path).map_err(|_| SourceProblem::Unreadable)?;
     let end = bytes
@@ -611,6 +627,8 @@ struct Deployment {
     arch: String,
     branch: String,
     installation: PathBuf,
+    // Subpath deployments may append a suffix to the commit.
+    checkout: String,
     commit: String,
 }
 
@@ -666,13 +684,15 @@ fn parse_deployment(bytes: &[u8]) -> Result<Deployment, String> {
     if app_id != APP_ID || arch.is_empty() || branch.is_empty() {
         return Err(METADATA_ERROR.into());
     }
-    let installation = deployment_installation(&deployment_path, &app_id, &arch, &branch, &commit)?;
+    let (installation, checkout) =
+        deployment_installation(&deployment_path, &app_id, &arch, &branch, &commit)?;
 
     Ok(Deployment {
         app_id,
         arch,
         branch,
         installation,
+        checkout,
         commit,
     })
 }
@@ -683,7 +703,7 @@ fn deployment_installation(
     arch: &str,
     branch: &str,
     app_commit: &str,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     if !app_path.is_absolute()
         || app_commit.len() != 64
         || !app_commit
@@ -722,7 +742,7 @@ fn deployment_installation(
     app_path
         .ancestors()
         .nth(6)
-        .map(Path::to_path_buf)
+        .map(|dir| (dir.to_path_buf(), checkout.to_owned()))
         .ok_or_else(|| METADATA_ERROR.into())
 }
 
@@ -747,6 +767,23 @@ fn decode_keyfile_path(value: &str) -> Result<PathBuf, String> {
         return Err(METADATA_ERROR.into());
     }
     Ok(PathBuf::from(path))
+}
+
+async fn check_deployment(
+    started: Instant,
+    sender: &Sender<Event>,
+    query: impl Future<Output = Result<Deployment, String>>,
+) -> Result<Deployment, String> {
+    // The transaction has finished. Don't leave Settings at 99% while the
+    // new sandbox starts and we check which deployment is actually active.
+    sender
+        .send(Event::Status(UpdateStatus::Checking))
+        .map_err(|_| "The update window closed.".to_string())?;
+    future::or(query, async {
+        async_io::Timer::at(started + DEPLOYMENT_TIMEOUT).await;
+        Err("Flatpak timed out while checking the installed version. Try again.".into())
+    })
+    .await
 }
 
 async fn latest_deployment(portal: &zbus::Proxy<'_>) -> Result<Deployment, String> {
@@ -809,11 +846,7 @@ async fn latest_deployment(portal: &zbus::Proxy<'_>) -> Result<Deployment, Strin
         }
         Err(METADATA_ERROR.to_string())
     };
-    let (bytes, ()) = future::or(future::try_zip(capture, process_exit), async {
-        async_io::Timer::after(DEPLOYMENT_TIMEOUT).await;
-        Err(METADATA_ERROR.to_string())
-    })
-    .await?;
+    let (bytes, ()) = future::try_zip(capture, process_exit).await?;
     parse_deployment(&bytes).map_err(|_| METADATA_ERROR.to_string())
 }
 
@@ -887,39 +920,44 @@ fn classify_failure(detail: &str) -> UpdateStatus {
             "This SauceFX update needs permissions Flatpak cannot grant in-app. Update SauceFX from your Software application.".into(),
         );
     }
-    let source = [
+    let mentions = |terms: &[&str]| terms.iter().any(|term| lower.contains(term));
+    if mentions(&[
         "remote not found",
         "no such remote",
         "remotenotfound",
         "no such ref",
-        "unable to load summary",
-        "failed to fetch",
-        "can't pull from",
-        "not trusted",
-        "untrusted",
-        "keyring",
-        "gpg",
-        "signature",
-        "expired",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    if source {
-        let problem = if lower.contains("remote") {
-            SourceProblem::NoRemote
-        } else {
-            SourceProblem::InvalidSummary
-        };
-        UpdateStatus::SourceUnusable(problem.message())
-    } else {
-        UpdateStatus::Failed(service_error(detail))
+    ]) {
+        return UpdateStatus::SourceUnusable(SourceProblem::NoRemote.message());
     }
+    // The portal often wraps network errors in a message about fetching a
+    // remote's signature. Only an actual verification failure warrants the
+    // signing-key recovery instructions.
+    if mentions(&[
+        "timed out",
+        "timeout",
+        "network is unreachable",
+        "could not resolve",
+        "connection refused",
+        "connection reset",
+        "temporarily unavailable",
+        "certificate",
+        "service unavailable",
+        "tls handshake",
+    ]) {
+        return UpdateStatus::Failed(SourceProblem::Unreachable.message());
+    }
+    if mentions(&["not trusted", "untrusted", "keyring", "gpg", "signature"])
+        && !mentions(&["failed to fetch", "failed to download"])
+    {
+        return UpdateStatus::SourceUnusable(SourceProblem::InvalidSummary.message());
+    }
+    UpdateStatus::Failed(service_error(detail))
 }
 
 async fn restart_latest(
     connection: &zbus::Connection,
     activation_token: Option<&str>,
-    ack_path: Option<&Path>,
+    ack_path: &Path,
 ) -> Result<(), String> {
     let portal = zbus::Proxy::new(connection, SERVICE, PATH, SERVICE)
         .await
@@ -961,18 +999,17 @@ async fn restart_latest(
         // runtimes that do not know the variable simply ignore it.
         envs.insert("XDG_ACTIVATION_TOKEN".to_string(), token.to_string());
     }
-    if let Some(path) = ack_path {
-        // Tell the replacement where to acknowledge that its window is up
-        // (issue #41): the old instance keeps the activation token's origin
-        // surface — its own window — alive until the ack lands, because
-        // mutter refuses a token whose origin was destroyed (mutter#3811).
-        // The path is unique per restart; a failed ack write is harmless
-        // because the old instance's wait is bounded.
-        envs.insert(
-            "SAUCEFX_RESTART_ACK_PATH".to_string(),
-            path.to_string_lossy().into_owned(),
-        );
-    }
+    // The new instance confirms its reservation first, then acknowledges
+    // the mapped window so its activation token stays valid (issue #41).
+    let ready_path = ack_path.with_extension("ready");
+    envs.insert(
+        RESTART_READY_ENV.to_string(),
+        ready_path.to_string_lossy().into_owned(),
+    );
+    envs.insert(
+        "SAUCEFX_RESTART_ACK_PATH".to_string(),
+        ack_path.to_string_lossy().into_owned(),
+    );
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     let mut started = portal
         .receive_signal("SpawnStarted")
@@ -996,6 +1033,12 @@ async fn restart_latest(
             let (candidate, _relative): (u32, u32) =
                 message.body().deserialize().map_err(service_error)?;
             if candidate == pid {
+                // SpawnStarted alone can precede an immediate exit. Keep the
+                // current session running until the new executable has also
+                // reserved the handoff in the same login session.
+                while !ready_path.is_file() {
+                    async_io::Timer::after(Duration::from_millis(50)).await;
+                }
                 return Ok(());
             }
         }
@@ -1012,7 +1055,7 @@ async fn restart_latest(
         Err("Flatpak disconnected before starting the update. Try again.".into())
     };
     future::or(future::or(ready, failed), async {
-        async_io::Timer::after(Duration::from_secs(10)).await;
+        async_io::Timer::after(SPAWN_CONFIRM_TIMEOUT).await;
         Err("Flatpak did not confirm the restart. Try again.".into())
     })
     .await
@@ -1260,6 +1303,37 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_deployment_can_finish_verifying_after_a_minute() {
+        let (sender, receiver) = mpsc::channel();
+        let started = Instant::now() - Duration::from_secs(65);
+        let result = future::block_on(check_deployment(started, &sender, async {
+            future::yield_now().await;
+            Ok(deployment(UPDATED_COMMIT))
+        }));
+        assert_eq!(result, Ok(deployment(UPDATED_COMMIT)));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Status(UpdateStatus::Checking))
+        ));
+        assert_eq!(
+            terminal_status(2, result),
+            Ok(UpdateStatus::RestartRequired)
+        );
+    }
+
+    #[test]
+    fn a_stalled_deployment_check_has_a_retryable_timeout() {
+        let (sender, _receiver) = mpsc::channel();
+        let started = Instant::now() - DEPLOYMENT_TIMEOUT;
+        let err =
+            future::block_on(check_deployment(started, &sender, future::pending())).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let status = UpdateStatus::Failed(err);
+        assert_eq!(status.action_label(), "Try again");
+        assert!(status.action_enabled());
+    }
+
+    #[test]
     fn deployment_identity_must_match_before_commits_are_compared() {
         for text in [
             metadata(
@@ -1432,6 +1506,7 @@ mod tests {
             arch: "x86_64".into(),
             branch: "master".into(),
             installation: installation.to_path_buf(),
+            checkout: RUNNING_COMMIT.into(),
             commit: RUNNING_COMMIT.into(),
         }
     }
@@ -1453,6 +1528,55 @@ mod tests {
 
     fn colon_line(fields: &[&str]) -> String {
         format!("{}\n", fields.join(":"))
+    }
+
+    #[test]
+    fn deployment_origin_uses_the_actual_checkout_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = format!("{RUNNING_COMMIT}-en");
+        let info = metadata(
+            dir.path().to_str().unwrap(),
+            APP_ID,
+            "x86_64",
+            "master",
+            RUNNING_COMMIT,
+        )
+        .replace(
+            &format!("/{RUNNING_COMMIT}/files"),
+            &format!("/{checkout}/files"),
+        );
+        let running = parse_deployment(info.as_bytes()).unwrap();
+        let path = deploy_path(dir.path())
+            .parent()
+            .unwrap()
+            .with_file_name(checkout)
+            .join("deploy");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"fixture-remote\0").unwrap();
+        assert_eq!(
+            deployment_origin(dir.path(), &running),
+            Ok("fixture-remote".into())
+        );
+    }
+
+    #[test]
+    fn transient_fetch_failures_do_not_recommend_reinstalling() {
+        for reason in [
+            "Unable to load summary from remote saucefx: Timeout was reached",
+            "Failed to fetch signature: Could not resolve host",
+            "Can't pull from remote: Network is unreachable",
+            "Failed to fetch: 503 Service Unavailable",
+            "TLS certificate expired",
+        ] {
+            let status = classify_failure(reason);
+            assert!(
+                matches!(status, UpdateStatus::Failed(_)),
+                "{reason}: {status:?}"
+            );
+            assert!(!status.message().contains("Reinstall"));
+        }
+        let signature = classify_failure("Invalid GPG signature from remote saucefx");
+        assert!(signature.message().contains("signature"));
     }
 
     #[test]

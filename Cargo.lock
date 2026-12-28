@@ -3716,6 +3716,7 @@ dependencies = [
  "async-io",
  "futures-lite",
  "libc",
+ "rustix 1.1.6",
  "saucefx-core",
  "saucefx-ui",
  "slint",
