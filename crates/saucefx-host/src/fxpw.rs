@@ -787,24 +787,30 @@ mod tests {
         assert_eq!(seen, Ok(()), "default did not settle on {expected}");
     }
 
-    struct TestSink(String);
+    struct TestSink {
+        module: Option<String>,
+    }
 
     impl TestSink {
         fn create(name: &str, priority: &str) -> Self {
-            Self(pactl(&[
+            let module = pactl(&[
                 "load-module",
                 "module-null-sink",
                 &format!("sink_name={name}"),
                 &format!("sink_properties=device.description={name} priority.session={priority}"),
-            ]))
+            ]);
+            Self {
+                module: Some(module),
+            }
         }
     }
 
     impl Drop for TestSink {
         fn drop(&mut self) {
+            let Some(module) = &self.module else { return };
             let _ = Command::new("pactl")
                 .env("PULSE_PROP", "media.category=Manager")
-                .args(["unload-module", &self.0])
+                .args(["unload-module", module])
                 .status();
         }
     }
@@ -847,7 +853,7 @@ mod tests {
     #[ignore = "requires the private PipeWire session in test-pulse-restart.sh"]
     fn engine_reconnects_after_pulse_restart() {
         assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
-        let _saved = TestSink::create("RestartPhysicalOutput", "3000");
+        let mut original = TestSink::create("RestartPhysicalOutput", "3000");
         let engine = FxpwEngine::start().expect("start engine");
         // Route the default through SauceFX (the same call the UI makes).
         assert!(engine.borrow_mut().apply_output("", "", true));
@@ -856,6 +862,9 @@ mod tests {
         // Restart only the pulse server (helper written by the harness).
         let restart = std::env::var("SAUCEFX_TEST_RESTART_PULSE")
             .expect("harness sets SAUCEFX_TEST_RESTART_PULSE");
+        // Module IDs belong to one Pulse server. The replacement can reuse
+        // this ID for a different sink, even if the helper fails partway.
+        original.module = None;
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(&restart)
