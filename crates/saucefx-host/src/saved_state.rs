@@ -471,8 +471,10 @@ mod saved_state_tests {
             session(),
             SaveMode::Immediate,
         );
-        let mut settings = GuiSettings::default();
-        settings.autostart = false;
+        let settings = GuiSettings {
+            autostart: false,
+            ..GuiSettings::default()
+        };
         last.save(dir.path(), settings, session(), SaveMode::Immediate);
         assert_eq!(fs::read(path).unwrap(), original);
         assert!(dir.path().join("preset-session.txt").is_file());

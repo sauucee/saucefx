@@ -1164,7 +1164,7 @@ fn scenario_update_settings(
     sync(window, binding);
     checks.is(
         "up-to-date result has no false success label",
-        window.get_update_action_label().to_string() != "Updated",
+        window.get_update_action_label() != "Updated",
         "up-to-date is incorrectly presented as installed",
     );
     checks.is(

@@ -1090,11 +1090,11 @@ mod tests {
     #[test]
     fn export_messages_follow_the_reference_wording() {
         assert_eq!(
-            export_message(&std::path::Path::new("/x/Evening.fac"), true),
+            export_message(std::path::Path::new("/x/Evening.fac"), true),
             "Exported Evening.fac"
         );
         assert_eq!(
-            export_message(&std::path::Path::new("/x/Evening.fac"), false),
+            export_message(std::path::Path::new("/x/Evening.fac"), false),
             "Export failed: /x/Evening.fac"
         );
     }

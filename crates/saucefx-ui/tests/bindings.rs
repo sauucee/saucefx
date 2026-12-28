@@ -356,8 +356,10 @@ fn eq_segments(commands: &str) -> Vec<EqSegment> {
         value
     };
     let mut from = [coordinate(fields[1]), coordinate(fields[2])];
-    fields[3..]
-        .chunks_exact(7)
+    let (curves, remainder) = fields[3..].as_chunks::<7>();
+    assert!(remainder.is_empty());
+    curves
+        .iter()
         .map(|fields| {
             assert_eq!(fields[0], "C", "each band pair uses one connected cubic");
             let segment = EqSegment {

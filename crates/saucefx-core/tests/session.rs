@@ -272,7 +272,7 @@ fn saved_eq_round_trips_distinct_low_centres_and_fractional_gains() {
     session.eq_freqs[0] = 10.0000105;
     session.eq_freqs[1] = 10.00001;
     session.eq_gains[0] = 1.1234567;
-    session.eq_gains[1] = -0.23456789;
+    session.eq_gains[1] = -0.234_567_9;
     let text = encode_session(&session).unwrap();
     assert_eq!(parse_session(&text).unwrap(), session);
 }
