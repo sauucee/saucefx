@@ -21,7 +21,11 @@ SauceFX is independent of [FxSound](https://github.com/fxsound2/fxsound-app). Th
 
 ## Download and install
 
-For a 64-bit Intel or AMD Linux desktop with PipeWire and WirePlumber, choose **[Flatpak](#flatpak-any-distro-sandboxed)** for in-app updates or **[AppImage](#appimage-any-distro)** for a standalone file. [Fedora, Debian/Ubuntu, and Arch packages](https://github.com/sauucee/saucefx/releases/latest) are also available. You don’t need to clone the repository or build the app.
+For a 64-bit Intel or AMD Linux desktop running PipeWire, WirePlumber and
+`pipewire-pulse`, choose **[Flatpak](#flatpak-any-distro-sandboxed)** for in-app
+updates or **[AppImage](#appimage-any-distro)** for a standalone file.
+[Fedora, Debian/Ubuntu, and Arch packages](https://github.com/sauucee/saucefx/releases/latest)
+are also available. You don’t need to clone the repository or build the app.
 
 ### AppImage (any distro)
 
@@ -106,22 +110,27 @@ package may follow later.
 
 ## Run
 
-Installed packages launch **SauceFX** from the desktop menu. From a source
-build, run `./target/release/saucefx`. The app finds `presets/` and `assets/`
-relative to the executable and the working directory; installed packages place
-them in `/usr/share/saucefx` (RPM/DEB/pacman) or `/app/share/saucefx` (Flatpak).
-Set `SAUCEFX_ROOT` to point at a repository checkout when a copied binary needs
-an override.
+Launch **SauceFX** from the desktop menu. From a source build, run
+`./target/release/saucefx`. The app looks for `presets/Factsoft` relative to
+the executable. Native packages install the library under `/usr/share/saucefx`
+and Flatpak uses `/app/share/saucefx`. If you move a source build outside the
+checkout, set `SAUCEFX_ROOT` to the repository root.
 
 Play audio into the `SauceFX` virtual sink, or use the output list in the app to
 route system audio into it.
+
+If the window says **waiting for audio**, leave it open while PipeWire starts.
+The mixer opens in the same window when the audio services are ready. If
+SauceFX reports **audio unavailable**, check that PipeWire, WirePlumber and
+`pipewire-pulse` are running, then choose **Try again**.
 
 ### Audio outputs
 
 The **Output** menu lists the devices and ports reported by PipeWire, including
 **Speakers**, wired **Headphones**, USB audio interfaces and connected Bluetooth
 headsets. Wired headphones commonly share the built-in sound card's sink and
-appear as a separate port. The menu lists only connected outputs.
+appear as a separate port. An unplugged output you selected stays in the
+menu as **Disconnected**.
 
 - **Automatic** processes system audio and follows physical output changes,
   including newly connected USB/Bluetooth devices.
@@ -145,7 +154,7 @@ preset, or export the live settings as a `.fac` file. Imported and saved
 presets appear in the preset list alongside the factory library. The theme and
 accent are saved in `~/.local/state/saucefx/settings.txt`.
 
-**Save preset...** opens a name dialog. It suggests a free `<current name>
+**Save preset** opens a name dialog. It suggests a free `<current name>
 Custom` variant, adding a numeric suffix when that name is already in use.
 Duplicate factory or custom names are rejected inline. Factory `.fac` files are
 never modified. Saving adds the preset to the user library and selects it.
@@ -157,29 +166,42 @@ restores the live session snapshot from
 survive without modifying the factory or imported preset file. A first launch
 with no session loads the **Default** preset, matching the original app.
 
+These paths follow `XDG_DATA_HOME` and `XDG_STATE_HOME`. Flatpak keeps custom
+presets in `data/saucefx/presets` and state in `.local/state/saucefx` under
+`~/.var/app/io.github.sauucee.SauceFX/`.
+If a session file is readable but cannot be restored, SauceFX leaves it alone
+and loads the default controls. The first mixer edit saves the old file as
+`preset-session.txt.backup-*` before replacing it.
+
 ## Closing and background
 
-Closing the window hides it and keeps the DSP engine and virtual sink running.
-Launch SauceFX again to bring the existing window back (a second launch
-requests the hidden window instead of starting a new instance). Use
-**Settings -> Quit SauceFX** when you want to stop the engine and exit
-completely.
+Close the window to keep listening with your current effects. The visualizer
+stops drawing, and SauceFX keeps the virtual sink available and follows output
+changes. Launch SauceFX again to reopen the same session. To stop the engine,
+use **Settings → Quit SauceFX**, the launcher's **Quit SauceFX** action, or
+the `--quit` command-line option.
+
+When playback stops, SauceFX lets effects such as Ambience fade out before
+it skips processing silent audio. PipeWire can then suspend the audio streams
+until playback resumes. Older PipeWire versions and players that keep sending
+silent audio can keep the streams active.
 
 ## Autostart
 
-**Settings -> Start at login** controls the XDG autostart entry at
-`~/.config/autostart/saucefx.desktop`. It is **enabled by default**; turning it
-off removes the entry immediately. Login starts SauceFX with `--autostart`,
-hidden in the background, so the engine and virtual sink are ready without
-opening a window. Launching SauceFX normally attaches and shows that same
-instance. The hidden login instance restores the same selected preset and live
-effect/EQ session as a normal launch, and re-applies the remembered output
-routing.
+**Settings → Start at login** is **enabled by default**. It controls
+`autostart/saucefx.desktop` in your XDG configuration directory (normally
+`~/.config`). Turning it off removes the entry. If you disable the entry in
+your desktop's startup settings, SauceFX respects that choice.
 
-The Flatpak build writes the host autostart entry with
-`flatpak run io.github.sauucee.SauceFX --autostart`; the manifest grants access
-to `~/.config/autostart` for that purpose. The AppImage records its own path, so
-keep the file in a permanent location.
+At login, `--autostart` restores your preset, unsaved adjustments and output
+routing without creating a window or connecting to the display. The first
+time you open SauceFX, it creates the window for that running session and
+scans the rest of your custom presets for the menu.
+
+Flatpak uses the host's autostart directory and starts the app with
+`flatpak run io.github.sauucee.SauceFX --autostart`. The AppImage remembers
+its own path and whether it needed `--appimage-extract-and-run`, so keep it
+in a permanent location.
 
 ## Contributing
 
@@ -191,79 +213,138 @@ To contribute code, fork the repository (make your own GitHub copy), make your c
 
 ## Source build requirements
 
-Skip this section if you installed a release package. To build SauceFX yourself, you need:
+The Rust/Slint host links the native DSP and PipeWire bridge. Build with
+the following tools and libraries.
 
-- Linux with PipeWire and WirePlumber, plus the PipeWire Pulse server and
-  `pactl` (Fedora: `pulseaudio-utils`) for the virtual sink.
-- Rust (stable, via [rustup](https://rustup.rs/)), `make`, a C++17 compiler,
-  `pkg-config` and `ninja`.
+- Current stable Rust and Cargo (available through [rustup](https://rustup.rs/)),
+  `make`, GCC with C99 and C++17 support, `pkg-config` and `ninja`.
 - Clang/LLVM with `libclang` (Skia's bindings generate code at build time).
 - PipeWire and PulseAudio client development headers.
 - FreeType, Fontconfig, libxkbcommon (with X11 support), OpenGL and EGL
   development headers.
 
-On Fedora:
+For playback, run PipeWire, WirePlumber and `pipewire-pulse`. The app uses
+`libpulse` to create the virtual sink. The routing tests also use `pactl`.
+For preset file dialogs, install Zenity or a desktop portal with a file chooser.
+
+**Fedora**
 
 ```sh
 sudo dnf install make gcc-c++ clang llvm-devel pkgconf-pkg-config ninja-build \
   pipewire-devel pulseaudio-libs-devel freetype-devel fontconfig-devel \
   libxkbcommon-devel libxkbcommon-x11-devel mesa-libGL-devel mesa-libEGL-devel \
-  pulseaudio-utils pipewire-pulseaudio
+  wireplumber pipewire-pulseaudio pulseaudio-utils zenity
 ```
 
-On Debian/Ubuntu:
+**Debian and Ubuntu**
 
 ```sh
 sudo apt install build-essential clang libclang-dev pkg-config ninja-build \
   libpipewire-0.3-dev libpulse-dev libfreetype-dev libfontconfig1-dev \
   libxkbcommon-dev libxkbcommon-x11-0 libgl1-mesa-dev libegl1-mesa-dev \
-  pulseaudio-utils pipewire-pulse
+  wireplumber pipewire-pulse pulseaudio-utils zenity
 ```
 
-On Arch:
+**Arch**
 
 ```sh
-sudo pacman -S --needed base-devel rust clang ninja pipewire libpulse \
-  fontconfig freetype2 libxkbcommon libglvnd
+sudo pacman -S --needed base-devel rust clang ninja pipewire pipewire-pulse \
+  wireplumber libpulse fontconfig freetype2 libxkbcommon libxkbcommon-x11 libglvnd zenity
 ```
 
 ## Build from source
 
-Build the DSP engine archives first, then the Rust host with the Skia
-renderer (the same configuration every package ships):
+Build the native archives first, then the Rust host with the packaged Skia
+renderer. Run these commands from the root of the checkout.
 
 ```sh
 make -C src rt
-cargo build --release -p saucefx-host --no-default-features --features renderer-skia
+cargo build --locked --release -p saucefx-host --no-default-features --features renderer-skia
 ```
 
-Run it:
+Launch the app with the compiled binary.
 
 ```sh
 ./target/release/saucefx
 ```
 
-The default `cargo build` feature set uses the femtovg renderer, kept only as
-a lightweight fallback; release builds always use Skia.
+The packaged build defaults to `winit-skia-software`, which redraws the
+changed parts of the window without keeping a GPU context alive. An explicit
+`SLINT_BACKEND` overrides this choice. A plain `cargo build` uses FemtoVG.
 
-Tests and formatting:
+### Tests
+
+The workspace tests exercise the engine binding, settings, presets,
+window interactions and launcher. The command below uses `xvfb-run`,
+`xauth` and `dbus-run-session` for a temporary display and session bus.
 
 ```sh
-cargo test --workspace -- --test-threads=1
 cargo fmt --all -- --check
+env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a dbus-run-session -- \
+  cargo test --workspace --locked --no-default-features \
+  --features saucefx-host/renderer-skia,saucefx-ui/renderer-skia -- --test-threads=1
 ```
 
-The workspace covers settings/session persistence, preset catalog and
-save/import/export logic, the engine binding (including first-launch Default
-loading), single-instance and autostart behaviour. The realtime CLI bridge
-(`src/build/bin/saucefxrt`) can still be built with `make -C src rt` for
-headless engine work; `make -C src -j2 test` runs the native C++ regressions
-with a private PipeWire session that never touches the desktop's audio routing.
+On Linux without a display or an explicit `SLINT_BACKEND`, the view and
+effect tests use Slint’s software renderer offscreen. Use the command above
+to exercise the native window backend too.
+
+These DSP and callback tests use synthetic audio and temporary state.
+They run without an audio server.
+
+```sh
+make -C src test-eq-registry test-dsp-signals test-vals-read \
+  test-audio-latency test-silence-gate
+python3 -B -m unittest discover -s src/harness -p 'test_idle_audio.py'
+```
+
+`make -C src test-output-routing` starts a private PipeWire session.
+**Run the full `make -C src test` only on a disposable audio session.**
+Its restart and live-sibling tests create and remove sinks on the current
+server. The [audio workflow](.github/workflows/audio-idle.yml) shows how
+CI isolates those tests and compares idle playback against a reference.
+Both engines run with `--quiet` to match the desktop host. The comparison
+checks mean and median process CPU before and after playback. Each candidate
+report also records the `saucefx-worker` thread's CPU time and scheduling
+count in `cold_worker` and `post_worker`. Linux counts every time the scheduler
+runs the thread, including after device events or preemption. Those counts
+alone cannot identify timer wakeups.
+
+The restart test keeps one engine process alive while restarting PipeWire,
+PipeWire-Pulse and WirePlumber. The test plays through the system default
+before and after the restart. It checks both stereo channels, the opening
+note, and the Music preset’s reverb tail. Quit must restore the original output.
+
+### How background processing works
+
+The desktop host and `src/build/bin/saucefxrt` share the
+[PipeWire bridge](src/pwbridge/fxpw.cpp). It captures stereo float audio
+from the `SauceFX` virtual sink and sends processed audio to the selected
+output. The two streams share a group and use passive links so they can
+wake together when a player starts.
+
+- The [silence check](src/pwbridge/silence_gate.h) requires four seconds of
+  exact-zero input and an independent 500 ms of output below `1e-20` in
+  magnitude. The first block with nonzero input goes through the DSP.
+- Both streams request `256/48000` during playback. Once settled, capture
+  relaxes its request to `1024/48000` and releases its keep-alive. PipeWire
+  decides the actual buffer size. These hints do not set end-to-end latency.
+- Once both streams settle and the output is confirmed, the quiet worker
+  waits up to 60 seconds between checks. Playback, output changes and Quit
+  signal it directly. Startup and active audio keep a 100 ms check, and
+  unresolved routes retry within about a second.
+- The [visualizer](crates/saucefx-host/src/visualizer.rs) samples from visible
+  redraws at up to 20 Hz. After the bars fade, it checks for activity every
+  500 ms without drawing. Audio wakeup is independent of this timer.
+- The host skips re-encoding unchanged settings and session data. The bridge
+  batches preset edits before writing the DSP registry, normally
+  `~/.local/state/saucefx/registry.txt`. Set `FXSOUND_REG_FILE` to use a
+  separate registry for engine experiments.
 
 ## Packaging (maintainers)
 
-All five formats build on GitHub CI on every push to the development branch
-and on release tags:
+GitHub Actions builds all five formats for pull requests to `main`, pushes
+to `rust-native-ui` and release tags.
 
 | Format | Job | Script |
 | --- | --- | --- |
@@ -273,14 +354,18 @@ and on release tags:
 | RPM | `fedora:42` container, rpmbuild | `packaging/native/rpm/build-rpm.sh` |
 | DEB | ubuntu-22.04, dpkg-deb | `packaging/native/deb/build-deb.sh` |
 
-Each job installs or extracts its artifact and smoke-tests it before upload:
-the AppImage test relocates the image, restores a session and pushes audio
-through the DSP into the default output; the Flatpak test launches inside the
-sandbox and checks the SauceFX sink appears; the native packages verify
-linkage, the desktop entry and the factory presets.
+The [package workflow](.github/workflows/native-packages.yml) verifies each
+artifact before upload. The AppImage tests cover X11 and Wayland, desktop
+actions, accessibility, delayed audio startup and session restore. A playback
+test measures CPU and memory with the mixer open and closed and checks both
+output channels. It runs for 20 seconds of foreground playback on ordinary
+builds and 120 seconds on weekly and manual runs.
 
-The Flatpak build compiles the host inside the SDK and bundles Zenity for preset import and export. The legacy JUCE packaging under `packaging/`
-(appimage/flatpak/rpm) remains for the 0.2.x release line.
+The Flatpak build compiles the host inside the SDK and bundles Zenity for
+preset import and export. Tests check upgrades, hidden login, the virtual
+sink and the launcher's Show and Quit actions. The Arch, RPM and Debian jobs
+check dynamic libraries, the desktop entry and the factory preset library.
+The legacy JUCE packaging under `packaging/` remains for the 0.2.x release line.
 
 ## Layout
 
@@ -291,9 +376,9 @@ crates/
   saucefx-host/    native window host: engine FFI, PipeWire, autostart,
                    single instance, tray-less background lifecycle
 third-party/
-  i-slint-renderer-skia/  vendored Slint 1.19.1 Skia renderer with the
-                   verified text-rendering defaults
-dsp/               original DfxDsp engine sources (compiled as-is, LP64 fixes)
+  accesskit_unix/         AccessKit 0.24.2 with AT-SPI cleanup on window close
+  i-slint-renderer-skia/  Slint 1.19.1 renderer with text and resize fixes
+dsp/               FxSound engine with Linux, LP64 and processing fixes
 audiopassthru/     helper modules the engine links against
 src/
   include/         Win32 stub headers + POSIX shims
@@ -331,5 +416,5 @@ AGPL-3.0-or-later), **Skia** (BSD-style) and **winit**; the legacy web
 interface used React, Base UI, Vite and Lucide. Their licenses are compatible
 with AGPL-3.0-or-later.
 
-The interface bundles **Figtree** under the SIL Open Font License 1.1; see
-[`assets/Fonts/OFL.txt`](assets/Fonts/OFL.txt).
+The packages include the [MIT license for the AccessKit Unix adapter](third-party/accesskit_unix/LICENSE-MIT)
+and the [SIL Open Font License 1.1 for Figtree](assets/Fonts/OFL.txt).
