@@ -94,6 +94,8 @@ struct OutputMonitor::Impl {
 	bool gotServer = false;
 	bool failed = false;
 	pa_usec_t shutdownDeadline = 0; // protected by the Pulse mainloop lock
+	std::string requestedDefault;
+	pa_usec_t recheckAfter = 0;
 	uint64_t generation = 0;
 	std::string virtualSink;
 	std::vector<OutputDevice> pendingDevices;
@@ -171,6 +173,8 @@ struct OutputMonitor::Impl {
 			    !isFallbackSink(name))
 				self.data.automaticSink = name;
 			self.data.defaultSink = std::move(name);
+			if (!self.data.pendingDefaults && self.data.defaultSink == self.requestedDefault)
+				self.requestedDefault.clear();
 			self.gotServer = true;
 			self.data.connected = self.gotDevices;
 			if (self.gotDevices)
@@ -296,6 +300,7 @@ struct OutputMonitor::Impl {
 				self.data.defaultSink.clear();
 				self.data.virtualSinkPresent = false;
 				self.data.pendingDefaults = 0;
+				self.requestedDefault.clear();
 				self.gotDevices = self.gotServer = false;
 				self.listing = self.refreshPending = false;
 			}
@@ -464,10 +469,14 @@ struct OutputMonitor::Impl {
 		self.invalidate();
 		if (self.data.pendingDefaults)
 			--self.data.pendingDefaults;
+		if (!self.data.pendingDefaults && self.data.defaultSink == self.requestedDefault)
+			self.requestedDefault.clear();
 	}
 
 	static void defaultDone(pa_context *context, int success, void *userdata)
 	{
+		auto &self = *static_cast<Impl *>(userdata);
+		self.recheckAfter = success ? pa_rtclock_now() + 500 * PA_USEC_PER_MSEC : 0;
 		// A subscription snapshot can predate the switch. Confirm each
 		// request with a server-info read issued after its reply.
 		if (success) {
@@ -479,11 +488,40 @@ struct OutputMonitor::Impl {
 		defaultConfirmed(context, nullptr, userdata);
 	}
 
-	void markDefaultPending()
+	void markDefaultPending(const std::string &name)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		invalidate();
+		requestedDefault = name;
+		recheckAfter = 0;
 		++data.pendingDefaults;
+	}
+
+	// A rapid switch back can leave a single pipewire-pulse client reporting
+	// the old default indefinitely, even on new server-info queries. Give the
+	// subscription time to catch up. Only renew after an acknowledged write
+	// that still disagrees, never for a rejected or in-flight operation.
+	bool recheckDefault(const std::string &name)
+	{
+		if (requestedDefault != name || !recheckAfter || pa_rtclock_now() < recheckAfter ||
+		    data.pendingDefaults)
+			return false;
+		auto *fresh = pa_context_new_with_proplist(api, "SauceFX outputs", props);
+		if (!fresh)
+			return false;
+		if (pa_context_connect(fresh, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0) {
+			pa_context_unref(fresh);
+			return false;
+		}
+		// Keep the render target and device list while the new context
+		// enumerates. No operation from the old listing can finish now.
+		releaseContext();
+		listing = refreshPending = false;
+		requestedDefault.clear();
+		context = fresh;
+		pa_context_set_state_callback(context, stateChanged, this);
+		pa_threaded_mainloop_signal(loop, 0);
+		return true;
 	}
 
 	static void startupDefaultDone(pa_context *context, int success, void *userdata)
@@ -605,7 +643,7 @@ bool OutputMonitor::setDefault(const std::string &name, StartupCancellation *can
 		auto *op = pa_context_set_default_sink(impl->context, name.c_str(),
 			impl->shutdownDeadline ? Impl::commandDone : Impl::startupDefaultDone, command);
 		if (op && !impl->shutdownDeadline)
-			impl->markDefaultPending();
+			impl->markDefaultPending(name);
 		return op;
 	});
 }
@@ -639,16 +677,17 @@ void OutputMonitor::beginShutdown()
 	pa_threaded_mainloop_unlock(impl->loop);
 }
 
-bool OutputMonitor::requestDefault(const std::string &name)
+bool OutputMonitor::requestDefault(const std::string &name, bool retry)
 {
 	pa_threaded_mainloop_lock(impl->loop);
 	pa_operation *op = nullptr;
-	if (!impl->shutdownDeadline && impl->context && pa_context_get_state(impl->context) == PA_CONTEXT_READY)
+	if (!impl->shutdownDeadline && impl->context && pa_context_get_state(impl->context) == PA_CONTEXT_READY &&
+	    !(retry && impl->recheckDefault(name)))
 		op = pa_context_set_default_sink(impl->context, name.c_str(), Impl::defaultDone, impl.get());
 	const bool sent = op != nullptr;
 	if (op) {
 		pa_operation_unref(op);
-		impl->markDefaultPending();
+		impl->markDefaultPending(name);
 	}
 	pa_threaded_mainloop_unlock(impl->loop);
 	return sent;

@@ -1468,7 +1468,7 @@ static void update_default(FXPW *a, const saucefx::OutputSnapshot &snapshot,
 	if (snapshot.defaultSink == wanted) {
 		a->restore_pending = false;
 	} else if (now >= a->route_retry_at) {
-		a->outputs->requestDefault(wanted);
+		a->outputs->requestDefault(wanted, true);
 		a->route_retry_at = now + std::chrono::seconds(1);
 	}
 }
@@ -1814,15 +1814,17 @@ static void release_native_default(FXPW *a, const saucefx::OutputDevice *target 
 static void stop_sink(FXPW *a)
 {
 	auto snapshot = a->outputs->snapshot();
-	const saucefx::OutputDevice *restore = nullptr;
-	if (snapshot->pendingDefaults || ((a->output_state.routed || a->restore_pending) &&
-	    (snapshot->defaultSink == a->sink_name || saucefx::isFallbackSink(snapshot->defaultSink)))) {
+	if (snapshot->pendingDefaults || a->output_state.routed || a->restore_pending) {
 		// --out only selects the CLI's render target. Unlike an explicit
 		// change in the app it must not replace the user's default on exit.
-		restore = a->make_default ? saucefx::chooseOutput(*snapshot, a->previous_default) :
+		const auto *restore = a->make_default ? saucefx::chooseOutput(*snapshot, a->previous_default) :
 			saucefx::chooseOutput(*snapshot, a->output_state.preferred_name,
 				a->output_state.preferred_port);
-		const bool restored = restore && a->outputs->restoreDefault(restore->name);
+		// A stale Pulse client can report a physical default while WirePlumber
+		// still has our sink configured. Check the native choice in that case.
+		const bool usePulse = snapshot->pendingDefaults || snapshot->defaultSink == a->sink_name ||
+			saucefx::isFallbackSink(snapshot->defaultSink);
+		const bool restored = usePulse && restore && a->outputs->restoreDefault(restore->name);
 		if (!restored && a->owned_node_id && !a->reconnect_requested)
 			release_native_default(a, restore);
 	}

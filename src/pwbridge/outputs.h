@@ -87,8 +87,9 @@ public:
 	/* During shutdown, preserve any newer default selected outside the app. */
 	bool restoreDefault(const std::string &name);
 	/* Never wait for a server reply on the GUI or PipeWire control loop.
-	 * True means submitted. The next snapshot confirms the change. */
-	bool requestDefault(const std::string &name);
+	 * True means submitted. The next snapshot confirms the change.
+	 * A worker retry may refresh a stale connection instead of writing. */
+	bool requestDefault(const std::string &name, bool retry = false);
 	bool requestPort(const std::string &name, const std::string &port);
 	/* Interrupt any reconnect operation and share one teardown deadline. */
 	void beginShutdown();

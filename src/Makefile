@@ -146,7 +146,8 @@ $(RT): $(PWDIR)/saucefxrt.cpp $(PW_ARCHIVES) | $(BIN)
 		$(PW_ARCHIVES) $(PW_LIBS) -lpthread -lm
 
 $(OUTPUT_ROUTING_TEST): $(SRC_DIR)/harness/outputroutingtest.cpp $(PW_ARCHIVES) | $(BIN)
-	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(PW_DFLAGS) $(PW_CFLAGS) -Wl,--wrap=pw_stream_connect,--wrap=pa_context_connect -o $@ $< \
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(PW_DFLAGS) $(PW_CFLAGS) \
+		-Wl,--wrap=pw_stream_connect,--wrap=pa_context_connect,--wrap=pa_context_get_server_info -o $@ $< \
 		$(PW_ARCHIVES) $(PW_LIBS) -lpthread -lm
 
 test-output-routing: $(OUTPUT_ROUTING_TEST) $(RT)

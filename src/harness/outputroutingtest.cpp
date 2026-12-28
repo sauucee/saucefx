@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -46,15 +47,42 @@ using PulseClock = std::chrono::steady_clock;
 static bool recordPulseAttempts = false;
 static std::mutex pulseAttemptsMutex;
 static std::vector<PulseClock::time_point> pulseAttempts;
+static std::atomic<bool> staleDefault{false};
+static std::atomic<unsigned> staleReplies{0};
 extern "C" decltype(pa_context_connect) __real_pa_context_connect;
 extern "C" int __wrap_pa_context_connect(pa_context *context, const char *server,
 	pa_context_flags_t flags, const pa_spawn_api *api)
 {
+	staleDefault = false;
 	if (recordPulseAttempts) {
 		std::lock_guard<std::mutex> lock(pulseAttemptsMutex);
 		pulseAttempts.push_back(PulseClock::now());
 	}
 	return __real_pa_context_connect(context, server, flags, api);
+}
+
+// After a rapid change, one Pulse connection can keep reporting the previous
+// sink even after the server accepted a write. Fresh clients see the real one.
+extern "C" decltype(pa_context_get_server_info) __real_pa_context_get_server_info;
+extern "C" pa_operation *__wrap_pa_context_get_server_info(pa_context *context,
+	pa_server_info_cb_t callback, void *userdata)
+{
+	if (!staleDefault)
+		return __real_pa_context_get_server_info(context, callback, userdata);
+	// Keep the original reply timing and allow Pulse to cancel outstanding
+	// operations when the monitor replaces this connection.
+	struct Reply { pa_server_info_cb_t callback; void *userdata; };
+	static thread_local std::deque<Reply> replies;
+	replies.push_back({callback, userdata});
+	return __real_pa_context_get_server_info(context, [](pa_context *c, const pa_server_info *info, void *data) {
+		const auto &reply = *static_cast<Reply *>(data);
+		if (!info)
+			return reply.callback(c, nullptr, reply.userdata);
+		auto copy = *info;
+		copy.default_sink_name = "Test_Default";
+		++staleReplies;
+		reply.callback(c, &copy, reply.userdata);
+	}, &replies.back());
 }
 
 static void require(bool condition, const std::string &message)
@@ -464,9 +492,28 @@ int main(int argc, char **argv)
 		waitFor("CLI made the virtual sink default", [] {
 			return capture("pactl get-default-sink") == "SauceFXDeviceTest";
 		});
+		waitFor("initial default confirmed", [&] { return !fxpw_output_pending(engine.get()); });
+		staleDefault = true;
+		capture("pactl set-default-sink Test_Default");
+		waitFor("a stale monitor reports the old default after the switch", [&] {
+			return staleReplies >= 2 && capture("pactl get-default-sink") == "SauceFXDeviceTest";
+		});
+		waitFor("accepted default confirmed despite stale replies on the first connection", [&] {
+			return !fxpw_output_pending(engine.get()) &&
+				capture("pactl get-default-sink") == "SauceFXDeviceTest";
+		});
+		targetIs(engine.get(), "Test_First");
+		// Quit before the next retry can replace a second stale connection.
+		staleReplies = 0;
+		staleDefault = true;
+		capture("pactl set-default-sink Test_Default");
+		waitFor("second switch took effect with a stale monitor", [&] {
+			return staleReplies >= 2 && capture("pactl get-default-sink") == "SauceFXDeviceTest";
+		});
+		require(staleDefault && fxpw_output_pending(engine.get()), "quit during stale confirmation");
 		engine.reset();
 		waitFor("CLI --default restores the previous default even with --out", [] {
-			return capture("pactl get-default-sink") == "Test_Default";
+			return system("python3 ./harness/outputgraphtest.py --default Test_Default") == 0;
 		});
 		engine.reset(fxpw_start("SauceFXDeviceTest", nullptr, nullptr,
 			1, 0, 0, 0, error, sizeof(error)));
