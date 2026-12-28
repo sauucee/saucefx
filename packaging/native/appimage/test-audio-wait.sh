@@ -201,6 +201,12 @@ edit_and_check_save() {
     return 1
 }
 
+# A replacement can be ready to take over before its waiting card is
+# mapped. Keep the old window alive through a dropped X11 MapRequest.
+timeout 20 python3 "$SCRIPT_DIR/test-map-request.py" "$APPDIR_TEST/AppRun" --restart-wait \
+    >"$WORK/restart-map.log" 2>&1
+echo 'audio-wait: restart acknowledged only after the replacement window mapped'
+
 # --- 1: a headless login receives exactly ONE deliberate Open ---
 launch "$WORK/app1.log" --autostart
 for ((i=0; i<100; ++i)); do
@@ -214,26 +220,7 @@ test -z "$(app_windows)"
 # A window manager taking over the desktop at login can lose the first
 # MapRequest. Reproduce that race without depending on Openbox startup speed.
 # Accept just that request on the private display, then let Openbox take over.
-timeout 8 python3 - "$APPDIR_TEST/AppRun" >"$WORK/open-once.log" 2>&1 <<'PY'
-import ctypes as c
-import subprocess, sys
-
-x = c.CDLL('libX11.so.6')
-x.XOpenDisplay.restype = c.c_void_p
-x.XDefaultRootWindow.restype = c.c_ulong
-display = c.c_void_p(x.XOpenDisplay(None))
-assert display, 'no private X display'
-root = c.c_ulong(x.XDefaultRootWindow(display))
-x.XSelectInput(display, root, c.c_long(1 << 20))  # SubstructureRedirectMask
-x.XSync(display, 0)
-subprocess.run([sys.argv[1]], check=True, timeout=5)
-event = (c.c_long * 24)()  # XEvent
-while True:
-    x.XNextEvent(display, c.byref(event))
-    if c.c_int.from_buffer(event).value == 20:  # MapRequest
-        break
-x.XCloseDisplay(display)
-PY
+timeout 12 python3 "$SCRIPT_DIR/test-map-request.py" "$APPDIR_TEST/AppRun" >"$WORK/open-once.log" 2>&1
 grep -Fq 'asked it to show its window' "$WORK/open-once.log"
 openbox >"$WORK/wm.log" 2>&1 &
 PIDS+=("$!")

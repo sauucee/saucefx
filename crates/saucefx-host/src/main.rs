@@ -1377,6 +1377,32 @@ fn boot_window() -> Result<AppWindow, slint::PlatformError> {
     Ok(window)
 }
 
+/// Keep the activation token's origin window alive until the replacement
+/// maps (issue #41). Audio can become ready before an X11 MapRequest is
+/// granted, so this must outlive the boot timer without delaying the mixer.
+fn acknowledge_restart(window: slint::Weak<AppWindow>, path: PathBuf, deadline: Instant) {
+    use slint::winit_030::WinitWindowAccessor;
+    Timer::single_shot(Duration::from_millis(200), move || {
+        let Some(ui) = window.upgrade() else {
+            return;
+        };
+        if Instant::now() >= deadline {
+            return;
+        }
+        let handle = ui.window();
+        // Wayland provides no visibility query. Retain the first-tick
+        // fallback there, but only once the native window exists.
+        if handle.is_visible()
+            && handle.with_winit_window(|w| w.is_visible() != Some(false)) == Some(true)
+        {
+            // A cancelled restart may already have removed the directory.
+            let _ = std::fs::File::create_new(path);
+        } else {
+            acknowledge_restart(window, path, deadline);
+        }
+    });
+}
+
 /// A visible launch and an Open during login use the same waiting card.
 /// The startup worker is joined on completion or cancelled on any exit.
 fn run_boot_phase(
@@ -1416,16 +1442,15 @@ fn run_boot_phase(
             *startup.borrow_mut() = fxpw::Startup::new();
         });
     }
-    // Restart handshake (issue #41): when the in-app updater spawned this
-    // instance, SAUCEFX_RESTART_ACK_PATH names the ack file the old
-    // instance waits for before exiting — its window is the activation
-    // token's origin surface, and mutter refuses a token whose origin was
-    // destroyed (mutter#3811). A normal launch leaves the variable unset
-    // and nothing is written. `mut`: the boot timer's move closure takes
-    // the path out once (rustc requires the binding mutable for that).
-    let mut restart_ack = std::env::var_os("SAUCEFX_RESTART_ACK_PATH")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
+    if let Some(path) =
+        std::env::var_os("SAUCEFX_RESTART_ACK_PATH").filter(|value| !value.is_empty())
+    {
+        acknowledge_restart(
+            window.as_weak(),
+            path.into(),
+            Instant::now() + RESTART_ACK_TIMEOUT,
+        );
+    }
     // Second-launch markers while booting: a Quit request ends the process
     // (nothing to save or stop before the engine exists) and an Open raises
     // the already-visible boot window. Once the session owns the window the
@@ -1439,17 +1464,6 @@ fn run_boot_phase(
         let ui_slot = Rc::clone(&ui_slot);
         let startup = Rc::downgrade(&startup);
         boot_timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
-            // Ack the restart handshake once, before any phase logic: the
-            // first tick after show() is safely past the map, and the ack
-            // is correct even on the failure card — the activation was
-            // applied at map. A write failure is ignored; the old
-            // instance's bounded wait expires and it exits as before.
-            if let Some(path) = restart_ack.take() {
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path);
-            }
             if phase.get() == BootPhase::Running {
                 return;
             }
