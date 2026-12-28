@@ -2,6 +2,7 @@
 // used by the PipeWire capture callback. Never open an audio device.
 #include <DfxDsp.h>
 #include "reg_linux.h"
+#include "slout.h"
 #include "spectrum.h"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <future>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -31,6 +33,32 @@ void check(bool condition, const char *message, double measured)
 		std::fprintf(stderr, "FAIL %s (measured %.9g)\n", message, measured);
 		++failures;
 	}
+}
+
+// Link the complete logging interface even in builds that optimize out
+// the DSP's optional diagnostics. The Linux vtable used to be incomplete.
+void dspMessages()
+{
+	struct Log : CSlout {
+		int line = 0;
+		std::wstring message;
+		int Display_Wide(int number, wchar_t *text) override
+		{
+			line = number;
+			message = text;
+			return OKAY;
+		}
+	} log;
+	wchar_t text[] = L"Stereo";
+	log.Error_Wide(FIRST_LINE, text);
+	check(log.line == 1 && log.message == L"Error: Stereo", "wide DSP error", log.line);
+	log.Warning_Wide(FIRST_LINE, text);
+	check(log.line == 1 && log.message == L"Warning: Stereo", "wide DSP warning", log.line);
+	log.Message_Wide(NEXT_LINE, text);
+	check(log.line == 2 && log.message == text, "wide DSP continuation", log.line);
+	std::wstring longText(SLOUT_MAX_MSG_STRLEN * 2, L'x');
+	log.Error_Wide(FIRST_LINE, longText.data());
+	check(log.message.size() == SLOUT_MAX_MSG_STRLEN - 1, "bounded wide DSP message", log.message.size());
 }
 
 struct Engine {
@@ -770,6 +798,7 @@ int main()
 	fs::path dir(pattern);
 	if (setenv("FXSOUND_REG_FILE", (dir / "registry.txt").c_str(), 1)) return 1;
 	try {
+		dspMessages();
 		startup(dir);
 		regShimResetRtLockCount();
 		malformedAudio();
