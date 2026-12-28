@@ -310,10 +310,15 @@ count in `cold_worker` and `post_worker`. Linux counts every time the scheduler
 runs the thread, including after device events or preemption. Those counts
 alone cannot identify timer wakeups.
 
+Both the idle comparison and the restart test check the opening note on each
+speaker. They also reject silent gaps of 5 ms or more inside the continuous
+test tone. On failure, the JSON report gives the starting frame and length
+of the first such gap on each affected channel.
+
 The restart test keeps one engine process alive while restarting PipeWire,
-PipeWire-Pulse and WirePlumber. The test plays through the system default
-before and after the restart. It checks both stereo channels, the opening
-note, and the Music preset’s reverb tail. Quit must restore the original output.
+PipeWire-Pulse and WirePlumber. It plays through the system default before
+and after the restart and compares the Music preset’s reverb tail. Quit must
+restore the original output.
 
 ### How background processing works
 

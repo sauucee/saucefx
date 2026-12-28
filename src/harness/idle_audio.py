@@ -17,6 +17,8 @@ import wave
 RATE = 48000
 MIN_OPENING_BINS = 13
 MIN_BODY_BINS = 170
+SIGNAL_FLOOR = 500
+GAP_FRAMES = RATE * 5 // 1000  # 5 ms, just under one 256-frame cycle
 
 
 def cmd(*args):
@@ -171,7 +173,7 @@ def note_bins(samples, bin_size):
     for start in range(0, len(samples)-bin_size+1, bin_size):
         block = samples[start:start+bin_size]
         energy = sum(x*x for x in block)
-        if energy > bin_size*500**2:
+        if energy > bin_size*SIGNAL_FLOOR**2:
             for f, weights in basis.items():
                 projection = sum(x*b for x, b in zip(block, weights))
                 if 2*abs(projection)**2 / (bin_size*energy) > .65:
@@ -186,6 +188,23 @@ def note_bins(samples, bin_size):
 def detected_notes(samples, bin_size):
     # Pre-roll, low energy and unclassified bins don't count toward either note.
     return [note for note in note_bins(samples, bin_size) if note in (440, 880)]
+
+
+def signal_gap(samples):
+    # The stimulus is continuous. A silent PipeWire quantum can straddle
+    # two bins that both contain enough signal to pass the tone check.
+    # Ignore pre-roll and decay below the note detector's signal floor.
+    first = next((i for i, v in enumerate(samples) if abs(v) > SIGNAL_FLOOR), len(samples))
+    end = next((len(samples) - i for i, v in enumerate(reversed(samples)) if abs(v) > SIGNAL_FLOOR), 0)
+    quiet = 0
+    for i in range(first, end):
+        if abs(samples[i]) <= 2:  # allow for conversion to signed 16-bit PCM
+            quiet += 1
+        elif quiet >= GAP_FRAMES:
+            return {'start_frame': i - quiet, 'frames': quiet}
+        else:
+            quiet = 0
+    return None
 
 
 def channel_diagnostic(samples):
@@ -208,7 +227,7 @@ def channel_diagnostic(samples):
             opening += 1
             if first_opening is None:
                 first_opening = start
-    return {'opening_bins': opening, 'body_bins': body,
+    return {'opening_bins': opening, 'body_bins': body, 'gap': signal_gap(samples),
             'first_opening_ms': first_opening, 'first_body_ms': first_body, 'runs_ms': runs}
 
 
@@ -266,6 +285,10 @@ def check_tone(left, right):
         notes = detected_notes(channel, RATE // 100)
         assert notes.count(440) >= MIN_BODY_BINS, f'{name} speaker lost the body of the tone'
         assert notes.index(440) >= MIN_OPENING_BINS, f'{name} speaker lost the opening note on wake'
+        gap = signal_gap(channel)
+        if gap:
+            raise AssertionError(f'{name} speaker has a silent gap of {gap["frames"]} frames '
+                                 f'at frame {gap["start_frame"]}')
     a = [(l + r) / 2 for l, r in zip(left, right)]
     size = RATE // 100
     powers = [sum(v*v for v in a[i:i+size]) / (size*32768**2) for i in range(0, len(a)-size+1, size)]

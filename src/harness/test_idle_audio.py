@@ -190,9 +190,9 @@ class IdleGraphTest(unittest.TestCase):
                     recording.writeframes(bytes(1920 * 4) + frames + bytes(48000 * 4))
                 return idle_audio.analyze(path, diagnostic=diagnostic)
 
-            # The existing limits allow losing three opening or 14 body bins.
+            # Recorder alignment can trim the edges of the capture.
             record(0, 0, 30)
-            record(1, 500, 640)
+            record(1, 1860, 2000)
             self.assertFalse(diagnostic.exists())
             for speaker, start, stop, part in (
                     (0, 0, 40, 'opening'), (1, 500, 650, 'body')):
@@ -221,6 +221,41 @@ class IdleGraphTest(unittest.TestCase):
                         self.assertEqual(failed['body_bins'], 169)
                         self.assertIn([540, 690, 'quiet'], failed['runs_ms'])
                         self.assertIn([690, 2040, 440], failed['runs_ms'])
+
+    def test_silent_quanta_inside_a_note_are_not_hidden_by_bin_alignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'wake.wav'
+            diagnostic = path.with_suffix('.json')
+            idle_audio.stimulus(path)
+            with wave.open(str(path)) as tone:
+                data = tone.readframes(tone.getnframes())
+            # A 512-frame dropout at this offset spans two 10 ms bins,
+            # neither of which is silent. Also exercise a single quantum
+            # during the opening and a near-zero conversion noise floor.
+            for channel, start, frames in ((0, 84736, 512), (1, 3136, 256)):
+                with self.subTest(channel=channel):
+                    samples = bytearray(data)
+                    for i in range(start, start + frames):
+                        offset = 4 * i + 2 * channel
+                        samples[offset:offset+2] = bytes([channel, 0])
+                    with wave.open(str(path), 'wb') as recording:
+                        recording.setparams((2, 2, 48000, 0, 'NONE', ''))
+                        recording.writeframes(samples + bytes(48000 * 4))
+                    name = ('left', 'right')[channel]
+                    with self.assertRaisesRegex(AssertionError, f'{name} speaker.*gap'):
+                        idle_audio.analyze(path, diagnostic=diagnostic)
+                    channels = json.loads(diagnostic.read_text())['channels']
+                    self.assertEqual(channels[name]['gap'], {'start_frame': start, 'frames': frames})
+                    self.assertIsNone(channels[('right', 'left')[channel]]['gap'])
+
+    def test_gap_limit_ignores_recording_edges_and_small_noise(self):
+        # At 48 kHz a run of 240 frames is exactly five milliseconds.
+        quiet = [0, -2, 2] * 80
+        self.assertIsNone(idle_audio.signal_gap(quiet))
+        self.assertIsNone(idle_audio.signal_gap(quiet + [900] + quiet + [100]))
+        self.assertIsNone(idle_audio.signal_gap([900] + quiet[:-1] + [-900]))
+        self.assertEqual(idle_audio.signal_gap(quiet + [900] + quiet + [-900] + quiet),
+                         {'start_frame': 241, 'frames': 240})
 
     def test_gap_diagnostics_distinguish_low_energy_from_unrecognized_sound(self):
         samples = [0] * 480 + [4000] * 960
