@@ -1,15 +1,22 @@
 //! View binding: real Slint callbacks <-> real `UiState`, plus local-only
 //! menu/dialog state. Nothing here creates audio, files or devices.
 
-use std::cell::RefCell;
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashSet;
+use std::fmt::Write;
 use std::path::Path;
 use std::rc::Rc;
 
 use slint::winit_030::WinitWindowAccessor;
-use slint::{ComponentHandle, Model};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+use saucefx_core::session::PresetSession;
 use saucefx_core::settings::ThemeMode;
-use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT, EditError, UiState};
+use saucefx_core::state::{
+    BAND_COUNT, EFFECT_COUNT, EFFECT_MAX, EFFECT_MIN, EQ_FREQ_MAX, EQ_FREQ_MIN, EQ_FREQUENCIES,
+    EQ_GAIN_MAX, EQ_GAIN_MIN, EditError, UiState,
+};
 use saucefx_core::updates::UpdateStatus;
 
 use crate::{AppWindow, MenuEntry, Palette};
@@ -141,10 +148,6 @@ pub const SPECTRUM_ACTIVE_MS: u64 = 1200;
 /// window here keeps the native UI's messages from outliving their action.
 pub const TOAST_DURATION_MS: u64 = 2800;
 
-/// How often the toast's window is checked. Short enough that the pill leaves
-/// on time, long enough to stay idle between messages.
-pub const TOAST_CHECK_INTERVAL_MS: u64 = 100;
-
 /// The Rose accent App.tsx falls back to when custom accents are off/invalid.
 pub const ACCENT_ROSE: u32 = 0xffff_2e57;
 
@@ -179,7 +182,7 @@ pub mod geometry {
 /// success.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditOutcome {
-    /// The bound value changed.
+    /// The requested slider position was accepted, including repeat events.
     Applied,
     /// Processing is off, so editing is disabled; the stored value is untouched.
     PoweredOff,
@@ -297,6 +300,8 @@ pub struct MenuRow {
     pub output_name: String,
     /// Port an output row routes to ("" elsewhere).
     pub output_port: String,
+    /// Direct playback is an action, independent of any physical sink name.
+    pub direct_playback: bool,
 }
 
 impl MenuRow {
@@ -308,6 +313,7 @@ impl MenuRow {
             disabled: false,
             output_name: String::new(),
             output_port: String::new(),
+            direct_playback: false,
         }
     }
 
@@ -320,6 +326,15 @@ impl MenuRow {
             disabled: false,
             output_name: String::new(),
             output_port: String::new(),
+            direct_playback: false,
+        }
+    }
+
+    /// Bypass processing without losing the saved physical output.
+    pub fn direct() -> Self {
+        Self {
+            direct_playback: true,
+            ..Self::entry("Direct playback", "Use system output without SauceFX")
         }
     }
 
@@ -332,6 +347,7 @@ impl MenuRow {
             disabled: !available,
             output_name: device.to_string(),
             output_port: port.to_string(),
+            direct_playback: false,
         }
     }
 }
@@ -348,18 +364,18 @@ pub struct SceneCatalog {
 }
 
 impl SceneCatalog {
-    fn build(factory: &[PresetFixture], saved: &[PresetFixture]) -> Self {
+    fn build(fixtures: impl IntoIterator<Item = PresetFixture>, outputs: Vec<MenuRow>) -> Self {
         // The per-fixture flag is authoritative: the host scans factory and
         // user directories into one list, and preview saves carry
         // `factory: false`. Grouping by the flag keeps the CUSTOM group
         // correct no matter which argument a fixture arrived in.
-        let (factory_items, custom_items): (Vec<_>, Vec<_>) = factory
-            .iter()
-            .chain(saved.iter())
-            .cloned()
-            .partition(|fixture| fixture.factory);
-        let mut presets = vec![MenuRow::group("FACTORY")];
-        let mut preset_values: Vec<Option<PresetFixture>> = vec![None];
+        let (factory_items, custom_items): (Vec<_>, Vec<_>) =
+            fixtures.into_iter().partition(|fixture| fixture.factory);
+        let capacity = factory_items.len() + custom_items.len() + 3;
+        let mut presets = Vec::with_capacity(capacity);
+        let mut preset_values = Vec::with_capacity(capacity);
+        presets.push(MenuRow::group("FACTORY"));
+        preset_values.push(None);
         for fixture in factory_items {
             presets.push(MenuRow::entry(&fixture.label, ""));
             preset_values.push(Some(fixture));
@@ -378,7 +394,16 @@ impl SceneCatalog {
         Self {
             presets,
             preset_values,
-            outputs: vec![
+            outputs,
+        }
+    }
+}
+
+impl Default for SceneCatalog {
+    fn default() -> Self {
+        Self::build(
+            factory_fixtures(),
+            vec![
                 MenuRow::group("WITH SAUCEFX EFFECTS"),
                 MenuRow::output(
                     "Automatic",
@@ -402,21 +427,9 @@ impl SceneCatalog {
                     true,
                 ),
                 MenuRow::group("WITHOUT EFFECTS"),
-                MenuRow::output(
-                    "Direct playback",
-                    "Use system output without SauceFX",
-                    "direct",
-                    "",
-                    true,
-                ),
+                MenuRow::direct(),
             ],
-        }
-    }
-}
-
-impl Default for SceneCatalog {
-    fn default() -> Self {
-        Self::build(&factory_fixtures(), &[])
+        )
     }
 }
 
@@ -449,9 +462,17 @@ impl SpectrumHistory {
                 row[step] = next;
                 row[SPECTRUM_HISTORY - 1 - step] = next;
             }
-            row[SPECTRUM_HISTORY / 2] = values[band];
+            let value = values[band];
+            row[SPECTRUM_HISTORY / 2] = if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // Even silence advances the history, but never renews the activity timer.
+            if row[SPECTRUM_HISTORY / 2] > 0.0 {
+                self.last_active_ms = Some(now_ms);
+            }
         }
-        self.last_active_ms = Some(now_ms);
     }
 
     /// Drop every slot, as power-off does.
@@ -468,7 +489,7 @@ impl SpectrumHistory {
     /// `1.0` while a frame arrived within the last 1200 ms, else `0.78`.
     pub fn alpha(&self, now_ms: u64) -> f32 {
         match self.last_active_ms {
-            Some(at) if now_ms.saturating_sub(at) < SPECTRUM_ACTIVE_MS => 1.0,
+            Some(at) if now_ms >= at && now_ms - at < SPECTRUM_ACTIVE_MS => 1.0,
             _ => SPECTRUM_IDLE_ALPHA,
         }
     }
@@ -488,13 +509,21 @@ pub trait Engine: 'static {
     fn apply_power(&mut self, on: bool);
     /// One effect value on the UI's 0..10 scale.
     fn apply_effect(&mut self, index: usize, value: f32);
-    /// One EQ gain in dB (the engine's band frequency is resolved by the
-    /// implementation's own band table).
-    fn apply_eq_gain(&mut self, index: usize, gain: f32);
+    /// One EQ centre in Hz and its gain in dB, including recovered layouts.
+    fn apply_eq_band(&mut self, index: usize, hz: f32, gain: f32);
     /// Remember the physical device/port without enabling SauceFX routing.
-    fn set_output_preference(&mut self, name: &str, port: &str);
-    /// Route to a physical output; an empty name selects automatic.
-    fn apply_output(&mut self, name: &str, port: &str);
+    fn set_output_preference(&mut self, name: &str, port: &str) -> bool;
+    /// An empty name selects Automatic when routed. Direct playback uses routed=false.
+    /// Return false when the engine rejected the change.
+    fn apply_output(&mut self, name: &str, port: &str, routed: bool) -> bool;
+    /// A successful selection can still be waiting on the desktop audio service.
+    fn output_pending(&self) -> bool {
+        false
+    }
+    /// Actual EQ centres after loading the current preset, when available.
+    fn band_freqs(&self) -> &[f32] {
+        &[]
+    }
     /// Load a .fac file into the engine. Returns the resulting live effect
     /// and EQ values so the view state mirrors the engine exactly.
     fn load_preset(&mut self, path: &str) -> Option<([f32; EFFECT_COUNT], [f32; BAND_COUNT])>;
@@ -507,7 +536,8 @@ pub struct UiBinding {
     state: UiState,
     catalog: SceneCatalog,
     saved_presets: Vec<PresetFixture>,
-    selected_preset: usize,
+    selected_preset: Option<usize>,
+    recovered_preset: Option<(String, String)>,
     selected_output: usize,
     theme: ThemeMode,
     accent: u32,
@@ -522,6 +552,8 @@ pub struct UiBinding {
     settings_open: bool,
     save_open: bool,
     save_name: String,
+    /// Built once for a Save dialog, then dropped when it closes.
+    save_names: OnceCell<HashSet<String>>,
     active_eq_band: Option<usize>,
     /// Host-reported audio link state: false while the engine rebuilds its
     /// session after an audio-server restart (fxpw_is_connected).
@@ -530,16 +562,15 @@ pub struct UiBinding {
     /// When the showing toast was posted (0 = nothing showing). Used to expire
     /// it after [`TOAST_DURATION_MS`], like the reference's 2800 ms timer.
     toast_since_ms: u64,
-    /// The repeating timer that expires the toast. Held here because Slint
+    /// The one-shot timer that expires the toast. Held here because Slint
     /// stops a timer whose handle is dropped. `Rc` keeps `UiBinding: Clone`.
     toast_timer: RefCell<Option<Rc<slint::Timer>>>,
     /// Real engine sink, when the host installed one.
     engine: Option<Rc<RefCell<dyn Engine>>>,
-    /// Last (rows, selection) pushed into each menu model, so sync() does
-    /// not replace the model instances on every spectrum tick. RefCell
-    /// because sync takes `&self`, matching the window's own interior
-    /// mutability.
-    menu_cache_preset: RefCell<(Vec<MenuRow>, usize)>,
+    /// Outer None means the library changed or a new window attached.
+    /// Inner None means the current model has no selected preset.
+    synced_preset: Cell<Option<Option<usize>>>,
+    /// Keep output identities to restore the highlight across hotplug.
     menu_cache_output: RefCell<(Vec<MenuRow>, usize)>,
 }
 
@@ -558,7 +589,8 @@ impl UiBinding {
             state: UiState::new(),
             catalog: SceneCatalog::default(),
             saved_presets: Vec::new(),
-            selected_preset: 1,
+            selected_preset: Some(1),
+            recovered_preset: None,
             selected_output: 1,
             theme: ThemeMode::Dark,
             accent: ACCENT_ROSE,
@@ -573,13 +605,14 @@ impl UiBinding {
             settings_open: false,
             save_open: false,
             save_name: String::new(),
+            save_names: OnceCell::new(),
             active_eq_band: None,
             audio_connected: true,
             toast: None,
             toast_since_ms: 0,
             toast_timer: RefCell::new(None),
             engine: None,
-            menu_cache_preset: RefCell::new((Vec::new(), 0)),
+            synced_preset: Cell::new(None),
             menu_cache_output: RefCell::new((Vec::new(), 0)),
         }
     }
@@ -600,10 +633,19 @@ impl UiBinding {
         outputs: Vec<MenuRow>,
         selected_output: usize,
     ) {
-        self.catalog = SceneCatalog::build(&fixtures, &saved);
-        self.catalog.outputs = outputs;
-        self.selected_preset = 1;
+        self.replace_catalog(SceneCatalog::build(
+            fixtures.into_iter().chain(saved),
+            outputs,
+        ));
+        self.selected_preset = self.catalog.preset_values.iter().position(Option::is_some);
+        self.recovered_preset = None;
         self.selected_output = selected_output;
+    }
+
+    fn replace_catalog(&mut self, catalog: SceneCatalog) {
+        self.catalog = catalog;
+        self.synced_preset.set(None);
+        self.save_names.take();
     }
 
     /// Restore the saved output identity, even when the device is disconnected.
@@ -613,30 +655,40 @@ impl UiBinding {
         self.refresh_outputs(self.catalog.outputs.clone());
         if let Some(engine) = &self.engine {
             let mut engine = engine.borrow_mut();
-            if !routed {
-                engine.set_output_preference(name, port);
-            }
-            engine.apply_output(
-                if routed { name } else { "direct" },
-                if routed { port } else { "" },
-            );
+            let accepted = if routed {
+                engine.apply_output(name, port, true)
+            } else {
+                let remembered = engine.set_output_preference(name, port);
+                engine.apply_output("", "", false) && remembered
+            };
+            let pending = accepted && engine.output_pending();
+            drop(engine);
+            self.report_output_result(accepted, pending);
+        }
+    }
+
+    fn report_output_result(&mut self, accepted: bool, pending: bool) {
+        if !accepted {
+            self.show_toast("Could not switch the audio output. Check your device and try again.");
+        } else if pending {
+            self.show_toast("Audio is reconnecting. SauceFX will retry the output switch.");
         }
     }
 
     /// Refresh device rows without applying routing or changing audio edits.
     pub fn refresh_outputs(&mut self, mut outputs: Vec<MenuRow>) -> bool {
         let preference = self.state.output();
-        let name = if preference.routed {
-            preference.preferred_name.as_str()
-        } else {
-            "direct"
-        };
+        let name = preference.preferred_name.as_str();
         let matches = |row: &MenuRow| {
+            if !preference.routed {
+                return row.direct_playback;
+            }
             !row.is_group
+                && !row.direct_playback
                 && row.output_name == name
                 && (name.is_empty()
-                    || name == "direct"
                     || preference.preferred_port.is_empty()
+                    || row.output_port.is_empty()
                     || row.output_port == preference.preferred_port)
         };
         let selected = outputs.iter().position(matches).unwrap_or_else(|| {
@@ -675,11 +727,18 @@ impl UiBinding {
 
     /// Path of the selected preset fixture ("" for synthetic rows).
     pub fn selected_preset_path(&self) -> &str {
+        if let Some((path, _)) = &self.recovered_preset {
+            return path;
+        }
+        self.selected_fixture()
+            .map_or("", |fixture| fixture.path.as_str())
+    }
+
+    fn selected_fixture(&self) -> Option<&PresetFixture> {
         self.catalog
             .preset_values
-            .get(self.selected_preset)
-            .and_then(|value| value.as_ref())
-            .map_or("", |fixture| fixture.path.as_str())
+            .get(self.selected_preset?)?
+            .as_ref()
     }
 
     /// Index of the currently selected output row.
@@ -706,9 +765,10 @@ impl UiBinding {
         }
         self.catalog.preset_values.iter().position(|value| {
             value.as_ref().is_some_and(|fixture| {
-                Path::new(&fixture.path)
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(basename))
+                fixture.factory
+                    && Path::new(&fixture.path)
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(basename))
             })
         })
     }
@@ -729,9 +789,10 @@ impl UiBinding {
 
     fn forward_eq_gain(&self, index: usize) {
         if let Some(engine) = &self.engine
+            && let Some(hz) = self.state.eq_frequency(index)
             && let Some(gain) = self.state.eq_gain(index)
         {
-            engine.borrow_mut().apply_eq_gain(index, gain);
+            engine.borrow_mut().apply_eq_band(index, hz, gain);
         }
     }
 
@@ -771,9 +832,29 @@ impl UiBinding {
         };
         format!(
             "{} · {} dB",
-            EQ_FREQUENCY_CAPTIONS[band],
-            format_gain(self.eq_gains()[band])
+            self.frequency_label(band, false),
+            format_gain(self.state.eq_gain(band).unwrap_or(0.0))
         )
+    }
+
+    fn frequency_label(&self, band: usize, compact: bool) -> Cow<'static, str> {
+        let hz = self
+            .state
+            .eq_frequency(band)
+            .unwrap_or(EQ_FREQUENCIES[band]);
+        if hz == EQ_FREQUENCIES[band] {
+            if compact && let Some(i) = EQ_LABEL_INDICES.iter().position(|&i| i == band) {
+                return EQ_LABELS[i].into();
+            }
+            return EQ_FREQUENCY_CAPTIONS[band].into();
+        }
+        match (hz >= 1000.0, compact) {
+            (true, true) => format!("{}k", (hz / 100.0).round() / 10.0),
+            (true, false) => format!("{} kHz", hz / 1000.0),
+            (false, true) => format!("{}", (hz * 10.0).round() / 10.0),
+            (false, false) => format!("{hz} Hz"),
+        }
+        .into()
     }
 
     /// Load preset/session values verbatim, exactly as the v0.2.4 frontend
@@ -789,21 +870,120 @@ impl UiBinding {
         true
     }
 
+    /// Restore the selected preset, unsaved session values and bypass switch.
+    pub fn restore_session(&mut self, session: &PresetSession) -> bool {
+        // Validate the entire snapshot before any preset can alter the live engine.
+        let Some(freqs) = session.eq_freqs.get(..session.eq_bands) else {
+            return false;
+        };
+        let gains = &session.eq_gains[..session.eq_bands];
+        if freqs.is_empty()
+            || freqs
+                .iter()
+                .any(|hz| !(EQ_FREQ_MIN..=EQ_FREQ_MAX).contains(hz))
+            || gains
+                .iter()
+                .any(|gain| !(EQ_GAIN_MIN..=EQ_GAIN_MAX).contains(gain))
+            || session
+                .effects
+                .iter()
+                .any(|value| !(EFFECT_MIN..=EFFECT_MAX).contains(value))
+        {
+            return false;
+        }
+        let basename = session
+            .factory_preset_basename()
+            .or_else(|| session.preset_path.is_empty().then_some("Default.fac"));
+        let index = self
+            .find_preset_by_path(&session.preset_path)
+            .or_else(|| basename.and_then(|name| self.find_preset_by_basename(name)));
+        let loaded = index.is_some_and(|i| self.load_preset_row(i));
+        let mut centers = self.state.eq_frequencies();
+        if !loaded && basename.is_none() && freqs.len() == BAND_COUNT {
+            // A moved custom file can leave the session as the only copy of
+            // its frequency layout. Keep every band, even coincident ones.
+            centers.copy_from_slice(freqs);
+        }
+        let eq = if freqs == centers {
+            // FAC allows reordered and even coincident centres. Matching
+            // layouts carry independent gains for those physical bands.
+            std::array::from_fn(|i| gains[i])
+        } else {
+            let mut curve: Vec<_> = freqs.iter().copied().zip(gains.iter().copied()).collect();
+            curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+            centers.map(|hz| interpolate_gain(&curve, hz))
+        };
+        if loaded {
+            // FAC stores 7-bit MIDI controls while session files keep six
+            // decimal digits. Reconcile each matching control separately so a
+            // real unsaved edit elsewhere still has its original reset target.
+            for (i, value) in session.effects.iter().copied().enumerate() {
+                let midi = (value / 10.0 * 127.0).round() * 10.0 / 127.0;
+                if self.state.effect(i).is_some_and(|base| {
+                    (base - midi).abs() < 0.00001 || (base - value).abs() < 0.000001
+                }) {
+                    let _ = self.state.set_effect(i, value);
+                }
+            }
+            for (i, gain) in eq.iter().copied().enumerate() {
+                if self
+                    .state
+                    .eq_gain(i)
+                    .is_some_and(|base| (base - gain).abs() < 0.000001)
+                {
+                    let _ = self.state.set_eq_gain(i, gain);
+                }
+            }
+            self.state.mark_applied();
+        }
+        if !self.restore_values(&session.effects, &eq, centers) {
+            return false;
+        }
+        if !loaded {
+            // The snapshot is the only available reset baseline. Preserve the
+            // missing file's identity across rescans and future autosaves.
+            self.state.mark_applied();
+            if session.preset_path.is_empty() {
+                self.selected_preset = None;
+                self.recovered_preset = None;
+            } else {
+                self.recover_preset(&session.preset_path);
+            }
+        }
+        if session.power != self.power() {
+            self.toggle_power();
+        }
+        true
+    }
+
     /// Replay unsaved session edits without changing what Reset restores.
     pub fn restore_live_values(&mut self, effects: &[f32], eq: &[f32]) -> bool {
+        let centers = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.borrow().band_freqs().try_into().ok())
+            .unwrap_or_else(|| self.state.eq_frequencies());
+        self.restore_values(effects, eq, centers)
+    }
+
+    fn restore_values(&mut self, effects: &[f32], eq: &[f32], centers: [f32; BAND_COUNT]) -> bool {
+        let mut state = self.state.clone();
+        for (band, &hz) in centers.iter().enumerate() {
+            if state.set_eq_frequency(band, hz).is_err() {
+                return false;
+            }
+        }
         for (band, gain) in eq.iter().take(BAND_COUNT).enumerate() {
-            if !gain.is_finite()
-                || !(-12.0..=12.0).contains(gain)
-                || self.state.set_eq_gain(band, *gain).is_err()
-            {
+            if state.set_eq_gain(band, *gain).is_err() {
                 return false;
             }
         }
         for (effect, value) in effects.iter().take(EFFECT_COUNT).enumerate() {
-            if self.state.set_effect(effect, *value).is_err() {
+            if state.set_effect(effect, *value).is_err() {
                 return false;
             }
         }
+        self.state = state;
         if let Some(engine) = &self.engine {
             let mut sink = engine.borrow_mut();
             for index in 0..EFFECT_COUNT {
@@ -811,9 +991,9 @@ impl UiBinding {
                     sink.apply_effect(index, value);
                 }
             }
-            for index in 0..BAND_COUNT {
+            for (index, hz) in centers.into_iter().enumerate() {
                 if let Some(gain) = self.state.eq_gain(index) {
-                    sink.apply_eq_gain(index, gain);
+                    sink.apply_eq_band(index, hz, gain);
                 }
             }
         }
@@ -855,7 +1035,12 @@ impl UiBinding {
             return EditOutcome::NotFinite;
         }
         // The reference slider clamps at its ends instead of refusing the drag.
-        match self.state.set_effect(index, value.round().clamp(0.0, 10.0)) {
+        let value = value.round().clamp(0.0, 10.0);
+        // A pointer move within one slider step needs no engine write.
+        if self.state.effect(index) == Some(value) {
+            return EditOutcome::Applied;
+        }
+        match self.state.set_effect(index, value) {
             Ok(()) => {
                 self.forward_effect(index);
                 EditOutcome::Applied
@@ -869,18 +1054,49 @@ impl UiBinding {
         if !self.state.power() {
             return EditOutcome::PoweredOff;
         }
+        if !gain.is_finite() {
+            return EditOutcome::NotFinite;
+        }
         // The reference slider uses step=1, so the view only ever sends whole
         // dB, and like set_effect it clamps at its ends (Home/End jumps of
         // ±24 dB must land on the limits, not be refused).
-        match self
-            .state
-            .set_eq_gain(index, gain.round().clamp(-12.0, 12.0))
-        {
+        let gain = gain.round().clamp(-12.0, 12.0);
+        if self.state.eq_gain(index) == Some(gain) {
+            return EditOutcome::Applied;
+        }
+        match self.state.set_eq_gain(index, gain) {
             Ok(()) => {
                 self.forward_eq_gain(index);
                 EditOutcome::Applied
             }
             Err(error) => EditOutcome::from_error(error),
+        }
+    }
+
+    // Pointer moves and keyboard repeats can both land on the current step.
+    // Refresh the view only when the rounded, clamped position changed.
+    fn edit_effect_control(
+        &mut self,
+        window: &AppWindow,
+        index: usize,
+        edit: impl FnOnce(f32) -> f32,
+    ) {
+        if let Some(current) = self.state.effect(index) {
+            self.set_effect(index, edit(current));
+            if self.state.effect(index) != Some(current) {
+                self.sync_effects(window);
+                window.set_edited(self.edited());
+            }
+        }
+    }
+
+    fn edit_eq_control(&mut self, window: &AppWindow, index: usize, edit: impl FnOnce(f32) -> f32) {
+        if let Some(current) = self.state.eq_gain(index) {
+            self.set_eq_gain(index, edit(current));
+            if self.state.eq_gain(index) != Some(current) {
+                self.sync_eq_gains(window);
+                window.set_edited(self.edited());
+            }
         }
     }
 
@@ -926,10 +1142,11 @@ impl UiBinding {
 
     /// Currently selected preset caption.
     pub fn preset_name(&self) -> &str {
-        self.catalog
-            .presets
-            .get(self.selected_preset)
-            .map_or("Default", |row| row.label.as_str())
+        if let Some((_, label)) = &self.recovered_preset {
+            return label;
+        }
+        self.selected_fixture()
+            .map_or("No preset", |fixture| fixture.label.as_str())
     }
 
     /// Per-effect reset to the applied baseline (double-click in the source).
@@ -973,7 +1190,7 @@ impl UiBinding {
         self.catalog
             .outputs
             .get(self.selected_output)
-            .map_or("Test speakers", |row| row.label.as_str())
+            .map_or("No output", |row| row.label.as_str())
     }
 
     /// Host-reported link state: false while the engine reconnects after an
@@ -1029,8 +1246,8 @@ impl UiBinding {
     /// the Default preset for new users, so a host without a saved session
     /// calls this once at startup instead of running preset-less.
     pub fn load_selected_preset(&mut self) -> bool {
-        let index = self.selected_preset;
-        self.choose_preset(index)
+        self.selected_preset
+            .is_some_and(|index| self.choose_preset(index))
     }
 
     /// Pick a preset row. Group and disabled rows keep the current selection.
@@ -1057,29 +1274,32 @@ impl UiBinding {
             self.open_save();
             return true;
         }
+        self.load_preset_row(index)
+    }
+
+    /// Import is available in Settings even while the master switch is off.
+    /// Load only a preset, never a menu action, and leave bypass unchanged.
+    pub fn load_imported_preset(&mut self, index: usize) -> bool {
+        self.load_preset_row(index)
+    }
+
+    fn load_preset_row(&mut self, index: usize) -> bool {
         let Some(Some(fixture)) = self.catalog.preset_values.get(index) else {
             return false;
         };
-        if !fixture.path.is_empty()
-            && let Some(engine) = &self.engine
-        {
-            let Some((effects, eq)) = engine.borrow_mut().load_preset(&fixture.path) else {
-                return false;
-            };
-            if !self.apply_captured_values(&effects, &eq) {
-                return false;
+        let values = match &self.engine {
+            Some(engine) if !fixture.path.is_empty() => {
+                engine.borrow_mut().load_preset(&fixture.path)
             }
-            self.selected_preset = index;
-            self.preset_open = false;
-            self.refresh_save_name_if_open();
-            return true;
-        }
-        let effects = fixture.effects;
-        let eq = fixture.eq;
-        if !self.apply_captured_values(&effects, &eq) {
+            _ => Some((fixture.effects, fixture.eq)),
+        };
+        if !values.is_some_and(|(effects, eq)| self.apply_captured_values(&effects, &eq)) {
+            let label = &self.catalog.presets[index].label;
+            self.show_toast(&format!("Could not load preset “{label}”."));
             return false;
         }
-        self.selected_preset = index;
+        self.selected_preset = Some(index);
+        self.recovered_preset = None;
         self.preset_open = false;
         self.refresh_save_name_if_open();
         true
@@ -1093,26 +1313,26 @@ impl UiBinding {
         if row.is_group || row.disabled {
             return false;
         }
+        let routed = !row.direct_playback;
+        let mut pending = false;
+        if let Some(engine) = &self.engine {
+            let mut engine = engine.borrow_mut();
+            if !engine.apply_output(&row.output_name, &row.output_port, routed) {
+                drop(engine);
+                self.report_output_result(false, false);
+                return false;
+            }
+            pending = engine.output_pending();
+        }
         self.selected_output = index;
         self.output_open = false;
-        // Main.cpp webSetOutput: "direct" unroutes and keeps the saved
-        // device; Automatic clears the preference; a device routes into the
-        // sink with that device selected.
-        let direct = row.output_name == "direct";
-        if !direct {
+        if routed {
             self.state
                 .set_output_preference(&row.output_name, &row.output_port);
         }
-        self.state.set_active_output(
-            if direct { "" } else { &row.output_name },
-            if direct { "" } else { &row.output_port },
-            !direct,
-        );
-        if let Some(engine) = &self.engine {
-            engine
-                .borrow_mut()
-                .apply_output(&row.output_name, &row.output_port);
-        }
+        self.state
+            .set_active_output(&row.output_name, &row.output_port, routed);
+        self.report_output_result(true, pending);
         true
     }
 
@@ -1240,15 +1460,13 @@ impl UiBinding {
         } else {
             format!("{preset} Custom")
         };
-        let names = self.existing_preset_names();
-        if !names.iter().any(|name| name == &base) {
+        let names = self.normalized_save_names();
+        let key = base.to_lowercase();
+        if !names.contains(&key) {
             return base;
         }
         let mut counter = 2;
-        while names
-            .iter()
-            .any(|name| name == &format!("{base} {counter}"))
-        {
+        while names.contains(&format!("{key} {counter}")) {
             counter += 1;
         }
         format!("{base} {counter}")
@@ -1267,17 +1485,27 @@ impl UiBinding {
         self.preset_labels()
     }
 
+    fn normalized_save_names(&self) -> &HashSet<String> {
+        self.save_names.get_or_init(|| {
+            self.catalog
+                .preset_values
+                .iter()
+                .flatten()
+                .map(|preset| preset.label.trim().to_lowercase())
+                .collect()
+        })
+    }
+
     /// The exact validation text the reference shows under the name field.
     pub fn save_error(&self) -> Option<&'static str> {
         let normalized = self.save_name.trim();
         if normalized.is_empty() {
             return Some("Enter a name for this preset.");
         }
-        let duplicate = self
-            .existing_preset_names()
-            .iter()
-            .any(|existing| existing.trim().to_lowercase() == normalized.to_lowercase());
-        if duplicate {
+        if self
+            .normalized_save_names()
+            .contains(&normalized.to_lowercase())
+        {
             return Some("A preset with this name already exists.");
         }
         None
@@ -1286,6 +1514,7 @@ impl UiBinding {
     /// Close the save dialog without saving.
     pub fn close_save(&mut self) {
         self.save_open = false;
+        self.save_names.take();
         // Drop the unfinished name: both entry points re-derive it on open
         // (`SavePresetDialog`'s `useEffect(() => setName(suggestion), [open,
         // suggestion])`), so a cancelled edit must not resurface later.
@@ -1325,7 +1554,7 @@ impl UiBinding {
             eq,
             path: String::new(),
         });
-        self.catalog = SceneCatalog::build(&factory_fixtures(), &self.saved_presets);
+        self.rebuild_presets(factory_fixtures());
         // The new custom preset becomes the current selection, as in the source.
         if let Some(index) = self
             .catalog
@@ -1333,10 +1562,10 @@ impl UiBinding {
             .iter()
             .position(|row| !row.is_group && row.label == name)
         {
-            self.selected_preset = index;
+            self.selected_preset = Some(index);
+            self.recovered_preset = None;
         }
-        self.save_open = false;
-        self.save_name.clear();
+        self.close_save();
         // Opened from settings, a successful save closes both layers.
         self.settings_open = false;
         self.show_toast(&format!(
@@ -1349,12 +1578,32 @@ impl UiBinding {
     /// keeping the outputs untouched and the current selection when its
     /// path still exists.
     pub fn install_presets(&mut self, fixtures: Vec<PresetFixture>) {
-        let selected = self.selected_preset_path().to_string();
-        self.catalog = SceneCatalog::build(&fixtures, &self.saved_presets);
-        if let Some(index) = self.find_preset_by_path(&selected) {
-            self.selected_preset = index;
-            self.refresh_save_name_if_open();
+        let path = self.selected_preset_path().to_string();
+        self.rebuild_presets(fixtures);
+        self.selected_preset = self.find_preset_by_path(&path);
+        if self.selected_preset.is_none() && !path.is_empty() {
+            self.recover_preset(&path);
+        } else {
+            self.recovered_preset = None;
         }
+        self.refresh_save_name_if_open();
+    }
+
+    fn rebuild_presets(&mut self, fixtures: Vec<PresetFixture>) {
+        let outputs = std::mem::take(&mut self.catalog.outputs);
+        let fixtures = fixtures
+            .into_iter()
+            .chain(self.saved_presets.iter().cloned());
+        self.replace_catalog(SceneCatalog::build(fixtures, outputs));
+    }
+
+    fn recover_preset(&mut self, path: &str) {
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Session");
+        self.selected_preset = None;
+        self.recovered_preset = Some((path.into(), format!("Recovered — {stem}")));
     }
 
     /// Select a preset row by its file path without loading it through the
@@ -1362,7 +1611,8 @@ impl UiBinding {
     /// the caller's choice, and the power gate does not apply).
     pub fn select_preset_by_path(&mut self, path: &str) -> bool {
         if let Some(index) = self.find_preset_by_path(path) {
-            self.selected_preset = index;
+            self.selected_preset = Some(index);
+            self.recovered_preset = None;
             return true;
         }
         false
@@ -1370,10 +1620,7 @@ impl UiBinding {
 
     /// Display label of the selected preset row ("" for synthetic rows).
     pub fn selected_preset_label(&self) -> String {
-        self.catalog
-            .presets
-            .get(self.selected_preset)
-            .map_or_else(String::new, |row| row.label.clone())
+        self.preset_name().to_string()
     }
 
     /// Display labels of the selectable preset rows, for the host's
@@ -1395,13 +1642,13 @@ impl UiBinding {
     /// without re-loading the file (the engine state IS the saved state).
     pub fn apply_saved_preset(&mut self, name: &str, path: &str, fixtures: Vec<PresetFixture>) {
         self.state.mark_applied();
-        self.catalog = SceneCatalog::build(&fixtures, &self.saved_presets);
-        if let Some(index) = self.find_preset_by_path(path) {
-            self.selected_preset = index;
+        self.rebuild_presets(fixtures);
+        self.recovered_preset = None;
+        self.selected_preset = self.find_preset_by_path(path);
+        if self.selected_preset.is_none() {
+            self.recover_preset(path);
         }
-        self.refresh_save_name_if_open();
-        self.save_open = false;
-        self.save_name.clear();
+        self.close_save();
         self.settings_open = false;
         self.show_toast(&format!("Saved preset \"{name}\"."));
     }
@@ -1416,13 +1663,13 @@ impl UiBinding {
     pub fn show_toast_at(&mut self, message: &str, now: u64) {
         self.toast = Some(message.to_string());
         self.toast_since_ms = now;
+        if let Some(timer) = self.toast_timer.borrow().as_ref() {
+            timer.restart();
+        }
     }
 
-    /// Drop the toast once its display window has elapsed, mirroring the
-    /// reference's 2800 ms timer (`App.tsx`: `setTimeout(() => setToast(null),
-    /// 2800)`). The host calls this from its UI timer; without it a toast from
-    /// an old action would sit on screen forever. Returns true when the toast
-    /// was dropped, so the caller knows to re-sync the window.
+    /// Expire a toast in a model without an attached window or Slint timer.
+    /// Returns true when the message was cleared.
     pub fn expire_toast(&mut self, now: u64) -> bool {
         if self.toast.is_none() {
             return false;
@@ -1519,6 +1766,9 @@ impl UiBinding {
     pub fn clear_toast(&mut self) {
         self.toast = None;
         self.toast_since_ms = 0;
+        if let Some(timer) = self.toast_timer.borrow().as_ref() {
+            timer.stop();
+        }
     }
 
     /// Current toast text, if any.
@@ -1528,7 +1778,9 @@ impl UiBinding {
 
     /// Push one declared synthetic frame; the history shifts as in the source.
     pub fn push_spectrum(&mut self, values: &[f32; SPECTRUM_BANDS], now_ms: u64) {
-        self.history.push(values, now_ms);
+        if self.power() {
+            self.history.push(values, now_ms);
+        }
     }
 
     /// Forget samples recorded before the window went into the background.
@@ -1572,43 +1824,44 @@ impl UiBinding {
 
     /// Text for the effect value labels (one decimal, no trailing `.0`).
     pub fn effect_labels(&self) -> Vec<String> {
-        (0..EFFECT_COUNT)
-            .map(|index| {
-                let value = self.state.effect(index).unwrap_or(0.0);
-                if (value - value.round()).abs() < 0.05 {
-                    format!("{}", value.round() as i32)
-                } else {
-                    format!("{value:.1}")
-                }
-            })
-            .collect()
+        self.effects().into_iter().map(Self::effect_label).collect()
     }
 
-    fn menu_entries(&self, rows: &[MenuRow], selected: usize) -> Vec<MenuEntry> {
-        rows.iter()
+    fn effect_label(value: f32) -> String {
+        if (value - value.round()).abs() < 0.05 {
+            format!("{}", value.round() as i32)
+        } else {
+            format!("{value:.1}")
+        }
+    }
+
+    fn menu_entries(rows: &[MenuRow], selected: Option<usize>) -> ModelRc<MenuEntry> {
+        let entries = rows
+            .iter()
             .enumerate()
             .map(|(index, row)| MenuEntry {
-                label: row.label.clone().into(),
-                detail: row.detail.clone().into(),
+                label: row.label.as_str().into(),
+                detail: row.detail.as_str().into(),
                 is_group: row.is_group,
                 disabled: row.disabled,
-                selected: index == selected && !row.is_group,
+                selected: Some(index) == selected && !row.is_group,
             })
-            .collect()
+            .collect::<VecModel<_>>();
+        ModelRc::new(entries)
     }
 
     /// Content y of every menu row in px, for the popup's keyboard scroll.
     /// selectors.slint draws group rows 22px, entry rows 32px, with 1px
     /// spacing between rows; Slint pure functions cannot scan, so the host
     /// supplies the running offset.
-    fn menu_offsets(rows: &[MenuRow]) -> Vec<f32> {
+    fn menu_offsets(rows: &[MenuRow]) -> ModelRc<f32> {
         let mut offsets = Vec::with_capacity(rows.len());
         let mut y = 0.0f32;
         for row in rows {
             offsets.push(y);
             y += if row.is_group { 23.0 } else { 33.0 };
         }
-        offsets
+        ModelRc::new(VecModel::from(offsets))
     }
 
     /// First and last selectable row index, or -1 when nothing is selectable.
@@ -1625,7 +1878,38 @@ impl UiBinding {
         (first, last)
     }
 
-    /// Hand the effect values to the window without replacing its model.
+    fn sync_preset_menu(&self, window: &AppWindow) {
+        let rows = &self.catalog.presets;
+        let entries = window.get_preset_entries();
+        if let Some(previous) = self.synced_preset.get()
+            && entries.row_count() == rows.len()
+        {
+            if previous == self.selected_preset {
+                return;
+            }
+            // Selection affects only the check marks. Keep the row handles
+            // and the keyboard's scroll geometry stable for large libraries.
+            for index in [previous, self.selected_preset].into_iter().flatten() {
+                if let Some(mut entry) = entries.row_data(index) {
+                    entry.selected = self.selected_preset == Some(index);
+                    entries.set_row_data(index, entry);
+                }
+            }
+        } else {
+            window.set_preset_entries(Self::menu_entries(rows, self.selected_preset));
+            window.set_preset_entry_offsets(Self::menu_offsets(rows));
+            let (first, last) = Self::menu_enabled_bounds(rows);
+            window.set_preset_first_enabled(first);
+            window.set_preset_last_enabled(last);
+        }
+        window.set_preset_initial_highlight(
+            self.selected_preset
+                .map_or_else(|| window.get_preset_first_enabled(), |i| i as i32),
+        );
+        self.synced_preset.set(Some(self.selected_preset));
+    }
+
+    /// Hand effect or spectrum values to the window without replacing its model.
     ///
     /// `ModelRc::from(&[f32])` allocates a fresh `VecModel` on every call, and
     /// Slint's `Repeater` rebuilds every instantiated row whenever the model
@@ -1638,8 +1922,11 @@ impl UiBinding {
     /// The model lives on the window, never on `UiBinding`, so cloned bindings
     /// and separate windows keep independent models instead of sharing one
     /// mutable view model.
-    fn push_effect_values(window: &AppWindow, values: &[f32]) {
-        let current = window.get_effect_values();
+    fn push_values(
+        current: slint::ModelRc<f32>,
+        values: &[f32],
+        install: impl FnOnce(slint::ModelRc<f32>),
+    ) {
         if let Some(model) = current.as_any().downcast_ref::<slint::VecModel<f32>>()
             && model.row_count() == values.len()
         {
@@ -1650,136 +1937,189 @@ impl UiBinding {
             }
             return;
         }
-        window.set_effect_values(values.into());
+        install(values.into());
+    }
+
+    /// Playback only changes bar heights and the activity highlight. Leave
+    /// the EQ paths, slider labels and all open dialogs untouched on a frame.
+    pub fn sync_spectrum(&self, window: &AppWindow, now: u64) {
+        Self::push_values(window.get_spectrum_bars(), &self.spectrum_bars(), |bars| {
+            window.set_spectrum_bars(bars);
+        });
+        window.set_spectrum_alpha(self.history.alpha(now));
+    }
+
+    // Each window already holds the last displayed values. Format a value's
+    // accessible text only on the first sync or when that row changes.
+    fn sync_slider_rows(
+        values: &[f32],
+        current: ModelRc<f32>,
+        labels: ModelRc<SharedString>,
+        format_label: impl Fn(f32) -> String,
+        install: impl FnOnce(ModelRc<f32>, ModelRc<SharedString>),
+    ) -> bool {
+        if let Some(rows) = current.as_any().downcast_ref::<VecModel<f32>>()
+            && let Some(texts) = labels.as_any().downcast_ref::<VecModel<SharedString>>()
+            && rows.row_count() == values.len()
+            && texts.row_count() == values.len()
+        {
+            let mut changed = false;
+            for (index, &value) in values.iter().enumerate() {
+                if rows.row_data(index) != Some(value) {
+                    rows.set_row_data(index, value);
+                    texts.set_row_data(index, format_label(value).into());
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        let labels = values
+            .iter()
+            .map(|&value| format_label(value).into())
+            .collect::<VecModel<_>>();
+        install(values.into(), ModelRc::new(labels));
+        true
+    }
+
+    fn sync_effects(&self, window: &AppWindow) {
+        Self::sync_slider_rows(
+            &self.effects(),
+            window.get_effect_values(),
+            window.get_effect_labels(),
+            Self::effect_label,
+            |values, labels| {
+                window.set_effect_values(values);
+                window.set_effect_labels(labels);
+            },
+        );
+    }
+
+    fn sync_eq_gains(&self, window: &AppWindow) {
+        let gains = self.eq_gains();
+        let changed = Self::sync_slider_rows(
+            &gains,
+            window.get_eq_gains(),
+            window.get_eq_band_value_texts(),
+            |gain| {
+                // JavaScript's accessible value for negative zero is "0 decibels".
+                let gain = if gain == 0.0 { 0.0 } else { gain };
+                format!("{gain} decibels")
+            },
+            |values, labels| {
+                window.set_eq_gains(values);
+                window.set_eq_band_value_texts(labels);
+            },
+        );
+        if changed {
+            let width = geometry::EQ_VIEW_WIDTH;
+            let path = eq_path(&gains, width);
+            window.set_eq_curve(path.as_str().into());
+            window.set_eq_curve_fill(close_eq_path(path, width).into());
+        }
+        window.set_eq_readout(self.eq_readout().into());
+    }
+
+    fn sync_labels(
+        current: ModelRc<SharedString>,
+        count: usize,
+        label: impl Fn(usize) -> Cow<'static, str>,
+        install: impl FnOnce(ModelRc<SharedString>),
+    ) {
+        if let Some(labels) = current.as_any().downcast_ref::<VecModel<SharedString>>()
+            && labels.row_count() == count
+        {
+            for index in 0..count {
+                let text = label(index);
+                if labels.row_data(index).as_deref() != Some(text.as_ref()) {
+                    labels.set_row_data(index, text.as_ref().into());
+                }
+            }
+            return;
+        }
+        let labels = (0..count)
+            .map(|i| label(i).as_ref().into())
+            .collect::<VecModel<_>>();
+        install(ModelRc::new(labels));
     }
 
     /// Push the whole bound state into the real Slint window.
     pub fn sync(&self, window: &AppWindow) {
         window.set_power(self.state.power());
-        Self::push_effect_values(
-            window,
-            &(0..EFFECT_COUNT)
-                .map(|index| self.state.effect(index).unwrap_or(0.0))
-                .collect::<Vec<f32>>(),
+        Self::sync_labels(
+            window.get_effect_names(),
+            EFFECT_COUNT,
+            |i| EFFECT_NAMES[i].into(),
+            |names| window.set_effect_names(names),
         );
-        window.set_effect_names(
-            EFFECT_NAMES
-                .iter()
-                .map(|name| (*name).into())
-                .collect::<Vec<slint::SharedString>>()
-                .as_slice()
-                .into(),
+        Self::push_values(
+            window.get_eq_label_positions(),
+            &EQ_LABEL_POSITIONS,
+            |positions| {
+                window.set_eq_label_positions(positions);
+            },
         );
-        window.set_effect_labels(
-            self.effect_labels()
-                .into_iter()
-                .map(Into::into)
-                .collect::<Vec<slint::SharedString>>()
-                .as_slice()
-                .into(),
+        self.sync_effects(window);
+        window.set_edited(self.edited());
+        self.sync_eq_gains(window);
+        // Preset frequency changes are independent of gain changes.
+        Self::sync_labels(
+            window.get_eq_band_labels(),
+            BAND_COUNT,
+            |i| self.frequency_label(i, false),
+            |labels| window.set_eq_band_labels(labels),
         );
-        window.set_edited(self.state.edited());
-        window.set_power(self.state.power());
-        window.set_eq_gains(
-            (0..BAND_COUNT)
-                .map(|index| self.state.eq_gain(index).unwrap_or(0.0))
-                .collect::<Vec<f32>>()
-                .as_slice()
-                .into(),
+        Self::sync_labels(
+            window.get_eq_labels(),
+            EQ_LABEL_INDICES.len(),
+            |i| self.frequency_label(EQ_LABEL_INDICES[i], true),
+            |labels| window.set_eq_labels(labels),
         );
-        let gains: [f32; BAND_COUNT] =
-            std::array::from_fn(|index| self.state.eq_gain(index).unwrap_or(0.0));
-        // Equalizer.tsx exposes each band as `${formatFrequency(...)} band`
-        // with aria-value-text `${next} decibels`; Slint 1.18's accessible-value
-        // is a string, so the value text rides there.
-        window.set_eq_band_labels(
-            EQ_FREQUENCY_CAPTIONS
-                .iter()
-                .map(|label| (*label).into())
-                .collect::<Vec<slint::SharedString>>()
-                .as_slice()
-                .into(),
-        );
-        window.set_eq_band_value_texts(
-            gains
-                .iter()
-                .map(|gain| {
-                    // JS template `${-0}` renders "0", unlike Rust's "-0".
-                    let gain = if *gain == 0.0 { 0.0 } else { *gain };
-                    format!("{gain} decibels").into()
-                })
-                .collect::<Vec<slint::SharedString>>()
-                .as_slice()
-                .into(),
-        );
-        window.set_eq_curve(
-            eq_curve_commands(&gains, geometry::EQ_VIEW_WIDTH, geometry::EQ_VIEW_HEIGHT).into(),
-        );
-        window.set_eq_curve_fill(
-            eq_curve_fill_commands(&gains, geometry::EQ_VIEW_WIDTH, geometry::EQ_VIEW_HEIGHT)
-                .into(),
-        );
-        window.set_eq_labels(
-            EQ_LABELS
-                .iter()
-                .map(|label| (*label).into())
-                .collect::<Vec<slint::SharedString>>()
-                .as_slice()
-                .into(),
-        );
-        window.set_eq_label_positions(EQ_LABEL_POSITIONS.to_vec().as_slice().into());
-        window.set_eq_readout(self.eq_readout().into());
-        window.set_spectrum_bars(self.spectrum_bars().to_vec().as_slice().into());
+        self.sync_spectrum(window, now_ms());
         let (edge, centre) = self.spectrum_colours();
         window.set_spectrum_edge(argb_to_color(edge));
         window.set_spectrum_centre(argb_to_color(centre));
-        window.set_spectrum_alpha(self.history.alpha(now_ms()));
         window.set_preset_name(self.preset_name().into());
-        window.set_preset_detail(
-            if self
-                .catalog
-                .preset_values
-                .get(self.selected_preset)
-                .and_then(|value| value.as_ref())
-                .is_some_and(|preset| preset.factory)
-            {
-                "Factory preset".into()
-            } else {
-                "Custom preset".into()
-            },
-        );
+        window.set_preset_detail(if self.recovered_preset.is_some() {
+            "Original preset unavailable".into()
+        } else if self.selected_preset.is_none() {
+            "No preset loaded".into()
+        } else if self.selected_fixture().is_some_and(|preset| preset.factory) {
+            "Factory preset".into()
+        } else {
+            "Custom preset".into()
+        });
         window.set_output_name(self.output_name().into());
         window.set_output_detail(self.output_detail().into());
         // Menu models are pushed only when their content or selection
-        // changed: the sync runs on every spectrum tick, and replacing the
-        // model instance resets every open dropdown's repeater rows.
-        let mut preset_cache = self.menu_cache_preset.borrow_mut();
-        if preset_cache.0 != self.catalog.presets || preset_cache.1 != self.selected_preset {
-            window.set_preset_entries(
-                self.menu_entries(&self.catalog.presets, self.selected_preset)
-                    .as_slice()
-                    .into(),
-            );
-            window.set_preset_entry_offsets(
-                Self::menu_offsets(&self.catalog.presets).as_slice().into(),
-            );
-            let (first, last) = Self::menu_enabled_bounds(&self.catalog.presets);
-            window.set_preset_first_enabled(first);
-            window.set_preset_last_enabled(last);
-            window.set_preset_initial_highlight(self.selected_preset as i32);
-            *preset_cache = (self.catalog.presets.clone(), self.selected_preset);
-        }
-        drop(preset_cache);
+        // changed. Replacing the instance resets open dropdown rows.
+        self.sync_preset_menu(window);
         let mut output_cache = self.menu_cache_output.borrow_mut();
-        if output_cache.0 != self.catalog.outputs || output_cache.1 != self.selected_output {
-            window.set_output_entries(
-                self.menu_entries(&self.catalog.outputs, self.selected_output)
-                    .as_slice()
-                    .into(),
-            );
-            window.set_output_entry_offsets(
-                Self::menu_offsets(&self.catalog.outputs).as_slice().into(),
-            );
+        if output_cache.0 != self.catalog.outputs
+            || output_cache.1 != self.selected_output
+            || window.get_output_entries().row_count() != self.catalog.outputs.len()
+        {
+            // A live hotplug can move a row while the menu is open. Preserve
+            // its device and port, never the position now occupied by a neighbor.
+            if self.output_open && window.get_output_open() {
+                let highlighted = usize::try_from(window.get_output_highlight())
+                    .ok()
+                    .and_then(|i| output_cache.0.get(i));
+                let next = highlighted.and_then(|old| {
+                    self.catalog.outputs.iter().position(|row| {
+                        !row.is_group
+                            && !row.disabled
+                            && row.direct_playback == old.direct_playback
+                            && row.output_name == old.output_name
+                            && row.output_port == old.output_port
+                    })
+                });
+                window.set_output_highlight(next.map_or(-1, |i| i as i32));
+            }
+            window.set_output_entries(Self::menu_entries(
+                &self.catalog.outputs,
+                Some(self.selected_output),
+            ));
+            window.set_output_entry_offsets(Self::menu_offsets(&self.catalog.outputs));
             let (first, last) = Self::menu_enabled_bounds(&self.catalog.outputs);
             window.set_output_first_enabled(first);
             window.set_output_last_enabled(last);
@@ -1792,13 +2132,14 @@ impl UiBinding {
         window.set_settings_open(self.settings_open);
         window.set_save_open(self.save_open);
         window.set_save_name(self.save_name.clone().into());
-        window.set_save_valid(self.save_valid());
+        let save_error = self.save_error();
+        window.set_save_valid(save_error.is_none());
         window.set_custom_accent(self.custom_accent);
         window.set_custom_hex_text(self.custom_hex().into());
         window.set_accent_index(self.accent_index());
         window.set_accent_label(self.accent_label().into());
-        window.set_save_error(self.save_error().unwrap_or_default().into());
-        window.set_save_help(if self.save_error().is_some() {
+        window.set_save_error(save_error.unwrap_or_default().into());
+        window.set_save_help(if save_error.is_some() {
             "".into()
         } else {
             "The current effect and EQ values will be saved with this name.".into()
@@ -1825,6 +2166,32 @@ impl UiBinding {
         palette.set_accent(argb_to_color(self.display_accent()));
     }
 
+    /// A hidden native window can miss the release of a held slider and the
+    /// focus loss that stops a text cursor from blinking in the background.
+    pub fn prepare_to_hide(window: &AppWindow) {
+        use slint::platform::WindowEvent;
+
+        let handle = window.window();
+        handle.dispatch_event(WindowEvent::PointerExited);
+        // A hidden window might not draw another frame for hours. Reset the
+        // open dropdown model so Slint releases its repeated items now,
+        // without closing Save, Settings or the host's file picker.
+        let entries = if window.get_preset_open() {
+            Some(window.get_preset_entries())
+        } else if window.get_output_open() {
+            Some(window.get_output_entries())
+        } else {
+            None
+        };
+        if let Some(entries) = entries {
+            window.invoke_menu_dismissed();
+            if let Some(model) = entries.as_any().downcast_ref::<VecModel<MenuEntry>>() {
+                model.set_vec(Vec::new());
+            }
+        }
+        handle.dispatch_event(WindowEvent::WindowActiveChanged(false));
+    }
+
     /// Install every real callback of the window, then sync once.
     pub fn install(window: &AppWindow) -> Rc<RefCell<Self>> {
         Self::attach(window, Rc::new(RefCell::new(Self::new())))
@@ -1833,6 +2200,10 @@ impl UiBinding {
     /// Attach the actual window to the same state the background engine restored.
     pub fn attach(window: &AppWindow, binding: Rc<RefCell<Self>>) -> Rc<RefCell<Self>> {
         register_ui_fonts();
+        // A new window has no menu models, even when the same background
+        // binding already synced a previous (possibly failed) window.
+        binding.borrow().synced_preset.set(None);
+        binding.borrow().menu_cache_output.take();
         macro_rules! wire {
             ($setter:ident, $body:expr) => {{
                 let cell = Rc::clone(&binding);
@@ -1892,9 +2263,7 @@ impl UiBinding {
             window.on_minimize_clicked(move || {
                 if let Some(window) = weak.upgrade() {
                     cell.borrow_mut().clear_spectrum();
-                    window.window().with_winit_window(|native| {
-                        native.set_minimized(true);
-                    });
+                    window.window().set_minimized(true);
                 }
             });
         }
@@ -1913,6 +2282,7 @@ impl UiBinding {
             let cell = Rc::clone(&binding);
             window.on_close_clicked(move || {
                 if let Some(window) = weak.upgrade() {
+                    Self::prepare_to_hide(&window);
                     cell.borrow_mut().clear_spectrum();
                     let _ = window.hide();
                 }
@@ -1946,9 +2316,8 @@ impl UiBinding {
             let weak = window.as_weak();
             window.on_effect_changed(move |index, value| {
                 if let Some(window) = weak.upgrade() {
-                    let mut state = cell.borrow_mut();
-                    state.set_effect(index.max(0) as usize, value);
-                    state.sync(&window);
+                    cell.borrow_mut()
+                        .edit_effect_control(&window, index as usize, |_| value);
                 }
             });
         }
@@ -1957,12 +2326,8 @@ impl UiBinding {
             let weak = window.as_weak();
             window.on_eq_band_stepped(move |index, delta| {
                 if let Some(window) = weak.upgrade() {
-                    let mut state = cell.borrow_mut();
-                    let index = index.max(0) as usize;
-                    if let Some(current) = state.state().eq_gain(index) {
-                        state.set_eq_gain(index, current + delta as f32);
-                    }
-                    state.sync(&window);
+                    cell.borrow_mut()
+                        .edit_eq_control(&window, index as usize, |current| current + delta as f32);
                 }
             });
         }
@@ -1971,12 +2336,10 @@ impl UiBinding {
             let weak = window.as_weak();
             window.on_effect_stepped(move |index, delta| {
                 if let Some(window) = weak.upgrade() {
-                    let mut state = cell.borrow_mut();
-                    let index = index.max(0) as usize;
-                    if let Some(current) = state.state().effect(index) {
-                        state.set_effect(index, current + delta as f32);
-                    }
-                    state.sync(&window);
+                    cell.borrow_mut()
+                        .edit_effect_control(&window, index as usize, |current| {
+                            current + delta as f32
+                        });
                 }
             });
         }
@@ -1986,19 +2349,25 @@ impl UiBinding {
             window.on_eq_band_hovered(move |index| {
                 if let Some(window) = weak.upgrade() {
                     let mut state = cell.borrow_mut();
-                    state.set_active_eq_band(Some(index.max(0) as usize));
-                    state.sync(&window);
+                    let index = index as usize;
+                    if index < BAND_COUNT && state.active_eq_band() != Some(index) {
+                        state.set_active_eq_band(Some(index));
+                        window.set_eq_readout(state.eq_readout().into());
+                    }
                 }
             });
         }
         {
             let cell = Rc::clone(&binding);
             let weak = window.as_weak();
-            window.on_eq_band_blurred(move |_index| {
+            window.on_eq_band_blurred(move |index| {
                 if let Some(window) = weak.upgrade() {
                     let mut state = cell.borrow_mut();
-                    state.set_active_eq_band(None);
-                    state.sync(&window);
+                    // The next cell may have claimed the readout before this exit.
+                    if state.active_eq_band() == Some(index as usize) {
+                        state.set_active_eq_band(None);
+                        window.set_eq_readout(Default::default());
+                    }
                 }
             });
         }
@@ -2007,9 +2376,8 @@ impl UiBinding {
             let weak = window.as_weak();
             window.on_eq_band_changed(move |index, gain| {
                 if let Some(window) = weak.upgrade() {
-                    let mut state = cell.borrow_mut();
-                    state.set_eq_gain(index.max(0) as usize, gain);
-                    state.sync(&window);
+                    cell.borrow_mut()
+                        .edit_eq_control(&window, index as usize, |_| gain);
                 }
             });
         }
@@ -2044,7 +2412,12 @@ impl UiBinding {
                     state.set_first_listen_hinted(true);
                     // Opt-in routing takes the exact Output -> Automatic path,
                     // so the card can never route anything the menu would not.
-                    state.choose_output(1);
+                    let automatic = state.output_rows().iter().position(|row| {
+                        !row.is_group && !row.direct_playback && row.output_name.is_empty()
+                    });
+                    if automatic.is_some_and(|i| state.choose_output(i)) && !state.power() {
+                        state.toggle_power();
+                    }
                     state.sync(&window);
                     window.set_first_listen_hint(false);
                 }
@@ -2120,8 +2493,8 @@ impl UiBinding {
             let weak = window.as_weak();
             let timer = slint::Timer::default();
             timer.start(
-                slint::TimerMode::Repeated,
-                std::time::Duration::from_millis(TOAST_CHECK_INTERVAL_MS),
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(TOAST_DURATION_MS),
                 move || {
                     let Some(window) = weak.upgrade() else {
                         return;
@@ -2129,11 +2502,15 @@ impl UiBinding {
                     let Some(cell) = cell.upgrade() else {
                         return;
                     };
-                    if cell.borrow_mut().expire_toast(now_ms()) {
-                        cell.borrow().sync(&window);
-                    }
+                    cell.borrow_mut().clear_toast();
+                    cell.borrow().sync(&window);
                 },
             );
+            // A startup error can already be waiting when a login first
+            // opens its UI. Otherwise stay asleep until the first message.
+            if binding.borrow().toast.is_none() {
+                timer.stop();
+            }
             *binding.borrow().toast_timer.borrow_mut() = Some(Rc::new(timer));
         }
 
@@ -2142,27 +2519,41 @@ impl UiBinding {
     }
 }
 
-/// Monotonic milliseconds for the preview clock.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+/// Rebuild the session on the engine's current band centres. Interpolate
+/// linearly in dB per octave, keeping exact matches and endpoint gains.
+fn interpolate_gain(curve: &[(f32, f32)], hz: f32) -> f32 {
+    let upper = curve.partition_point(|&(freq, _)| freq < hz);
+    if upper == curve.len() {
+        return curve[upper - 1].1;
+    }
+    let (hi, high_gain) = curve[upper];
+    if upper == 0 || hi == hz {
+        return high_gain;
+    }
+    let (lo, low_gain) = curve[upper - 1];
+    let octaves = |freq| (f64::from(freq) / f64::from(lo)).log2();
+    let fraction = octaves(hz) / octaves(hi);
+    (f64::from(low_gain) + (f64::from(high_gain) - f64::from(low_gain)) * fraction) as f32
+}
+
+/// One monotonic time base for live meter frames, full UI syncs and toasts.
+pub fn now_ms() -> u64 {
+    use std::time::Instant;
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64
 }
 
 /// Equal-index positions and dB->y mapping from `Equalizer.tsx`:
 /// x = (index + 0.5) / 31 * 1000, y = TOP + (12 - gain) / 24 * (BOTTOM - TOP).
-fn eq_points(gains: &[f32; BAND_COUNT], width: f32) -> Vec<(f64, f64)> {
+fn eq_points(gains: &[f32; BAND_COUNT], width: f32) -> [(f64, f64); BAND_COUNT] {
     let top = f64::from(geometry::EQ_PLOT_TOP);
     let bottom = f64::from(geometry::EQ_PLOT_BOTTOM);
-    (0..BAND_COUNT)
-        .map(|index| {
-            let x = (index as f64 + 0.5) / BAND_COUNT as f64 * f64::from(width);
-            let gain = f64::from(gains[index].clamp(-12.0, 12.0));
-            let y = top + (12.0 - gain) / 24.0 * (bottom - top);
-            (x, y)
-        })
-        .collect()
+    std::array::from_fn(|index| {
+        let x = (index as f64 + 0.5) / BAND_COUNT as f64 * f64::from(width);
+        let gain = f64::from(gains[index].clamp(-12.0, 12.0));
+        let y = top + (12.0 - gain) / 24.0 * (bottom - top);
+        (x, y)
+    })
 }
 
 /// Use the playground's cubic handles (`site/src/lib/curve.ts`, called by
@@ -2175,13 +2566,15 @@ fn eq_path(gains: &[f32; BAND_COUNT], width: f32) -> String {
 
     // Six decimals keep serialized control points continuous well below a
     // pixel. Both stroke and fill reuse this path.
-    let mut path = format!("M {:.6} {:.6}", points[0].0, points[0].1);
+    let mut path = String::with_capacity(72 * BAND_COUNT);
+    let _ = write!(path, "M {:.6} {:.6}", points[0].0, points[0].1);
     for index in 0..points.len() - 1 {
         let current = points[index];
         let next = points[index + 1];
         let previous = points[index.saturating_sub(1)];
         let after = points.get(index + 2).unwrap_or(&next);
-        path.push_str(&format!(
+        let _ = write!(
+            path,
             " C {:.6} {:.6}, {:.6} {:.6}, {:.6} {:.6}",
             current.0 + (next.0 - previous.0) / 6.0 * PLAYGROUND_TENSION,
             current.1 + (next.1 - previous.1) / 6.0 * PLAYGROUND_TENSION,
@@ -2189,7 +2582,7 @@ fn eq_path(gains: &[f32; BAND_COUNT], width: f32) -> String {
             next.1 - (after.1 - current.1) / 6.0 * PLAYGROUND_TENSION,
             next.0,
             next.1
-        ));
+        );
     }
     path
 }
@@ -2201,14 +2594,13 @@ pub fn eq_curve_commands(gains: &[f32; BAND_COUNT], width: f32, _height: f32) ->
 
 /// The same trace closed down to the plot bottom at both plot edges.
 pub fn eq_curve_fill_commands(gains: &[f32; BAND_COUNT], width: f32, _height: f32) -> String {
+    close_eq_path(eq_path(gains, width), width)
+}
+
+fn close_eq_path(mut path: String, width: f32) -> String {
     let bottom = geometry::EQ_PLOT_BOTTOM;
-    format!(
-        "{} L {:.2} {:.2} L 0.00 {:.2} Z",
-        eq_path(gains, width),
-        width,
-        bottom,
-        bottom
-    )
+    let _ = write!(path, " L {width:.2} {bottom:.2} L 0.00 {bottom:.2} Z");
+    path
 }
 
 /// ARGB word -> Slint colour.

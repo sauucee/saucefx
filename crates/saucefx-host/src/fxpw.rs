@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_void};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Linux `wchar_t` is 32-bit UTF-32. fxpw is a Linux-only bridge, so the
 /// type is defined here instead of pulling in libc.
@@ -66,7 +66,7 @@ pub fn listable_outputs(entries: &[OutputEntry]) -> Vec<OutputEntry> {
     entries
         .iter()
         .filter(|entry| entry.available)
-        .filter(|entry| !entry.device.starts_with("auto_null"))
+        .filter(|entry| entry.device != "auto_null" && !entry.device.starts_with("auto_null."))
         .cloned()
         .collect()
 }
@@ -149,11 +149,14 @@ unsafe extern "C" {
     ) -> c_int;
     fn fxpw_set_output(handle: *mut c_void, name: *const c_char, port: *const c_char) -> c_int;
     fn fxpw_route_default(handle: *mut c_void, on: c_int) -> c_int;
+    fn fxpw_output_pending(handle: *mut c_void) -> c_int;
     fn fxpw_is_routed_default(handle: *mut c_void) -> c_int;
     fn fxpw_is_connected(handle: *mut c_void) -> c_int;
+    fn fxpw_take_outputs_changed(handle: *mut c_void) -> c_int;
     fn fxpw_get_outputs(handle: *mut c_void, outputs: *mut FxpwOutputRaw, capacity: usize)
     -> usize;
     fn fxpw_get_output_state(handle: *mut c_void, state: *mut FxpwOutputStateRaw);
+    fn fxpw_spectrum_active(handle: *mut c_void) -> c_int;
     fn fxpw_get_spectrum(handle: *mut c_void, bands: *mut f32, count: c_int);
     fn fxpw_get_stats(
         handle: *mut c_void,
@@ -189,9 +192,12 @@ fn narrow(raw: &[c_char]) -> String {
 /// the binding's Engine sink; every caller stays on the main thread.
 pub struct FxpwEngine {
     handle: *mut c_void,
-    /// The engine's fixed EQ band frequencies, read once at startup and
-    /// reused for every gain push.
+    /// Active band centres can change when a preset is loaded.
     band_freqs: Vec<f32>,
+    /// The bridge accepted the last request but needs to retry it after an outage.
+    output_pending: bool,
+    /// Delay feedback until Pulse has had time to confirm a submitted change.
+    check_output_after: Option<Instant>,
 }
 
 /// Cancel hook for `fxpw_start_cancellable`: true while the desktop Quit
@@ -261,12 +267,18 @@ impl FxpwEngine {
         let mut engine = Self {
             handle,
             band_freqs: Vec::new(),
+            output_pending: false,
+            check_output_after: None,
         };
-        let bands = unsafe { fxpw_get_num_eq_bands(handle) };
-        engine.band_freqs = (0..bands)
-            .map(|band| unsafe { fxpw_get_eq_band_freq(handle, band) })
-            .collect();
+        engine.refresh_band_freqs();
         Ok(Rc::new(RefCell::new(engine)))
+    }
+
+    fn refresh_band_freqs(&mut self) {
+        let bands = unsafe { fxpw_get_num_eq_bands(self.handle) };
+        self.band_freqs = (0..bands)
+            .map(|band| unsafe { fxpw_get_eq_band_freq(self.handle, band) })
+            .collect();
     }
 
     /// Clean shutdown; joining the worker and unloading the sink module.
@@ -277,6 +289,11 @@ impl FxpwEngine {
         }
     }
 
+    /// Check for playback without requesting samples or restarting the analyzer.
+    pub fn spectrum_active(&self) -> bool {
+        !self.handle.is_null() && unsafe { fxpw_spectrum_active(self.handle) != 0 }
+    }
+
     /// Linear spectrum magnitudes for the view's ten bands.
     pub fn spectrum(&self) -> [f32; SPECTRUM_BANDS] {
         let mut bands = [0.0; SPECTRUM_BANDS];
@@ -284,6 +301,22 @@ impl FxpwEngine {
             unsafe { fxpw_get_spectrum(self.handle, bands.as_mut_ptr(), SPECTRUM_BANDS as c_int) };
         }
         bands
+    }
+
+    /// Notify once if the latest request still has no confirmation. An
+    /// immediate rejection at submission was already reported by the binding.
+    pub fn output_delayed(&mut self) -> bool {
+        if self.handle.is_null() || self.check_output_after.is_none_or(|at| Instant::now() < at) {
+            return false;
+        }
+        self.check_output_after = None;
+        unsafe { fxpw_output_pending(self.handle) != 0 }
+    }
+
+    /// Only the menu consumes the change flag. Take it before reading the
+    /// snapshot so a hotplug mid-read still schedules the next refresh.
+    pub fn take_outputs_changed(&self) -> bool {
+        !self.handle.is_null() && unsafe { fxpw_take_outputs_changed(self.handle) != 0 }
     }
 
     /// Physical outputs currently visible to the engine.
@@ -360,7 +393,7 @@ impl FxpwEngine {
         saved == 0
     }
 
-    /// The engine's fixed EQ band frequencies (one per band, hertz).
+    /// The current EQ band frequencies (one per band, hertz).
     pub fn band_freqs(&self) -> &[f32] {
         &self.band_freqs
     }
@@ -481,8 +514,7 @@ mod tests {
 
     #[test]
     fn engine_start_retry_aborts_when_the_wait_says_to() {
-        // The headless login wait aborts the budget when a deliberate Open
-        // arrives: the user asked to see the window, not for more retries.
+        // Quit interrupts the delay without another startup attempt.
         let attempts = std::cell::Cell::new(0u32);
         let started = start_with_retry(
             || {
@@ -515,7 +547,9 @@ mod tests {
         let entries = vec![
             output_entry("alsa_output.pci-1.analog-stereo", "Built-in Audio", true),
             output_entry("alsa_output.pci-1.hdmi-stereo", "HDMI Audio", false),
+            output_entry("auto_null", "Dummy Output", true),
             output_entry("auto_null.2", "Dummy Output", true),
+            output_entry("auto_null_custom", "User-defined output", true),
             output_entry("bluez_output.a1_b2_c3", "Headphones", true),
         ];
         let listed = listable_outputs(&entries);
@@ -533,7 +567,11 @@ mod tests {
             "an unplugged port is not listed: {devices:?}"
         );
         assert!(
-            !devices.contains(&"auto_null.2"),
+            devices.contains(&"auto_null_custom"),
+            "a similarly named user sink must be selectable"
+        );
+        assert!(
+            !devices.contains(&"auto_null.2") && !devices.contains(&"auto_null"),
             "PipeWire fallback sinks are not listed: {devices:?}"
         );
     }
@@ -614,6 +652,14 @@ mod tests {
         );
     }
 
+    fn wait_for_default(expected: &str) {
+        let (seen, _) = retry_on_failure(Duration::from_secs(8), || {
+            let name = pactl(&["get-default-sink"]);
+            if name == expected { Ok(()) } else { Err(name) }
+        });
+        assert_eq!(seen, Ok(()), "default did not settle on {expected}");
+    }
+
     struct TestSink(String);
 
     impl TestSink {
@@ -661,16 +707,13 @@ mod tests {
         binding.set_engine(Rc::clone(&engine) as Rc<RefCell<dyn Engine>>);
         binding.restore_output("RestoreSavedOutput", "", false);
         let restored = engine.borrow().output_state();
-        let default_output = pactl(&["get-default-sink"]);
+        wait_for_default("RestoreSavedOutput");
         engine.borrow_mut().stop();
         assert_eq!(
             restored,
             ("RestoreSavedOutput".to_string(), String::new(), false)
         );
-        assert_eq!(
-            default_output, "RestoreSavedOutput",
-            "direct playback must restore the saved physical device"
-        );
+        wait_for_default("RestoreSavedOutput");
     }
 
     #[test]
@@ -680,8 +723,8 @@ mod tests {
         let _saved = TestSink::create("RestartPhysicalOutput", "3000");
         let engine = FxpwEngine::start().expect("start engine");
         // Route the default through SauceFX (the same call the UI makes).
-        engine.borrow_mut().apply_output("", "");
-        assert_eq!(pactl(&["get-default-sink"]), "SauceFX");
+        assert!(engine.borrow_mut().apply_output("", "", true));
+        wait_for_default("SauceFX");
 
         // Restart only the pulse server (helper written by the harness).
         let restart = std::env::var("SAUCEFX_TEST_RESTART_PULSE")
@@ -754,40 +797,43 @@ impl Engine for FxpwEngine {
         }
     }
 
-    fn apply_eq_gain(&mut self, index: usize, gain: f32) {
-        if !self.handle.is_null() {
-            let freq = self.band_freqs.get(index).copied().unwrap_or(0.0);
-            unsafe { fxpw_set_eq_band(self.handle, index as c_int, freq, gain) };
+    fn apply_eq_band(&mut self, index: usize, hz: f32, gain: f32) {
+        if !self.handle.is_null()
+            && let Some(freq) = self.band_freqs.get_mut(index)
+        {
+            unsafe { fxpw_set_eq_band(self.handle, index as c_int, hz, gain) };
+            *freq = hz;
         }
     }
 
-    fn set_output_preference(&mut self, name: &str, port: &str) {
+    fn set_output_preference(&mut self, name: &str, port: &str) -> bool {
         if self.handle.is_null() {
-            return;
+            return false;
         }
-        let name = CString::new(name).unwrap_or_default();
-        let port = CString::new(port).unwrap_or_default();
-        let (name, port) = if name.as_bytes().is_empty() {
-            (std::ptr::null(), std::ptr::null())
-        } else {
-            (name.as_ptr(), port.as_ptr())
+        let (Ok(name), Ok(port)) = (CString::new(name), CString::new(port)) else {
+            return false;
         };
-        unsafe { fxpw_set_output(self.handle, name, port) };
+        unsafe { fxpw_set_output(self.handle, name.as_ptr(), port.as_ptr()) == 0 }
     }
 
-    fn apply_output(&mut self, name: &str, port: &str) {
-        if self.handle.is_null() {
-            return;
+    fn apply_output(&mut self, name: &str, port: &str, routed: bool) -> bool {
+        if self.handle.is_null() || (routed && !self.set_output_preference(name, port)) {
+            return false;
         }
-        // Main.cpp webSetOutput: "direct" unroutes the system default;
-        // automatic (empty) clears the preferred device; otherwise select
-        // the device and route the default through the sink.
-        if name == "direct" {
-            unsafe { fxpw_route_default(self.handle, 0) };
-            return;
-        }
-        self.set_output_preference(name, port);
-        unsafe { fxpw_route_default(self.handle, 1) };
+        // Direct keeps the remembered physical output. Once the preference is
+        // accepted the worker retries a failed default switch on reconnect.
+        self.output_pending = unsafe { fxpw_route_default(self.handle, routed as c_int) != 0 };
+        self.check_output_after =
+            (!self.output_pending).then(|| Instant::now() + Duration::from_millis(750));
+        true
+    }
+
+    fn output_pending(&self) -> bool {
+        self.output_pending
+    }
+
+    fn band_freqs(&self) -> &[f32] {
+        &self.band_freqs
     }
 
     fn load_preset(&mut self, path: &str) -> Option<([f32; EFFECT_COUNT], [f32; BAND_COUNT])> {
@@ -798,6 +844,7 @@ impl Engine for FxpwEngine {
         if unsafe { fxpw_load_preset(self.handle, wide.as_ptr()) } != 0 {
             return None;
         }
+        self.refresh_band_freqs();
         let mut effects = [0.0; EFFECT_COUNT];
         for (index, value) in effects.iter_mut().enumerate() {
             *value = unsafe { fxpw_get_effect_value(self.handle, index as c_int) };

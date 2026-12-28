@@ -90,6 +90,10 @@ const ROLE_LESS: &[(&str, &str, usize)] = &[
     ("app-window.slint", "save-backdrop", 1),
     ("app-window.slint", "hint-decline-ta", 1),
     ("app-window.slint", "hint-accept-ta", 1),
+    // Compact wheel input mirrors the two labeled pan sliders.
+    ("app-window.slint", "wheel-pan", 1),
+    // Keyboard trap for the labeled Retry/Quit pointer controls.
+    ("app-window.slint", "boot-keys", 1),
     // Pointer mirror of the annotated effect-row slider.
     ("effects.slint", "touch", 1),
     // Pointer mirrors of the annotated reset / band FocusScopes.

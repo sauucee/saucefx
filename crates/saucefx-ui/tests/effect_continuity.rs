@@ -7,8 +7,10 @@
 //! pin the identity that makes real drag/key/reset gestures survive, without
 //! freezing the values themselves.
 
+mod support;
+
 use saucefx_ui::AppWindow;
-use saucefx_ui::binding::{EditOutcome, UiBinding};
+use saucefx_ui::binding::{EditOutcome, UiBinding, eq_curve_commands, eq_curve_fill_commands};
 use slint::ComponentHandle;
 use slint::Model;
 
@@ -27,6 +29,25 @@ fn scenario_model_identity() {
 
     let installed = window.get_effect_values();
     assert_eq!(installed.row_count(), 5, "five effect rows");
+
+    // Audio frames must not rebuild the sliders, text labels or spectrum
+    // repeaters. Only the bar heights and their highlight may change.
+    let spectrum = window.get_spectrum_bars();
+    let eq = window.get_eq_gains();
+    let labels = window.get_effect_labels();
+    binding.borrow_mut().push_spectrum(&[0.45; 10], 100);
+    binding.borrow().sync_spectrum(&window, 100);
+    assert_eq!(window.get_spectrum_bars(), spectrum);
+    assert_eq!(spectrum.row_data(5), Some(0.45));
+    assert_eq!(window.get_eq_gains(), eq);
+    assert_eq!(window.get_effect_labels(), labels);
+    assert_eq!(window.get_spectrum_alpha(), 1.0);
+    binding.borrow_mut().clear_spectrum();
+    binding.borrow().sync_spectrum(&window, 2000);
+    assert_eq!(spectrum.row_data(5), Some(0.0));
+    assert_eq!(window.get_spectrum_alpha(), 0.78);
+    sync(&binding, &window);
+    assert_eq!(window.get_spectrum_bars(), spectrum);
 
     // 1. A sync that changes nothing must not replace the model instance.
     sync(&binding, &window);
@@ -113,6 +134,109 @@ fn scenario_model_identity() {
     );
     assert_eq!(first.get_effect_values(), first_model);
     assert_eq!(second.get_effect_values(), second_model);
+}
+
+fn scenario_control_models() {
+    use saucefx_core::session::{PresetSession, SESSION_MAX_BANDS};
+    use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT, EQ_FREQUENCIES};
+    use saucefx_ui::binding::{EFFECT_NAMES, EQ_LABEL_INDICES};
+
+    let first = AppWindow::new().unwrap();
+    let binding = UiBinding::install(&first);
+    let effects = first.get_effect_labels();
+    let names = first.get_effect_names();
+    let gains = first.get_eq_gains();
+    let texts = first.get_eq_band_value_texts();
+    let frequencies = first.get_eq_band_labels();
+    let captions = first.get_eq_labels();
+    let positions = first.get_eq_label_positions();
+    let curve = first.get_eq_curve();
+    for (i, band) in EQ_LABEL_INDICES.into_iter().enumerate() {
+        assert_eq!(
+            positions.row_data(i),
+            Some((band as f32 + 0.5) / BAND_COUNT as f32)
+        );
+    }
+    for (i, name) in EFFECT_NAMES.into_iter().enumerate() {
+        assert_eq!(names.row_data(i).unwrap(), name);
+    }
+    assert!(!curve.is_empty());
+    assert_eq!(first.invoke_eq_band_label(7), "100 Hz band");
+
+    first.invoke_effect_changed(2, 9.0);
+    assert!(first.get_edited());
+    assert_eq!(effects.row_data(2).unwrap(), "9");
+    assert_eq!(first.get_eq_curve(), curve);
+    first.invoke_eq_band_hovered(7);
+    first.invoke_eq_band_changed(7, 3.0);
+    assert_eq!(gains.row_data(7), Some(3.0));
+    assert_eq!(texts.row_data(7).unwrap(), "3 decibels");
+    assert_eq!(first.invoke_eq_band_value_text(7), "3 decibels");
+    assert_eq!(first.get_eq_readout(), "100 Hz · +3 dB");
+    let edited = binding.borrow().eq_gains();
+    assert_eq!(
+        first.get_eq_curve(),
+        eq_curve_commands(&edited, 1000.0, 200.0)
+    );
+    assert_eq!(
+        first.get_eq_curve_fill(),
+        eq_curve_fill_commands(&edited, 1000.0, 200.0)
+    );
+    first.invoke_effect_reset(2);
+    first.invoke_eq_band_reset(7);
+    assert!(!first.get_edited());
+    assert_eq!(first.get_eq_curve(), curve);
+
+    // Frequency-only restores must refresh both axis and accessible labels,
+    // even with an unchanged curve and a pointer already over this band.
+    let mut session = PresetSession {
+        preset_path: "/missing/Custom.fac".into(),
+        factory_preset: None,
+        power: true,
+        effects: [0.0; EFFECT_COUNT],
+        eq_bands: BAND_COUNT,
+        eq_freqs: [0.0; SESSION_MAX_BANDS],
+        eq_gains: [0.0; SESSION_MAX_BANDS],
+    };
+    session.eq_freqs[..BAND_COUNT].copy_from_slice(&EQ_FREQUENCIES);
+    session.eq_freqs[7] = 117.375;
+    assert!(binding.borrow_mut().restore_session(&session));
+    sync(&binding, &first);
+    assert_eq!(frequencies.row_data(7).unwrap(), "117.375 Hz");
+    assert_eq!(captions.row_data(2).unwrap(), "117.4");
+    assert_eq!(first.get_eq_readout(), "117.375 Hz · 0 dB");
+    assert_eq!(first.get_eq_curve(), curve);
+
+    session.effects[2] = 7.25;
+    session.eq_gains[7] = -2.375;
+    session.eq_gains[8] = -0.0;
+    assert!(binding.borrow_mut().restore_session(&session));
+    sync(&binding, &first);
+    assert_eq!(effects.row_data(2).unwrap(), "7.2");
+    assert_eq!(texts.row_data(7).unwrap(), "-2.375 decibels");
+    assert_eq!(texts.row_data(8).unwrap(), "0 decibels");
+    assert_eq!(first.get_eq_readout(), "117.375 Hz · -2.4 dB");
+    assert_eq!(first.get_effect_names(), names);
+    assert_eq!(first.get_effect_labels(), effects);
+    assert_eq!(first.get_eq_gains(), gains);
+    assert_eq!(first.get_eq_band_value_texts(), texts);
+    assert_eq!(first.get_eq_band_labels(), frequencies);
+    assert_eq!(first.get_eq_labels(), captions);
+    assert_eq!(first.get_eq_label_positions(), positions);
+
+    // Reattaching restored state initializes a complete, independent view.
+    let second = AppWindow::new().unwrap();
+    UiBinding::attach(&second, binding.clone());
+    assert_ne!(second.get_eq_gains(), gains);
+    assert_ne!(second.get_effect_labels(), effects);
+    assert_eq!(second.get_eq_curve(), first.get_eq_curve());
+    assert_eq!(second.invoke_eq_band_label(7), "117.375 Hz band");
+    assert_eq!(second.invoke_eq_band_value_text(7), "-2.375 decibels");
+    second.invoke_eq_band_changed(7, 5.0);
+    assert_eq!(gains.row_data(7), Some(-2.375));
+    sync(&binding, &first);
+    assert_eq!(gains.row_data(7), Some(5.0));
+    assert_eq!(first.get_eq_curve(), second.get_eq_curve());
 }
 
 // --- real bound-window gestures -------------------------------------------
@@ -338,6 +462,8 @@ fn scenario_gestures() {
 // above is relaxed by this: each scenario is the whole test it used to be.
 #[test]
 fn effects_continuity_scenarios() {
+    support::use_offscreen_if_headless();
     scenario_model_identity();
+    scenario_control_models();
     scenario_gestures();
 }
