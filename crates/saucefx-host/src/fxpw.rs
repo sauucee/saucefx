@@ -22,7 +22,6 @@ const SPECTRUM_BANDS: usize = 10;
 const OUTPUT_NAME_LEN: usize = 512;
 const OUTPUT_PORT_LEN: usize = 256;
 const START_ERROR_LEN: usize = 512;
-const PRESET_NAME_LEN: usize = 256;
 
 /// Engine-start retry budget: at login the session audio stack (PipeWire,
 /// pipewire-pulse) can lag the app by seconds, and the bridge's sink wait
@@ -136,12 +135,6 @@ unsafe extern "C" {
     fn fxpw_get_eq_band_freq(handle: *mut c_void, band: c_int) -> f32;
     fn fxpw_get_eq_band_boostcut(handle: *mut c_void, band: c_int) -> f32;
     fn fxpw_set_eq_band(handle: *mut c_void, band: c_int, freq: f32, gain: f32);
-    fn fxpw_preset_name(
-        handle: *mut c_void,
-        path: *const c_wchar_t,
-        out: *mut c_char,
-        outsz: usize,
-    ) -> c_int;
     fn fxpw_save_preset(
         handle: *mut c_void,
         name: *const c_wchar_t,
@@ -355,31 +348,6 @@ impl FxpwEngine {
             narrow(&state.preferred_port),
             state.routed != 0,
         )
-    }
-
-    /// Display name from a .fac file, for the preset list.
-    pub fn preset_display_name(&self, path: &Path) -> Option<String> {
-        if self.handle.is_null() {
-            return None;
-        }
-        let wide = wide(&path.to_string_lossy());
-        let mut buffer = vec![0 as c_char; PRESET_NAME_LEN];
-        let ok = unsafe {
-            fxpw_preset_name(
-                self.handle,
-                wide.as_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-            )
-        } == 0;
-        if !ok {
-            return None;
-        }
-        let name = unsafe { CStr::from_ptr(buffer.as_ptr()) }
-            .to_string_lossy()
-            .trim()
-            .to_string();
-        if name.is_empty() { None } else { Some(name) }
     }
 
     /// Write the live engine state as `<name>.fac` into `dir`.

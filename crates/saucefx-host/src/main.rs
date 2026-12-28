@@ -6,6 +6,7 @@ mod autostart;
 mod fxpw;
 mod paths;
 mod picker;
+mod portal_picker;
 mod presets;
 mod single_instance;
 mod updater;
@@ -400,20 +401,6 @@ fn main() {
         .map(|text| parse_settings(&text))
         .unwrap_or_default();
 
-    if std::process::Command::new("pactl")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        let message = "SauceFX needs pactl to connect to audio. Install your distribution’s PulseAudio command-line tools (pulseaudio-utils on Debian or Fedora).";
-        eprintln!("saucefx: {message}");
-        if !auto_start_launch {
-            let _ = picker::message(message);
-        }
-        std::process::exit(1);
-    }
-
-    // The pipeline must exist before the catalog can read preset names.
     // At login the session audio stack can lag the app by seconds, so the
     // start is retried within a budget instead of leaving a windowless
     // process behind (the boot failure reported while testing 0.3.3). A
@@ -599,8 +586,7 @@ fn run_ui(
         }
         binding.set_autostart(settings.autostart);
         binding.set_first_listen_hinted(settings.first_listen_hinted);
-        let scanned = presets::scan(&factory_dir, &user_preset_dir());
-        let fixtures = presets::fixtures(&engine.borrow(), &scanned);
+        let fixtures = presets::scan(&factory_dir, &user_preset_dir());
         // The scan keeps the factory flag per file; the catalog groups by it,
         // so user presets land under CUSTOM instead of FACTORY.
         let outputs = output_rows(engine.borrow().outputs());
@@ -782,6 +768,7 @@ fn run_ui(
             }
         });
     }
+    let dialog = Rc::new(RefCell::new(picker::Dialog::default()));
     let update_timer = Timer::default();
     {
         let updates = Rc::clone(&updates);
@@ -793,6 +780,7 @@ fn run_ui(
         let lock = Rc::clone(&lock);
         let pending_ack = Rc::clone(&pending_ack);
         let handshake = Rc::clone(&handshake);
+        let dialog = Rc::clone(&dialog);
         update_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
             // Restart handshake (issue #41): once a replacement was
             // spawned, this window is the activation token's origin
@@ -822,6 +810,7 @@ fn run_ui(
                         }
                     }
                     Some(updater::Event::RestartLaunched) => {
+                        dialog.borrow_mut().cancel();
                         save_state(
                             &binding,
                             &engine.borrow(),
@@ -866,7 +855,9 @@ fn run_ui(
         let factory_dir = factory_dir.clone();
         let last_written = Rc::new(RefCell::new((String::new(), String::new())));
         let quit_last = Rc::clone(&last_written);
+        let dialog = Rc::clone(&dialog);
         window.on_quit_clicked(move || {
+            dialog.borrow_mut().cancel();
             save_state(&binding, &engine.borrow(), &state, &factory_dir, &quit_last);
             engine.borrow_mut().stop();
             let _ = slint::quit_event_loop();
@@ -883,6 +874,7 @@ fn run_ui(
         .window()
         .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
 
+    let last_written = Rc::new(RefCell::new((String::new(), String::new())));
     // Save dialog -> confirm: the engine writes the live state as
     // <name>.fac into the user preset directory (sanitized, never
     // overwriting an existing file or display name), the library is
@@ -893,44 +885,39 @@ fn run_ui(
         let engine = Rc::clone(&engine);
         let factory_dir = factory_dir.clone();
         let state = state.clone();
-        let last_written = Rc::new(RefCell::new((String::new(), String::new())));
+        let last_written = Rc::clone(&last_written);
+        let weak = window.as_weak();
         window.on_save_confirmed(move || {
-            let raw = binding.borrow().save_name().to_string();
-            let name = presets::sanitized_preset_name(&raw);
-            if name.is_empty() {
-                binding
-                    .borrow_mut()
-                    .show_toast("Enter a valid preset name.");
+            let Some(window) = weak.upgrade() else {
                 return;
-            }
-            let labels = binding.borrow().preset_labels();
-            let unique = presets::unique_custom_preset_name(&name, &user_preset_dir(), &labels);
-            if std::fs::create_dir_all(user_preset_dir()).is_err() {
-                binding
-                    .borrow_mut()
-                    .show_toast("Could not create the preset folder.");
-                return;
-            }
-            if !engine.borrow().save_preset(&unique, &user_preset_dir()) {
-                binding
-                    .borrow_mut()
-                    .show_toast(&format!("Could not save preset \"{unique}\"."));
-                return;
-            }
-            let target = user_preset_dir().join(format!("{unique}.fac"));
-            let written =
-                target.is_file() && std::fs::metadata(&target).is_ok_and(|meta| meta.len() > 0);
-            if !written {
-                binding
-                    .borrow_mut()
-                    .show_toast(&format!("Could not save preset \"{unique}\"."));
-                return;
-            }
-            let scanned = presets::scan(&factory_dir, &user_preset_dir());
-            let factory = presets::fixtures(&engine.borrow(), &scanned);
+            };
+            let save = || -> Result<(String, PathBuf), String> {
+                let name = presets::sanitized_preset_name(binding.borrow().save_name());
+                if name.is_empty() {
+                    return Err("Enter a valid preset name.".into());
+                }
+                let labels = binding.borrow().preset_labels();
+                let folder = user_preset_dir();
+                let unique = presets::unique_custom_preset_name(&name, &folder, &labels);
+                std::fs::create_dir_all(&folder)
+                    .map_err(|_| "Could not create the preset folder.")?;
+                let target = picker::SaveTarget::new_preset(folder.join(format!("{unique}.fac")))
+                    .write(|name, dir| engine.borrow().save_preset(name, dir))?;
+                Ok((unique, target))
+            };
+            let (unique, target) = match save() {
+                Ok(saved) => saved,
+                Err(err) => {
+                    binding.borrow_mut().show_toast(&err);
+                    binding.borrow().sync(&window);
+                    return;
+                }
+            };
+            let factory = presets::scan(&factory_dir, &user_preset_dir());
             binding
                 .borrow_mut()
                 .apply_saved_preset(&unique, &target.to_string_lossy(), factory);
+            binding.borrow().sync(&window);
             save_state(
                 &binding,
                 &engine.borrow(),
@@ -941,82 +928,98 @@ fn run_ui(
         });
     }
 
-    // Settings -> Import presets: choose .fac files, copy them into the
-    // user preset directory (never shadowing a display name), rescan and
-    // select the last import — the reference chooseImportPresets flow.
-    {
+    // Choosing a file can take arbitrarily long. Keep launcher requests,
+    // restart handling and the UI alive while the chooser owns the dialog.
+    let dialog_timer = Rc::new(Timer::default());
+    for save in [false, true] {
+        let timer = Rc::clone(&dialog_timer);
         let binding = Rc::clone(&binding);
-        let engine = Rc::clone(&engine);
-        let factory_dir = factory_dir.clone();
-        let state = state.clone();
-        let last_written = Rc::new(RefCell::new((String::new(), String::new())));
-        window.on_import_clicked(move || {
-            let start = if user_preset_dir().is_dir() {
+        let dialog = Rc::clone(&dialog);
+        let weak = window.as_weak();
+        let open = move || {
+            let start = if save {
+                presets::export_suggested_file(
+                    &binding.borrow().selected_preset_label(),
+                    &home_dir(),
+                )
+            } else if user_preset_dir().is_dir() {
                 user_preset_dir()
             } else {
                 home_dir()
             };
-            let files = match picker::select_files(&start) {
-                Ok(files) => files,
-                Err(err) => {
-                    binding.borrow_mut().show_toast(&err);
-                    return;
+            if let Err(err) = dialog.borrow_mut().start(start, save) {
+                binding.borrow_mut().show_toast(&err);
+                if let Some(window) = weak.upgrade() {
+                    binding.borrow().sync(&window);
                 }
-            };
-            if files.is_empty() {
-                return;
+            } else {
+                timer.restart();
             }
-            let entries: Vec<(PathBuf, Option<String>)> = files
-                .iter()
-                .map(|file| (file.clone(), presets::validated_display_name(file)))
-                .collect();
-            let labels = binding.borrow().preset_labels();
-            let outcome = presets::import_preset_files(&entries, &user_preset_dir(), &labels);
-            if outcome.imported > 0 {
-                let scanned = presets::scan(&factory_dir, &user_preset_dir());
-                let factory = presets::fixtures(&engine.borrow(), &scanned);
-                binding.borrow_mut().install_presets(factory);
-                if let Some(last) = outcome.last.as_deref() {
-                    let index = binding
-                        .borrow()
-                        .find_preset_by_path(&last.to_string_lossy());
-                    if let Some(index) = index {
-                        binding.borrow_mut().choose_preset(index);
-                    }
-                }
-                save_state(
-                    &binding,
-                    &engine.borrow(),
-                    &state,
-                    &factory_dir,
-                    &last_written,
-                );
-            }
-            binding
-                .borrow_mut()
-                .show_toast(&presets::import_outcome_message(&outcome));
-        });
+        };
+        if save {
+            window.on_export_clicked(open);
+        } else {
+            window.on_import_clicked(open);
+        }
     }
-
-    // Settings -> Export preset: save the live engine state under the
-    // chosen name in the chosen directory — chooseExportPreset +
-    // exportCurrentPreset in the reference.
     {
+        let timer = Rc::downgrade(&dialog_timer);
         let binding = Rc::clone(&binding);
         let engine = Rc::clone(&engine);
-        window.on_export_clicked(move || {
-            let label = binding.borrow().selected_preset_label();
-            let suggested = presets::export_suggested_file(&label, &home_dir());
-            match picker::export(&suggested, |name, dir| {
-                engine.borrow().save_preset(name, dir)
-            }) {
-                Ok(Some(path)) => binding
-                    .borrow_mut()
-                    .show_toast(&presets::export_message(&path, true)),
-                Ok(None) => (),
-                Err(err) => binding.borrow_mut().show_toast(&err),
+        let factory_dir = factory_dir.clone();
+        let state = state.clone();
+        let last_written = Rc::clone(&last_written);
+        let weak = window.as_weak();
+        dialog_timer.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            let (Some(window), Some(timer)) = (weak.upgrade(), timer.upgrade()) else {
+                return;
+            };
+            if !window.window().is_visible() {
+                timer.stop();
+                dialog.borrow_mut().cancel();
+                return;
             }
+            let Some(selection) = dialog.borrow_mut().poll() else {
+                return;
+            };
+            timer.stop();
+            let message = match selection {
+                Err(error) => error,
+                Ok(picker::Selection::Cancelled) => return,
+                Ok(picker::Selection::Export(target)) => {
+                    match target.write(|name, dir| engine.borrow().save_preset(name, dir)) {
+                        Ok(path) => presets::export_message(&path, true),
+                        Err(error) => error,
+                    }
+                }
+                Ok(picker::Selection::Import(files)) => {
+                    let labels = binding.borrow().preset_labels();
+                    let outcome = presets::import_preset_files(&files, &user_preset_dir(), &labels);
+                    let mut message = presets::import_outcome_message(&outcome);
+                    if let Some(last) = outcome.last.as_deref() {
+                        let fixtures = presets::scan(&factory_dir, &user_preset_dir());
+                        binding.borrow_mut().install_presets(fixtures);
+                        let index = binding
+                            .borrow()
+                            .find_preset_by_path(&last.to_string_lossy());
+                        if !index.is_some_and(|i| binding.borrow_mut().load_imported_preset(i)) {
+                            message.push_str(" The last preset could not be loaded.");
+                        }
+                        save_state(
+                            &binding,
+                            &engine.borrow(),
+                            &state,
+                            &factory_dir,
+                            &last_written,
+                        );
+                    }
+                    message
+                }
+            };
+            binding.borrow_mut().show_toast(&message);
+            binding.borrow().sync(&window);
         });
+        dialog_timer.stop();
     }
 
     // The autostart toggle registers/unregisters the XDG entry immediately,

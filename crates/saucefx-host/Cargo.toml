@@ -23,6 +23,7 @@ tempfile = "3"
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
 futures-lite = "=2.6.1"
 async-io = "=2.6.0"
+url = "=2.5.9"
 saucefx-ui = { path = "../saucefx-ui", default-features = false }
 
 [features]

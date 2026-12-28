@@ -3720,6 +3720,7 @@ dependencies = [
  "saucefx-ui",
  "slint",
  "tempfile",
+ "url",
  "zbus",
 ]
 
