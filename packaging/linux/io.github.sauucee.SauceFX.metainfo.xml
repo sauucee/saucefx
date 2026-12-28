@@ -67,6 +67,17 @@
     <display_length compare="ge">768</display_length>
   </requires>
   <releases>
+    <release version="0.3.12" date="2026-12-26">
+      <description>
+        <p>Fixes the updater restart on GNOME Wayland: after an in-app
+        update the replacement window could come up rendering but not
+        responding to clicks. The window is now re-created once after the
+        restart handshake, which restores input. SAUCEFX_TRACE_INPUT=1 is
+        now forwarded to the restarted instance and additionally logs
+        window-destroyed and close-requested events, and the single-instance
+        defer path explains why a trace did not start.</p>
+      </description>
+    </release>
     <release version="0.3.11" date="2026-12-26">
       <description>
         <p>Thread-safety and reliability round: the audio thread no longer
