@@ -206,9 +206,10 @@ fn active_raw(entries: &[fxpw::OutputEntry], active: Option<&(String, String)>) 
     if name.is_empty() {
         return None;
     }
+    // Mirror Main.cpp:3653-3656: when port is empty, match by device/name alone.
     entries
         .iter()
-        .find(|entry| entry.device == *name && entry.port == *port)
+        .find(|entry| entry.device == *name && (port.is_empty() || entry.port == *port))
         .map(raw_output_label)
         .or_else(|| Some(name.clone()))
 }
@@ -218,7 +219,10 @@ fn active_raw(entries: &[fxpw::OutputEntry], active: Option<&(String, String)>) 
 fn refresh_outputs(binding: &mut UiBinding, engine: &mut fxpw::FxpwEngine) -> bool {
     let active = engine.active_output();
     let mut changed = engine.take_outputs_changed()
-        && binding.refresh_outputs(output_rows(engine.outputs(), Some(&active)), active.as_ref());
+        && binding.refresh_outputs(
+            output_rows(engine.outputs(), Some(&active)),
+            active.as_ref(),
+        );
     let connected = engine.connected();
     if binding.audio_connected() != connected {
         binding.set_audio_connected(connected);

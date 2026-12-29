@@ -829,7 +829,11 @@ impl UiBinding {
     /// Refresh device rows without applying routing or changing audio edits.
     /// `active` is the engine's active output (name, port), if any; it names the
     /// device actually carrying audio in disconnected fallback details.
-    pub fn refresh_outputs(&mut self, mut outputs: Vec<MenuRow>, active: Option<&(String, String)>) -> bool {
+    pub fn refresh_outputs(
+        &mut self,
+        mut outputs: Vec<MenuRow>,
+        active: Option<&(String, String)>,
+    ) -> bool {
         let preference = self.state.output();
         let name = preference.preferred_name.as_str();
         let matches = |row: &MenuRow| {

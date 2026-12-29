@@ -331,7 +331,9 @@ fn hotplug_preserves_keyboard_target_by_device_and_port() {
         3,
         MenuRow::output("Jack", "", "builtin", "headphones", true),
     );
-    view.binding.borrow_mut().refresh_outputs(outputs.clone(), None);
+    view.binding
+        .borrow_mut()
+        .refresh_outputs(outputs.clone(), None);
     view.binding.borrow_mut().restore_output("", "", true);
     view.window.invoke_output_toggle();
     view.frame();
