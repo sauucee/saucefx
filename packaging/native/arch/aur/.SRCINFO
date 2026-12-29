@@ -1,6 +1,6 @@
 pkgbase = saucefx
 	pkgdesc = Sound EQ and audio enhancement for Linux (native Rust/Slint UI)
-	pkgver = 0.3.10
+	pkgver = 0.3.12
 	pkgrel = 1
 	url = https://github.com/sauucee/saucefx
 	arch = x86_64
@@ -26,7 +26,7 @@ pkgbase = saucefx
 	depends = hicolor-icon-theme
 	depends = curl
 	depends = gnupg
-	source = https://github.com/sauucee/saucefx/archive/refs/tags/v0.3.10.tar.gz
-	sha256sums = d74da6f9e20e3169ed1f05aa4a1309d8bccb7f88e14d70beccc3faf96af72600
+	source = https://github.com/sauucee/saucefx/archive/refs/tags/v0.3.12.tar.gz
+	sha256sums = 56206d2d772ffff703a07aeed454f5a0ed8810a4b00bc908261eb433e01e1bfe
 
 pkgname = saucefx
