@@ -74,7 +74,15 @@ pub fn parse_settings(text: &str) -> GuiSettings {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut settings = GuiSettings::default();
     for raw in text.lines() {
-        let line = raw.trim();
+        // Trim only the leading whitespace, the way `session.rs` does: the
+        // writer stores device and port names verbatim, and a sink name may
+        // legitimately end with a space, so the value side must survive intact.
+        // A trailing `\r` is a CRLF line-ending artifact, not part of any
+        // value, so it is stripped before the value is compared or stored.
+        let line = raw.strip_suffix('\r').unwrap_or(raw).trim_start();
+        if line.is_empty() {
+            continue;
+        }
         if let Some(value) = line.strip_prefix("theme=") {
             settings.theme = if value.trim().eq_ignore_ascii_case("light") {
                 ThemeMode::Light

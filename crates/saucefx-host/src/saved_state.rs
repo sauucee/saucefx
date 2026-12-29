@@ -51,7 +51,16 @@ fn write_state_file(path: &Path, text: &str) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.as_file().write_all(text.as_bytes())?;
-    tmp.persist(path).map(|_| ()).map_err(|e| e.error)
+    // Durability, matching the backup writer below: flush the bytes, then the
+    // rename, or a power loss can leave the file absent or zero-length and the
+    // next boot treats the profile as missing.
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    // fsync the directory so the rename itself survives a power loss.
+    if let Ok(dir_fd) = std::fs::File::open(dir) {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(())
 }
 
 pub struct SavedState {
