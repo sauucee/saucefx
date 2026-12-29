@@ -54,6 +54,18 @@ fn write_state_file(path: &Path, text: &str) -> io::Result<()> {
     tmp.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
+// After a staged file is renamed into place, fsync the containing
+// directory so the new directory entry itself survives a power loss.
+// This mirrors the main writer's durability pattern (sync_all before
+// persist, then a directory fsync after, commit 3ff6029 on the round
+// branch); keep every atomic writer in the host on the same pattern so
+// the branches merge cleanly.
+pub fn fsync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 pub struct SavedState {
     settings: StateFile<GuiSettings>,
     session: StateFile<PresetSession>,
@@ -149,6 +161,9 @@ impl<T: PartialEq> StateFile<T> {
                 backup.write_all(original.as_bytes())?;
                 backup.as_file().sync_all()?;
                 let (_, saved) = backup.keep().map_err(|e| e.error)?;
+                // The rename must be durable too: fsync the directory,
+                // matching write_state_file's pattern on the round branch.
+                fsync_parent_dir(&saved)?;
                 self.backup = None;
                 eprintln!("saucefx: saved the previous session in {}", saved.display());
             }
