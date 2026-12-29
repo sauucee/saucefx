@@ -51,15 +51,26 @@ fn write_state_file(path: &Path, text: &str) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.as_file().write_all(text.as_bytes())?;
-    // Durability, matching the backup writer below: flush the bytes, then the
-    // rename, or a power loss can leave the file absent or zero-length and the
-    // next boot treats the profile as missing.
+    // Sync before the rename so a power loss never leaves a staged file
+    // that becomes the new settings/session with empty or partial content.
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    // fsync the directory so the rename itself survives a power loss.
-    if let Ok(dir_fd) = std::fs::File::open(dir) {
-        let _ = dir_fd.sync_all();
-    }
+    let (_, saved) = tmp.persist(path).map_err(|e| e.error)?;
+    // The rename is already in place; fsync the directory for durability,
+    // but a directory-fsync failure must not report a successful save as
+    // an error.
+    let _ = fsync_parent_dir(saved.path());
+    Ok(())
+}
+
+// After a staged file is renamed into place, fsync the containing
+// directory so the new directory entry itself survives a power loss.
+// This mirrors the main writer's durability pattern (sync_all before
+// persist, then a directory fsync after, commit 3ff6029 on the round
+// branch); keep every atomic writer in the host on the same pattern so
+// the branches merge cleanly.
+pub fn fsync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -124,7 +135,32 @@ impl<T: PartialEq> StateFile<T> {
         if self.value.as_ref() != Some(&current) {
             let Ok(text) = encode(&current) else {
                 self.value = None;
-                return None;
+                // A value that cannot be encoded (e.g. a device name with a
+                // line break) would otherwise fail silently forever. Route
+                // it through the same backoff machinery as write failures so
+                // retries keep running and the error gets logged once per
+                // failure kind; the last successfully encoded text stays
+                // pending, as with write failures.
+                let now = match mode {
+                    SaveMode::Immediate => Instant::now(),
+                    SaveMode::Periodic(now) => now,
+                };
+                let delay = match &self.failure {
+                    Some(previous) => (previous.delay * 2).min(MAX_RETRY),
+                    _ => crate::SAVE_INTERVAL,
+                };
+                let kind = io::ErrorKind::InvalidData;
+                let previous = self.failure.replace(WriteFailure {
+                    kind,
+                    retry_at: now + delay,
+                    delay,
+                });
+                if previous.is_some_and(|old| old.kind == kind) {
+                    return None;
+                }
+                return Some(format!(
+                    "could not encode {filename}: the value is not representable"
+                ));
             };
             changed = *previous != text;
             if changed {
@@ -158,6 +194,11 @@ impl<T: PartialEq> StateFile<T> {
                 backup.write_all(original.as_bytes())?;
                 backup.as_file().sync_all()?;
                 let (_, saved) = backup.keep().map_err(|e| e.error)?;
+                // The backup is already persisted by the rename; fsync the
+                // directory for durability, matching write_state_file's
+                // pattern on the round branch, but a directory-fsync failure
+                // must not report a successful backup as an error.
+                let _ = fsync_parent_dir(&saved);
                 self.backup = None;
                 eprintln!("saucefx: saved the previous session in {}", saved.display());
             }

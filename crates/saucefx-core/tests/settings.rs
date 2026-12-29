@@ -383,6 +383,30 @@ fn a_missing_or_unusable_accent_swatch_decodes_to_none() {
 }
 
 #[test]
+fn an_invalid_accent_swatch_line_keeps_the_last_valid_one() {
+    use saucefx_core::settings::parse_settings;
+
+    // "last valid line wins": an invalid line after a valid one must not
+    // reset the field to None.
+    assert_eq!(
+        parse_settings("accent-swatch=2\naccent-swatch=abc\n").selected_accent,
+        Some(2),
+        "a trailing invalid line keeps the previously parsed swatch"
+    );
+    assert_eq!(
+        parse_settings("accent-swatch=2\naccent-swatch=\n").selected_accent,
+        Some(2),
+        "an empty trailing line keeps the previously parsed swatch"
+    );
+    // An invalid line alone still decodes to None.
+    assert_eq!(
+        parse_settings("accent-swatch=abc\n").selected_accent,
+        None,
+        "an invalid line with no prior valid one decodes to None"
+    );
+}
+
+#[test]
 fn a_single_leading_bom_does_not_hide_the_first_setting() {
     use saucefx_core::settings::{ThemeMode, parse_settings};
 

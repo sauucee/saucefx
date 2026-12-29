@@ -96,10 +96,13 @@ pub fn parse_settings(text: &str) -> GuiSettings {
         } else if let Some(value) = line.strip_prefix("accent=") {
             apply_accent(&mut settings, value.trim());
         } else if let Some(value) = line.strip_prefix("accent-swatch=") {
-            // A missing, non-numeric or out-of-`usize`-range value leaves the
-            // field at its `None` default; the last valid line wins, like
-            // every other key here.
-            settings.selected_accent = value.trim().parse().ok();
+            // A missing, non-numeric or out-of-`usize`-range value leaves
+            // the field at its `None` default; the last valid line wins,
+            // like every other key here, so an invalid line must not reset
+            // an already-parsed swatch.
+            if let Ok(index) = value.trim().parse() {
+                settings.selected_accent = Some(index);
+            }
         } else if let Some(value) = line.strip_prefix("autostart=") {
             settings.autostart = !value.trim().eq_ignore_ascii_case("off");
         } else if let Some(value) = line.strip_prefix("output=") {
