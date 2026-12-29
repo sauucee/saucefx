@@ -121,8 +121,9 @@ fn invalid_values_fall_back_and_names_keep_their_identity() {
         "the value after = is kept verbatim, including leading spaces"
     );
     assert_eq!(
-        names.output_port, "analog-output-headphones",
-        "trailing spaces go with the line trim"
+        names.output_port, "analog-output-headphones  ",
+        "trailing spaces are preserved too: the writer stores names verbatim, \
+         and a device or port name may legitimately end with a space"
     );
 }
 
