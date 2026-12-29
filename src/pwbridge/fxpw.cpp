@@ -2727,3 +2727,46 @@ extern "C" void fxpw_get_stats(FXPW *h, long long *frames, long long *dropped,
 	if (state) *state = h->state.load(std::memory_order_acquire);
 	if (ring_frames) *ring_frames = (int)ring_avail(&h->ring);
 }
+
+extern "C" void fxpw_get_gap_stats(FXPW *h,
+				   unsigned long long *underrun_max_shortfall,
+				   unsigned long long *underrun_last_capture_age_frames,
+				   unsigned long long *underrun_max_capture_age_frames,
+				   unsigned long long *underrun_last_capture_age_ms,
+				   unsigned long long *underrun_max_capture_age_ms,
+				   unsigned long long *invalid_empty,
+				   unsigned long long *invalid_corrupted,
+				   unsigned long long *discard_stale_events,
+				   unsigned long long *discard_stale_frames,
+				   unsigned long long *trim_backlog_events,
+				   unsigned long long *trim_backlog_frames,
+				   unsigned long long *discard_before_events,
+				   unsigned long long *discard_before_frames,
+				   unsigned long long *ring_flush_events,
+				   unsigned long long *ring_flush_frames,
+				   unsigned long long *invalidate_events,
+				   unsigned long long *consuming_skips)
+{
+	if (h == NULL)
+		return;
+	#define GAP_LOAD(slot, out) \
+		if (out) *out = (unsigned long long)h->slot.load(std::memory_order_relaxed)
+	GAP_LOAD(gap_underrun_max_shortfall, underrun_max_shortfall);
+	GAP_LOAD(gap_underrun_last_capture_age_frames, underrun_last_capture_age_frames);
+	GAP_LOAD(gap_underrun_max_capture_age_frames, underrun_max_capture_age_frames);
+	GAP_LOAD(gap_underrun_last_capture_age_ms, underrun_last_capture_age_ms);
+	GAP_LOAD(gap_underrun_max_capture_age_ms, underrun_max_capture_age_ms);
+	GAP_LOAD(gap_invalid_empty, invalid_empty);
+	GAP_LOAD(gap_invalid_corrupted, invalid_corrupted);
+	GAP_LOAD(gap_discard_stale_events, discard_stale_events);
+	GAP_LOAD(gap_discard_stale_frames, discard_stale_frames);
+	GAP_LOAD(gap_trim_backlog_events, trim_backlog_events);
+	GAP_LOAD(gap_trim_backlog_frames, trim_backlog_frames);
+	GAP_LOAD(gap_discard_before_events, discard_before_events);
+	GAP_LOAD(gap_discard_before_frames, discard_before_frames);
+	GAP_LOAD(gap_ring_flush_events, ring_flush_events);
+	GAP_LOAD(gap_ring_flush_frames, ring_flush_frames);
+	GAP_LOAD(gap_invalidate_events, invalidate_events);
+	GAP_LOAD(gap_consuming_skips, consuming_skips);
+	#undef GAP_LOAD
+}

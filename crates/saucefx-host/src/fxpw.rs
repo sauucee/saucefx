@@ -3,7 +3,7 @@
 //! exclusively owned engine may move from the startup worker to that thread.
 
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_ulonglong, c_void};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{
@@ -162,6 +162,59 @@ unsafe extern "C" {
         state: *mut c_int,
         ring_frames: *mut c_int,
     );
+    fn fxpw_get_gap_stats(
+        handle: *mut c_void,
+        underrun_max_shortfall: *mut c_ulonglong,
+        underrun_last_capture_age_frames: *mut c_ulonglong,
+        underrun_max_capture_age_frames: *mut c_ulonglong,
+        underrun_last_capture_age_ms: *mut c_ulonglong,
+        underrun_max_capture_age_ms: *mut c_ulonglong,
+        invalid_empty: *mut c_ulonglong,
+        invalid_corrupted: *mut c_ulonglong,
+        discard_stale_events: *mut c_ulonglong,
+        discard_stale_frames: *mut c_ulonglong,
+        trim_backlog_events: *mut c_ulonglong,
+        trim_backlog_frames: *mut c_ulonglong,
+        discard_before_events: *mut c_ulonglong,
+        discard_before_frames: *mut c_ulonglong,
+        ring_flush_events: *mut c_ulonglong,
+        ring_flush_frames: *mut c_ulonglong,
+        invalidate_events: *mut c_ulonglong,
+        consuming_skips: *mut c_ulonglong,
+    );
+}
+
+/// Gap diagnostics from the bridge's audio-thread counters. An underrun
+/// with a large `underrun_*_capture_age_*` points at a capture stall;
+/// discard counters point at render-side loss; `consuming_skips` counts
+/// render blocks dropped while capture held the ring.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GapStats {
+    pub running: bool,
+    pub frames: i64,
+    pub dropped: i64,
+    pub underruns: i64,
+    pub rate: i32,
+    pub channels: i32,
+    pub state: i32,
+    pub ring_frames: i32,
+    pub underrun_max_shortfall: u64,
+    pub underrun_last_capture_age_frames: u64,
+    pub underrun_max_capture_age_frames: u64,
+    pub underrun_last_capture_age_ms: u64,
+    pub underrun_max_capture_age_ms: u64,
+    pub invalid_empty: u64,
+    pub invalid_corrupted: u64,
+    pub discard_stale_events: u64,
+    pub discard_stale_frames: u64,
+    pub trim_backlog_events: u64,
+    pub trim_backlog_frames: u64,
+    pub discard_before_events: u64,
+    pub discard_before_frames: u64,
+    pub ring_flush_events: u64,
+    pub ring_flush_frames: u64,
+    pub invalidate_events: u64,
+    pub consuming_skips: u64,
 }
 
 /// Restore the preset and all unsaved edits as one registry write. This
@@ -455,37 +508,49 @@ impl FxpwEngine {
         !self.handle.is_null() && unsafe { fxpw_is_connected(self.handle) != 0 }
     }
 
-    /// Pipeline state for diagnostics: (running, frames, underruns, rate).
+    /// Pipeline state plus gap diagnostics for status displays.
     #[allow(dead_code)]
-    pub fn stats(&self) -> (bool, i64, i64, i32) {
+    pub fn stats(&self) -> GapStats {
         if self.handle.is_null() {
-            return (false, 0, 0, 0);
+            return GapStats::default();
         }
-        let mut frames = 0 as c_longlong;
+        let mut stats = GapStats::default();
         let mut dropped = 0 as c_longlong;
-        let mut underruns = 0 as c_longlong;
-        let mut rate = 0 as c_int;
-        let mut channels = 0 as c_int;
-        let mut state = 0 as c_int;
-        let mut ring_frames = 0 as c_int;
         unsafe {
             fxpw_get_stats(
                 self.handle,
-                &mut frames,
+                &mut stats.frames,
                 &mut dropped,
-                &mut underruns,
-                &mut rate,
-                &mut channels,
-                &mut state,
-                &mut ring_frames,
-            )
-        };
-        (
-            state == 4, // FXPW_STATE_RUN
-            frames,
-            underruns,
-            rate,
-        )
+                &mut stats.underruns,
+                &mut stats.rate,
+                &mut stats.channels,
+                &mut stats.state,
+                &mut stats.ring_frames,
+            );
+            fxpw_get_gap_stats(
+                self.handle,
+                &mut stats.underrun_max_shortfall,
+                &mut stats.underrun_last_capture_age_frames,
+                &mut stats.underrun_max_capture_age_frames,
+                &mut stats.underrun_last_capture_age_ms,
+                &mut stats.underrun_max_capture_age_ms,
+                &mut stats.invalid_empty,
+                &mut stats.invalid_corrupted,
+                &mut stats.discard_stale_events,
+                &mut stats.discard_stale_frames,
+                &mut stats.trim_backlog_events,
+                &mut stats.trim_backlog_frames,
+                &mut stats.discard_before_events,
+                &mut stats.discard_before_frames,
+                &mut stats.ring_flush_events,
+                &mut stats.ring_flush_frames,
+                &mut stats.invalidate_events,
+                &mut stats.consuming_skips,
+            );
+        }
+        stats.dropped = dropped;
+        stats.running = stats.state == 4; // FXPW_STATE_RUN
+        stats
     }
 }
 
@@ -911,5 +976,18 @@ mod tests {
             "RestartPhysicalOutput",
             "stop restores the saved physical device"
         );
+    }
+
+    #[test]
+    fn stats_without_a_handle_reports_zero_gap_counters() {
+        let engine = FxpwEngine {
+            handle: std::ptr::null_mut(),
+            band_freqs: Vec::new(),
+            output_pending: false,
+            check_output_after: None,
+        };
+        let stats = engine.stats();
+        assert!(!stats.running);
+        assert_eq!(stats, GapStats::default());
     }
 }
