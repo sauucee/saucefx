@@ -918,6 +918,142 @@ void shelfRecurrence()
 	}
 	check(maxErr < 1e-4, "shelf output matches corrected DF-II transposed recurrence", maxErr);
 }
+
+// --- coefficient-design boundary inputs (2a65a28 guards) -------------------
+// filtBW2ANGLE is defined with external linkage in FiltCalcBiqd.cpp but is
+// not declared in filt.h; declare its prototype here so the harness can
+// exercise the bandwidth clamp and asin-domain guards directly.
+double filtBW2ANGLE(double a, double bandwidth);
+
+int nonFiniteCount(const SectionCoeffs &c)
+{
+	int bad = 0;
+	if (!std::isfinite(c.b0)) ++bad;
+	if (!std::isfinite(c.b1)) ++bad;
+	if (!std::isfinite(c.b2)) ++bad;
+	if (!std::isfinite(c.a1)) ++bad;
+	if (!std::isfinite(c.a2)) ++bad;
+	return bad;
+}
+
+double peakOf(const Samples &s, std::size_t first, std::size_t count)
+{
+	double peak = 0.0;
+	for (std::size_t i = first; i < first + count && i < s.size(); ++i)
+		peak = std::max(peak, (double)std::abs(s[i]));
+	return peak;
+}
+
+// Run a unit impulse through the handle's section and require a stable,
+// bounded response: finite everywhere, peak below the +-15 dB linear
+// gain headroom, and the tail (last 256 samples) decaying well below the
+// first 256. A pole on or outside the unit circle would show up as a
+// non-decaying or growing tail.
+void checkImpulseDecays(PT_HANDLE *h, const char *label)
+{
+	Samples input(1024, 0.0f);
+	input[0] = 1.0f;
+	if (sosProcessBuffer(h, input.data(), input.data(), (int)input.size(), 1,
+	                     (realtype)rate) != OKAY)
+		throw std::runtime_error("sosProcessBuffer failed");
+	int bad = 0;
+	for (float x : input)
+		if (!std::isfinite(x)) ++bad;
+	check(bad == 0, (std::string(label) + ": impulse stays finite").c_str(), bad);
+	double global = peakOf(input, 0, input.size());
+	check(global < 10.0, (std::string(label) + ": impulse bounded").c_str(), global);
+	double first = peakOf(input, 0, 256);
+	double tail = peakOf(input, input.size() - 256, 256);
+	check(tail < 0.1 * first && tail < 1.0,
+	      (std::string(label) + ": impulse decays").c_str(), tail);
+}
+
+void checkBoundaryParametric(float fc, float boost, float q, const char *label)
+{
+	SosLog log;
+	PT_HANDLE *h = nullptr;
+	if (sosNew(&h, &log, 2) != OKAY)
+		throw std::runtime_error("sosNew failed");
+	if (filtSosParametric(h, 0, (realtype)rate, fc, boost, q) != OKAY)
+		throw std::runtime_error("filtSosParametric failed");
+	SectionCoeffs c = getSection(h, 0);
+	check(nonFiniteCount(c) == 0,
+	      (std::string(label) + ": coefficients finite").c_str(), nonFiniteCount(c));
+	checkImpulseDecays(h, label);
+	sosFreeUp(&h);
+}
+
+void checkBoundaryShelf(int high_or_low, float fc, float boost, const char *label)
+{
+	SosLog log;
+	PT_HANDLE *h = nullptr;
+	if (sosNew(&h, &log, 2) != OKAY)
+		throw std::runtime_error("sosNew failed");
+	if (filtSosShelf(h, 0, high_or_low, (realtype)rate, fc, boost) != OKAY)
+		throw std::runtime_error("filtSosShelf failed");
+	SectionCoeffs c = getSection(h, 0);
+	check(nonFiniteCount(c) == 0,
+	      (std::string(label) + ": coefficients finite").c_str(), nonFiniteCount(c));
+	checkImpulseDecays(h, label);
+	sosFreeUp(&h);
+}
+
+void boundaryInputs()
+{
+	// Parametric: freq -> 0 / fs/2, boost at +-15 dB, Q -> 0 / max. The
+	// double-precision coefficient math and the relative-threshold /
+	// fmax(0, ...) radicand guards in filtCalcParametric must keep every
+	// coefficient finite and the section stable at these extremes.
+	checkBoundaryParametric(0.0f, 6.0f, 6.0f, "parametric fc=0");
+	checkBoundaryParametric(0.0f, 15.0f, 20.0f, "parametric fc=0 boost=+15 Q=20");
+	checkBoundaryParametric(0.0f, -15.0f, 1.0f, "parametric fc=0 boost=-15");
+	checkBoundaryParametric((float)rate / 2.0f, 6.0f, 6.0f, "parametric fc=fs/2");
+	checkBoundaryParametric((float)rate / 2.0f, 15.0f, 0.36f,
+	                        "parametric fc=fs/2 boost=+15 Q=0.36");
+	checkBoundaryParametric((float)rate / 2.0f, -15.0f, 20.0f,
+	                        "parametric fc=fs/2 boost=-15 Q=20");
+	checkBoundaryParametric((float)rate / 2.0f, 15.0f, 1.0e6f,
+	                        "parametric fc=fs/2 Q->max");
+	checkBoundaryParametric(1000.0f, 15.0f, 1.0e-6f, "parametric Q->0 boost=+15");
+	checkBoundaryParametric(1000.0f, -15.0f, 1.0e-6f, "parametric Q->0 boost=-15");
+	checkBoundaryParametric(1000.0f, 15.0f, 20.0f, "parametric Q=20 boost=+15");
+	checkBoundaryParametric(1000.0f, -15.0f, 20.0f, "parametric Q=20 boost=-15");
+	checkBoundaryParametric(1000.0f, 0.001f, 6.0f, "parametric tiny boost");
+	// A*A - F2 is dominated by rounding at a 1e-12 dB boost; the relative
+	// threshold must take over instead of sqrt(negative) producing NaN.
+	checkBoundaryParametric(0.5f, 1.0e-12f, 6.0f, "parametric boost->0 (A*A ~= F2)");
+
+	// Shelf: freq -> 0 / fs/2, boost at +-15 dB. Same relative-threshold
+	// and fmax(0, ...) pow() guard as the parametric path.
+	checkBoundaryShelf(FILT_LO_SHELF, 0.0f, 15.0f, "low shelf fc=0 boost=+15");
+	checkBoundaryShelf(FILT_LO_SHELF, 0.0f, -15.0f, "low shelf fc=0 boost=-15");
+	checkBoundaryShelf(FILT_HI_SHELF, (float)rate / 2.0f, 15.0f,
+	                   "high shelf fc=fs/2 boost=+15");
+	checkBoundaryShelf(FILT_HI_SHELF, (float)rate / 2.0f, -15.0f,
+	                   "high shelf fc=fs/2 boost=-15");
+	checkBoundaryShelf(FILT_LO_SHELF, 0.5f, 15.0f, "low shelf fc->0 boost=+15");
+	checkBoundaryShelf(FILT_HI_SHELF, 1000.0f, 6.0001f,
+	                   "high shelf boost just past 6 dB");
+	checkBoundaryShelf(FILT_LO_SHELF, 1000.0f, -1.0e-12f,
+	                   "low shelf boost->0 (A*A ~= F2)");
+
+	// filtBW2ANGLE: bandwidth 0, 0.5 and > 0.5 must all return a finite
+	// normalized bandedge in [0, 0.5]; the clamp must pin out-of-range
+	// inputs to the edges instead of driving asin/atan2 into invalid
+	// arguments.
+	for (double fc : {0.0, 1000.0, (double)rate / 2.0}) {
+		const double a = std::tan((tau / 2.0) * (fc / rate - 0.25));
+		for (double bw : {0.0, 0.5, 2.0}) {
+			const double v = filtBW2ANGLE(a, bw);
+			check(std::isfinite(v) && v >= 0.0 && v <= 0.5,
+			      "filtBW2ANGLE returns finite bandedge", v);
+		}
+		check(filtBW2ANGLE(a, 2.0) == filtBW2ANGLE(a, 0.5),
+		      "filtBW2ANGLE clamps bandwidth > 0.5", 0.0);
+		check(filtBW2ANGLE(a, -1.0) == filtBW2ANGLE(a, 0.0),
+		      "filtBW2ANGLE clamps bandwidth < 0", 0.0);
+	}
+}
 } // namespace
 
 int main()
@@ -948,6 +1084,7 @@ int main()
 		highRates();
 		rateSwitchStability();
 		shelfRecurrence();
+		boundaryInputs();
 		check(regShimRtLockCount() == 0, "processing never locks the registry", regShimRtLockCount());
 	} catch (const std::exception &error) {
 		std::fprintf(stderr, "FAIL %s\n", error.what());
