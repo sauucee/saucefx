@@ -405,6 +405,14 @@ impl FxpwEngine {
         // pathological snapshot cannot drive an unbounded allocation. A real
         // system exposes at most a few dozen ports.
         const MAX_OUTPUTS: usize = 512;
+        if capacity > MAX_OUTPUTS {
+            // Never expected: a real system exposes at most a few dozen
+            // ports. Loud, because a silent truncate would hide a bridge
+            // bug behind a menu that simply looks short.
+            eprintln!(
+                "saucefx: output snapshot claims {capacity} ports; clipping to {MAX_OUTPUTS}"
+            );
+        }
         let mut buffer: Vec<FxpwOutputRaw> = Vec::new();
         buffer.resize_with(capacity.min(MAX_OUTPUTS), || unsafe { std::mem::zeroed() });
         let count = unsafe { fxpw_get_outputs(self.handle, buffer.as_mut_ptr(), buffer.len()) };
