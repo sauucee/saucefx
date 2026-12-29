@@ -1122,9 +1122,10 @@ static void render_state_changed(void *data, enum pw_stream_state previous,
 				 enum pw_stream_state state, const char *error)
 {
 	auto *a = static_cast<FXPW *>(data);
-	if (previous == PW_STREAM_STATE_STREAMING && state == PW_STREAM_STATE_PAUSED)
+	if (previous == PW_STREAM_STATE_STREAMING && state == PW_STREAM_STATE_PAUSED) {
 		a->gap_invalidate_events.fetch_add(1, std::memory_order_relaxed);
-	ring_invalidate(&a->ring);
+		ring_invalidate(&a->ring);
+	}
 	if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)
 		render_unavailable(a, error != nullptr ? error : "output stream disconnected");
 }
