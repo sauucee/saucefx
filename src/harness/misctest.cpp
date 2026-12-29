@@ -8,9 +8,9 @@
  * Every exported function here is testable headless: the shim only touches
  * the local filesystem (stat / fopen / utimensat) and pure string
  * conversions -- nothing spawns processes or talks to Pulse/PipeWire, so no
- * function is skipped.  The shim source is #included directly (the same
- * pattern pwbridgetest uses for fxpw.cpp) so the tests exercise the exact
- * translation unit that ships in libdfxdsp_linux.a, including its
+ * function is skipped.  The shim is compiled separately and linked as
+ * $(OBJDIR)/src/shims/misc_linux.o (see src/Makefile), so the tests
+ * exercise the exact object that ships in libdfxdsp_linux.a, including its
  * extern "C" surface.
  *
  * Bounded runtime: all cases are pure filesystem/conversion checks in a
@@ -407,6 +407,39 @@ static void test_file_time(const std::string &dir)
 	CHECK(after_sec == 0 && after_nsec == 0,
 	      "pre-epoch FILETIME clamps to unix epoch", "not 0");
 
+	/* The Win32 SetFileTime wrapper must match _sfxSetFileTime on a
+	 * valid handle: set a known FILETIME, then read the mtime back
+	 * through stat and _sfxGetFileTime. */
+	const long wrapper_sec = 1400000000L;
+	FILETIME wrapper_target = make_filetime((unsigned long long)wrapper_sec);
+	CHECK(SetFileTime(h, NULL, NULL, &wrapper_target) == 1,
+	      "SetFileTime(valid handle) returns 1", "non-1");
+	read_mtime(f, after_sec, after_nsec);
+	CHECK(after_sec == wrapper_sec && after_nsec == 0,
+	      "SetFileTime(valid handle) sets mtime to the FILETIME",
+	      "mismatch");
+	FILETIME read_back;
+	CHECK(_sfxGetFileTime(h, NULL, NULL, &read_back) == 1,
+	      "_sfxGetFileTime after SetFileTime returns 1", "non-1");
+	CHECK(filetime_ticks(read_back) ==
+		      ((unsigned long long)wrapper_sec + 11644473600ULL) *
+			      10000000ULL,
+	      "SetFileTime is visible through _sfxGetFileTime", "mismatch");
+
+	/* A zero (pre-epoch) FILETIME through the wrapper: the shim clamps
+	 * to unix 0 and reports success -- pin the actual behaviour rather
+	 * than assuming a Win32-style FALSE. */
+	FILETIME wrapper_zero;
+	wrapper_zero.dwLowDateTime = 0;
+	wrapper_zero.dwHighDateTime = 0;
+	CHECK(SetFileTime(h, NULL, NULL, &wrapper_zero) == 1,
+	      "SetFileTime(zero FILETIME) returns 1 (shim clamps, no FALSE)",
+	      "non-1");
+	read_mtime(f, after_sec, after_nsec);
+	CHECK(after_sec == 0 && after_nsec == 0,
+	      "SetFileTime(zero FILETIME) clamps mtime to unix epoch",
+	      "not 0");
+
 	CHECK(_sfxCloseHandle(h) == 1, "close file-time handle", "non-1");
 }
 
@@ -477,6 +510,41 @@ static void test_create_file_wide(const std::string &dir)
 	      "OPEN_EXISTING read via the C++ entry point succeeds",
 	      "INVALID_HANDLE_VALUE");
 	CHECK(_sfxCloseHandle(h) == 1, "close wide-created handle", "non-1");
+
+	/* Creating dispositions: CREATE_NEW on a non-existent path must
+	 * create the file and return a usable handle (the shim opens
+	 * "wb+", so the file starts empty). */
+	const std::string fresh = dir + "/wide_new.txt";
+	h = fileWin32CreateFile_Wide(widen(fresh).c_str(), GENERIC_WRITE, 0,
+				     NULL, CREATE_NEW, 0, NULL, NULL);
+	CHECK(h != INVALID_HANDLE_VALUE && h != NULL,
+	      "CREATE_NEW on a missing file returns a usable handle",
+	      "INVALID_HANDLE_VALUE/NULL");
+	CHECK(_sfxCloseHandle(h) == 1, "close CREATE_NEW handle", "non-1");
+	CHECK(PathFileExistsW(widen(fresh).c_str()) != 0,
+	      "CREATE_NEW file exists on disk", "absent");
+	CHECK(slurp(fresh).empty(), "CREATE_NEW file is empty",
+	      slurp(fresh));
+
+	/* CREATE_NEW on an existing path must fail (the shim checks the
+	 * stat before fopen). */
+	CHECK(fileWin32CreateFile_Wide(widen(f).c_str(), GENERIC_WRITE, 0,
+				       NULL, CREATE_NEW, 0, NULL, NULL)
+	      == INVALID_HANDLE_VALUE,
+	      "CREATE_NEW on an existing file fails", "handle");
+
+	/* CREATE_ALWAYS on a non-existent path also creates the file. */
+	const std::string always = dir + "/wide_always.txt";
+	h = fileWin32CreateFile_Wide(widen(always).c_str(), GENERIC_WRITE, 0,
+				     NULL, CREATE_ALWAYS, 0, NULL, NULL);
+	CHECK(h != INVALID_HANDLE_VALUE && h != NULL,
+	      "CREATE_ALWAYS on a missing file returns a usable handle",
+	      "INVALID_HANDLE_VALUE/NULL");
+	CHECK(_sfxCloseHandle(h) == 1, "close CREATE_ALWAYS handle", "non-1");
+	CHECK(PathFileExistsW(widen(always).c_str()) != 0,
+	      "CREATE_ALWAYS file exists on disk", "absent");
+	CHECK(slurp(always).empty(), "CREATE_ALWAYS file is empty",
+	      slurp(always));
 }
 
 /* ------------------------------------------------------------------ */
