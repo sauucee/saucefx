@@ -573,26 +573,6 @@ mod tests {
     use super::*;
     use saucefx_ui::binding::UiBinding;
 
-    /// Opt-in gate for the integration tests below. They drive a real
-    /// PipeWire/Pulse server, so they must never run on a bare
-    /// `cargo test`: set `SAUCEFX_CI_IGNORED_TESTS=1` (CI only) to run
-    /// them; unset, they skip with a printed note instead of failing.
-    fn ci_ignored_tests_enabled() -> bool {
-        std::env::var_os("SAUCEFX_CI_IGNORED_TESTS").is_some_and(|value| value == "1")
-    }
-
-    fn require_ci_ignored_tests(test_name: &str) -> bool {
-        if ci_ignored_tests_enabled() {
-            true
-        } else {
-            eprintln!(
-                "skipping {test_name}: set SAUCEFX_CI_IGNORED_TESTS=1 to run it \
-                 (requires a private PipeWire session)"
-            );
-            false
-        }
-    }
-
     #[test]
     fn native_startup_observes_cancellation_before_connecting() {
         let stop = AtomicBool::new(true);
@@ -836,10 +816,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a private PipeWire session (packaging/native harnesses run it with --ignored)"]
     fn direct_playback_startup_restores_the_saved_engine_output() {
-        if !require_ci_ignored_tests("direct_playback_startup_restores_the_saved_engine_output") {
-            return;
-        }
         assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
         let _saved = TestSink::create("RestoreSavedOutput", "1000");
         let _other = TestSink::create("RestoreOtherOutput", "3000");
@@ -872,10 +850,8 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a private PipeWire session (packaging/native harnesses run it with --ignored)"]
     fn engine_reconnects_after_pulse_restart() {
-        if !require_ci_ignored_tests("engine_reconnects_after_pulse_restart") {
-            return;
-        }
         assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
         let mut original = TestSink::create("RestartPhysicalOutput", "3000");
         let engine = FxpwEngine::start().expect("start engine");
