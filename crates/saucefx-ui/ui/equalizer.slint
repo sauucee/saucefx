@@ -567,17 +567,4 @@ export component EqualizerPanel inherits Rectangle {
         }
         }
     }
-
-    public function drag(x: length, y: length) {
-        if (chart.width <= 0px || chart.height <= 0px) {
-            return;
-        }
-        let band = round((x / chart.width) * (Layout.eq-bands - 1));
-        let gain = max(-12, min(12, 12 - (y / chart.height) * 24));
-        band-changed(clamp(band, 0, Layout.eq-bands - 1), gain);
-    }
-
-    pure function clamp(value: int, low: int, high: int) -> int {
-        return max(low, min(high, value));
-    }
 }
