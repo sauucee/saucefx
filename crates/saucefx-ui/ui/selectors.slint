@@ -420,16 +420,23 @@ export component MenuPopup inherits Rectangle {
             && !root.entries[index].is-group && !root.entries[index].disabled;
     }
 
+    // Full-list scan for the next selectable row in `direction`, wrapping
+    // past the ends like the arrow keys always have. Slint pure functions
+    // cannot loop, so the scan recurses with a `remaining` budget of one
+    // full pass over the list: a run of non-selectable rows of any length
+    // (groups, disabled devices) is skipped, and -1 is returned only when
+    // no row in the list is selectable. Verified against the vendored
+    // Slint 1.19.1 compiler: pure functions lower to ordinary Rust
+    // methods, and the purity check tolerates the self-reference.
+    pure function next-enabled-scan(from: int, direction: int, remaining: int) -> int {
+        if (remaining <= 0) { return -1; }
+        let candidate = wrap(from + direction);
+        if (selectable(candidate)) { return candidate; }
+        return next-enabled-scan(candidate, direction, remaining - 1);
+    }
+
     pure function next-enabled(start: int, direction: int) -> int {
-        let first = wrap(start + direction);
-        let second = wrap(first + direction);
-        let third = wrap(second + direction);
-        let fourth = wrap(third + direction);
-        return selectable(first) ? first
-            : selectable(second) ? second
-            : selectable(third) ? third
-            : selectable(fourth) ? fourth
-            : -1;
+        return next-enabled-scan(start, direction, root.entries.length);
     }
 
     // PageUp/PageDown: walk five rows in one direction, skipping disabled/group
@@ -469,29 +476,20 @@ export component MenuPopup inherits Rectangle {
 
     // Typeahead target: the next enabled row whose label starts with `prefix`
     // (case-insensitive), searched forward from `start` with wrap, exactly like
-    // the arrow-key walk. Slint pure functions cannot loop, so the scan is
-    // unrolled; the depth covers any realistic output catalog (the reference
-    // output list is a handful of rows). A prefix that matches nothing returns
-    // -1 and the caller keeps the current highlight.
+    // the arrow-key walk. Slint pure functions cannot loop, so the scan recurses
+    // over the whole list with a `remaining` budget of one full pass: a match
+    // more than a handful of rows ahead (long device lists, user presets) is
+    // still found. A prefix that matches nothing returns -1 and the caller
+    // keeps the current highlight.
+    pure function typeahead-scan(from: int, prefix: string, remaining: int) -> int {
+        if (remaining <= 0) { return -1; }
+        let candidate = wrap(from + 1);
+        if (typeahead-candidate(candidate, prefix)) { return candidate; }
+        return typeahead-scan(candidate, prefix, remaining - 1);
+    }
+
     pure function typeahead-target(start: int, prefix: string) -> int {
-        let p = prefix.to-lowercase();
-        let i1 = wrap(start + 1);
-        if (typeahead-candidate(i1, p)) { return i1; }
-        let i2 = wrap(i1 + 1);
-        if (typeahead-candidate(i2, p)) { return i2; }
-        let i3 = wrap(i2 + 1);
-        if (typeahead-candidate(i3, p)) { return i3; }
-        let i4 = wrap(i3 + 1);
-        if (typeahead-candidate(i4, p)) { return i4; }
-        let i5 = wrap(i4 + 1);
-        if (typeahead-candidate(i5, p)) { return i5; }
-        let i6 = wrap(i5 + 1);
-        if (typeahead-candidate(i6, p)) { return i6; }
-        let i7 = wrap(i6 + 1);
-        if (typeahead-candidate(i7, p)) { return i7; }
-        let i8 = wrap(i7 + 1);
-        if (typeahead-candidate(i8, p)) { return i8; }
-        return -1;
+        return typeahead-scan(start, prefix.to-lowercase(), root.entries.length);
     }
 
     // Keep the highlighted row inside the flick view, like the reference

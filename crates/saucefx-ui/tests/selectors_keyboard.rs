@@ -65,6 +65,17 @@ impl View {
         settle();
     }
 
+    /// Install an arbitrary output catalog so tests can build lists the
+    /// fixed catalog cannot express (long runs of disabled rows, matches
+    /// far ahead of the highlight).
+    fn install_custom_output_catalog(&self, outputs: Vec<MenuRow>, selected: usize) {
+        self.binding
+            .borrow_mut()
+            .install_catalog(vec![], vec![], outputs, selected);
+        self.binding.borrow().sync(&self.window);
+        settle();
+    }
+
     /// Open the output menu through the host toggle so the popup is created and
     /// focused, then let the layout/focus pass land.
     fn open_output_menu(&self) {
@@ -250,6 +261,65 @@ fn up_arrow_on_the_trigger_opens_on_the_last_enabled_row() {
         view.highlight(),
         1,
         "a later open lands on the selected row, not the last"
+    );
+}
+
+/// Typeahead scans the whole list, not just a few rows ahead: Zebra sits ten
+/// rows past the selected row, beyond any fixed-depth unroll, and 'z' must
+/// still find it.
+#[test]
+fn typeahead_finds_a_match_more_than_eight_rows_ahead() {
+    let view = View::new();
+    let mut outputs = vec![
+        MenuRow::group("OUTPUTS"),
+        MenuRow::output("Alpha", "", "alpha", "", true),
+    ];
+    for i in 1..=9 {
+        outputs.push(MenuRow::output(
+            &format!("Filler{i}"),
+            "",
+            &format!("filler{i}"),
+            "",
+            true,
+        ));
+    }
+    outputs.push(MenuRow::output("Zebra", "", "zebra", "", true));
+    view.install_custom_output_catalog(outputs, 1); // Alpha highlighted on open
+    view.open_output_menu();
+    view.key("z");
+    assert_eq!(
+        view.highlight(),
+        11,
+        "'z' should find Zebra ten rows ahead, not stay on Alpha"
+    );
+}
+
+/// Arrow stepping skips a run of more than four consecutive non-selectable
+/// rows: six disabled rows between Alpha and Echo must not stall Down.
+#[test]
+fn arrow_step_skips_a_long_run_of_disabled_rows() {
+    let view = View::new();
+    let mut outputs = vec![
+        MenuRow::group("OUTPUTS"),
+        MenuRow::output("Alpha", "", "alpha", "", true),
+    ];
+    for i in 1..=6 {
+        outputs.push(MenuRow::output(
+            &format!("Dead{i}"),
+            "",
+            &format!("dead{i}"),
+            "",
+            false,
+        ));
+    }
+    outputs.push(MenuRow::output("Echo", "", "echo", "", true));
+    view.install_custom_output_catalog(outputs, 1);
+    view.open_output_menu();
+    view.key(KEY_DOWN);
+    assert_eq!(
+        view.highlight(),
+        8,
+        "Down should skip six disabled rows and land on Echo"
     );
 }
 
