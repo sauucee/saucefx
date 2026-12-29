@@ -331,14 +331,14 @@ fn hotplug_preserves_keyboard_target_by_device_and_port() {
         3,
         MenuRow::output("Jack", "", "builtin", "headphones", true),
     );
-    view.binding.borrow_mut().refresh_outputs(outputs.clone());
+    view.binding.borrow_mut().refresh_outputs(outputs.clone(), None);
     view.binding.borrow_mut().restore_output("", "", true);
     view.window.invoke_output_toggle();
     view.frame();
     view.key("\u{f701}");
     view.key("\u{f701}");
     outputs.insert(2, MenuRow::output("USB", "", "usb", "", true));
-    view.binding.borrow_mut().refresh_outputs(outputs);
+    view.binding.borrow_mut().refresh_outputs(outputs, None);
     view.binding.borrow().sync(&view.window);
     view.frame();
     view.key("\n");
@@ -400,7 +400,7 @@ fn unplugging_the_highlighted_device_cannot_activate_its_neighbor() {
     view.key("\u{f701}");
     let mut outputs = view.binding.borrow().output_rows().to_vec();
     outputs.remove(2);
-    view.binding.borrow_mut().refresh_outputs(outputs);
+    view.binding.borrow_mut().refresh_outputs(outputs, None);
     view.binding.borrow().sync(&view.window);
     view.frame();
     view.key("\n");

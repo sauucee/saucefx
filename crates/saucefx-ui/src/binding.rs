@@ -802,7 +802,7 @@ impl UiBinding {
     pub fn restore_output(&mut self, name: &str, port: &str, routed: bool) {
         self.state.set_output_preference(name, port);
         self.state.set_active_output("", "", routed);
-        self.refresh_outputs(self.catalog.outputs.clone());
+        self.refresh_outputs(self.catalog.outputs.clone(), None);
         if let Some(engine) = &self.engine {
             let mut engine = engine.borrow_mut();
             let accepted = if routed {
@@ -826,7 +826,9 @@ impl UiBinding {
     }
 
     /// Refresh device rows without applying routing or changing audio edits.
-    pub fn refresh_outputs(&mut self, mut outputs: Vec<MenuRow>) -> bool {
+    /// `active` is the engine's active output (name, port), if any; it names the
+    /// device actually carrying audio in disconnected fallback details.
+    pub fn refresh_outputs(&mut self, mut outputs: Vec<MenuRow>, active: Option<&(String, String)>) -> bool {
         let preference = self.state.output();
         let name = preference.preferred_name.as_str();
         let matches = |row: &MenuRow| {
@@ -858,16 +860,18 @@ impl UiBinding {
                 {
                     missing.label = saved_label(name).to_string();
                 }
-                let fallback = outputs
-                    .iter()
-                    .find(|row| {
-                        !row.is_group
-                            && !row.direct_playback
-                            && !row.disabled
-                            && !row.output_name.is_empty()
-                            && row.output_name != name
-                    })
-                    .map(|row| row.label.as_str());
+                // Use the engine's active device, not the first available row
+                let fallback = active.and_then(|(active_name, _)| {
+                    outputs
+                        .iter()
+                        .find(|row| {
+                            !row.is_group
+                                && !row.direct_playback
+                                && !row.disabled
+                                && row.output_name == *active_name
+                        })
+                        .map(|row| row.label.as_str())
+                });
                 missing.detail = disconnected_detail(fallback);
                 let index = outputs
                     .iter()
@@ -887,17 +891,20 @@ impl UiBinding {
         // (React Selectors.tsx:138-142), overriding the generic
         // not-connected detail.
         if preference.routed && !name.is_empty() {
-            let fallback = outputs
-                .iter()
-                .enumerate()
-                .find(|(index, candidate)| {
-                    *index != selected
-                        && !candidate.is_group
-                        && !candidate.direct_playback
-                        && !candidate.disabled
-                        && !candidate.output_name.is_empty()
-                })
-                .map(|(_, candidate)| candidate.label.clone());
+            // Use the engine's active device, not the first available row
+            let fallback = active.and_then(|(active_name, _)| {
+                outputs
+                    .iter()
+                    .enumerate()
+                    .find(|(index, candidate)| {
+                        *index != selected
+                            && !candidate.is_group
+                            && !candidate.direct_playback
+                            && !candidate.disabled
+                            && candidate.output_name == *active_name
+                    })
+                    .map(|(_, candidate)| candidate.label.clone())
+            });
             if let Some(row) = outputs.get_mut(selected) {
                 if row.disabled && row.output_name == name {
                     if row.label == name

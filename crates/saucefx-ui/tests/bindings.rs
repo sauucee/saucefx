@@ -1476,12 +1476,12 @@ fn a_sink_named_direct_is_a_routed_device() {
     let mut ui = UiBinding::new();
     let mut outputs = ui.output_rows().to_vec();
     outputs.insert(2, MenuRow::output("Studio", "", "direct", "front", true));
-    ui.refresh_outputs(outputs.clone());
+    ui.refresh_outputs(outputs.clone(), None);
     assert!(ui.choose_output(2));
     assert!(ui.state().output().routed);
     assert_eq!(ui.state().output().preferred_name, "direct");
     ui.restore_output("direct", "front", false);
-    ui.refresh_outputs(outputs);
+    ui.refresh_outputs(outputs, None);
     assert_eq!(ui.output_name(), "Direct playback");
     assert!(!ui.state().output().routed);
 }
@@ -1523,7 +1523,7 @@ fn output_refresh_tracks_devices_without_reapplying_audio() {
         2,
         MenuRow::output("USB DAC", "USB audio", "usb.dac", "", true),
     );
-    assert!(binding.refresh_outputs(outputs.clone()));
+    assert!(binding.refresh_outputs(outputs.clone(), None));
     assert_eq!(binding.output_rows(), outputs);
     assert_eq!(
         binding.selected_output(),
@@ -1541,13 +1541,13 @@ fn output_refresh_tracks_devices_without_reapplying_audio() {
         "refresh does not reroute audio"
     );
     assert!(
-        !binding.refresh_outputs(outputs),
+        !binding.refresh_outputs(outputs, None),
         "unchanged rows need no update"
     );
 
     let mut disconnected = binding.output_rows().to_vec();
     disconnected.retain(|row| row.output_name != "alsa_output.test-speakers");
-    assert!(binding.refresh_outputs(disconnected));
+    assert!(binding.refresh_outputs(disconnected, None));
     assert_eq!(binding.output_name(), "Test speakers");
     assert!(binding.output_rows()[binding.selected_output()].disabled);
     assert_eq!(
@@ -1568,7 +1568,7 @@ fn output_refresh_tracks_devices_without_reapplying_audio() {
             true,
         ),
     );
-    assert!(binding.refresh_outputs(reconnected));
+    assert!(binding.refresh_outputs(reconnected, None));
     assert_eq!(binding.output_name(), "Test speakers");
     assert!(!binding.output_rows()[binding.selected_output()].disabled);
     assert_eq!(binding.state(), &state);
@@ -1623,7 +1623,7 @@ fn saved_output_restores_the_exact_port() {
     assert_eq!(engine.borrow().outputs, expected);
 
     outputs.swap(2, 3);
-    assert!(binding.refresh_outputs(outputs));
+    assert!(binding.refresh_outputs(outputs, None));
     assert_eq!(binding.selected_output(), 2);
     assert_eq!(binding.output_name(), "Headphones");
     assert_eq!(engine.borrow().outputs, expected);
@@ -1662,7 +1662,7 @@ fn disconnected_saved_output_preserves_its_device_and_port() {
             true,
         ),
     );
-    assert!(binding.refresh_outputs(connected));
+    assert!(binding.refresh_outputs(connected, None));
     assert_eq!(binding.output_name(), "USB headphones");
     assert!(!binding.output_rows()[binding.selected_output()].disabled);
     assert_eq!(binding.state().output(), &saved);
@@ -1689,7 +1689,7 @@ fn direct_playback_restore_keeps_the_saved_device_preference() {
     );
     assert_eq!(engine.borrow().routed, vec![false]);
     let rows = binding.output_rows().to_vec();
-    assert!(!binding.refresh_outputs(rows));
+    assert!(!binding.refresh_outputs(rows, None));
     assert_eq!(binding.output_name(), "Direct playback");
     assert_eq!(engine.borrow().outputs.len(), 1);
 }
@@ -2127,7 +2127,7 @@ fn refresh_with_no_outputs_keeps_preferred_choice() {
     // collapsing the menu back to a placeholder.
     let mut binding = UiBinding::default();
     binding.restore_output("bluez_output.x", "headset-port", true);
-    assert!(binding.refresh_outputs(Vec::new()));
+    assert!(binding.refresh_outputs(Vec::new(), None));
 
     let selected = binding.selected_output();
     let row = &binding.output_rows()[selected];
@@ -2404,7 +2404,7 @@ fn disconnected_saved_device_names_the_fallback_in_use() {
     let mut binding = UiBinding::default();
     binding.set_engine(Rc::clone(&engine) as Rc<RefCell<dyn saucefx_ui::binding::Engine>>);
     // Choose a USB device, then refresh without it: the inserted row is
-    // a disabled saved-device row naming the fallback (Test speakers).
+    // a disabled saved-device row naming the active fallback (Test headphones).
     let mut rows = binding.output_rows().to_vec();
     rows.insert(
         2,
@@ -2416,14 +2416,16 @@ fn disconnected_saved_device_names_the_fallback_in_use() {
             true,
         ),
     );
-    assert!(binding.refresh_outputs(rows));
+    assert!(binding.refresh_outputs(rows, None));
     assert!(binding.choose_output(2));
     let mut gone = binding.output_rows().to_vec();
     gone.retain(|row| row.output_name != "alsa_output.usb-DAC.analog-stereo");
-    assert!(binding.refresh_outputs(gone));
+    // Pass Test headphones as the active device
+    let active = Some(("alsa_output.test-headphones".to_string(), "".to_string()));
+    assert!(binding.refresh_outputs(gone, active.as_ref()));
     let selected = &binding.output_rows()[binding.selected_output()];
     assert_eq!(selected.label, "Saved USB device");
-    assert_eq!(selected.detail, "Not connected · using Test speakers");
+    assert_eq!(selected.detail, "Not connected · using Test headphones");
     assert!(selected.disabled);
     assert_eq!(binding.output_name(), "Saved USB device");
 }
@@ -2444,7 +2446,7 @@ fn disconnected_saved_device_without_fallback_reports_no_other_device() {
             true,
         ),
     );
-    assert!(binding.refresh_outputs(rows));
+    assert!(binding.refresh_outputs(rows, None));
     assert!(binding.choose_output(2));
     // Only Automatic + direct playback remain: no fallback device.
     let only = vec![
@@ -2453,7 +2455,7 @@ fn disconnected_saved_device_without_fallback_reports_no_other_device() {
         MenuRow::group("WITHOUT EFFECTS"),
         MenuRow::direct(),
     ];
-    assert!(binding.refresh_outputs(only));
+    assert!(binding.refresh_outputs(only, None));
     let selected = &binding.output_rows()[binding.selected_output()];
     assert_eq!(
         selected.detail,
@@ -2476,7 +2478,9 @@ fn unavailable_preferred_row_is_disabled_and_refuses_selection() {
             row.detail = "Connect this device to use".to_string();
         }
     }
-    assert!(binding.refresh_outputs(rows));
+    // Pass Test headphones as the active device
+    let active = Some(("alsa_output.test-headphones".to_string(), "".to_string()));
+    assert!(binding.refresh_outputs(rows, active.as_ref()));
     let index = binding
         .output_rows()
         .iter()

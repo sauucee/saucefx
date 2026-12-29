@@ -218,7 +218,7 @@ fn active_raw(entries: &[fxpw::OutputEntry], active: Option<&(String, String)>) 
 fn refresh_outputs(binding: &mut UiBinding, engine: &mut fxpw::FxpwEngine) -> bool {
     let active = engine.active_output();
     let mut changed = engine.take_outputs_changed()
-        && binding.refresh_outputs(output_rows(engine.outputs(), Some(&active)));
+        && binding.refresh_outputs(output_rows(engine.outputs(), Some(&active)), active.as_ref());
     let connected = engine.connected();
     if binding.audio_connected() != connected {
         binding.set_audio_connected(connected);
