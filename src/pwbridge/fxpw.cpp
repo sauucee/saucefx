@@ -18,6 +18,7 @@
 #include <spa/utils/json.h>
 
 #include <DfxDsp.h>
+#include <codedefs.h>
 #include <dfxpDefs.h>
 
 #include "fxpw.h"
@@ -2394,14 +2395,23 @@ extern "C" int fxpw_preset_name(FXPW *h, const wchar_t *path, char *out, size_t 
 		return -1;
 
 	if (h != NULL) {
-		DfxPreset info = h->dsp->getPresetInfo(path);
-		if (!info.name.empty()) {
+		DfxPreset info;
+		/* Checked overload: distinguishes "unreadable file / no comment"
+		 * (NOT_OKAY) from "preset with a real name" (OKAY). The by-value
+		 * form returned an empty name for both failure kinds, which this
+		 * function mapped to the path-stem fallback below. */
+		if (h->dsp->getPresetInfo(path, &info) == OKAY && !info.name.empty()) {
 			size_t n = wcstombs(out, info.name.c_str(), outsz - 1);
 			if (n != (size_t)-1) {
 				out[n] = '\0';
 				return 0;
 			}
 		}
+		/* NOT_OKAY means the .fac could not be read or had no comment.
+		 * OKAY with an empty name should not occur (the checked overload
+		 * only sets *out on success, and a successful read with a real
+		 * comment populates info.name), but we fall through anyway to
+		 * preserve the old behaviour. */
 	}
 
 	/* Fallback: file stem. */
