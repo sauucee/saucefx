@@ -41,6 +41,19 @@ pub enum SessionError {
 }
 
 /// A captured live session.
+///
+/// Preset selection is persisted by three links that must stay in step.
+/// This struct only holds the selection (`preset_path` /
+/// `factory_preset`); the `preset=` and `factory-preset=` lines are
+/// written by `encode_session` below, and the selection is applied on
+/// launch by `UiBinding::restore_session` in `crates/saucefx-ui`
+/// (invoked from the host on startup; it first tries the stored path,
+/// then the factory basename).
+/// Changing one link — e.g. adding a selection field here or a new
+/// line in `encode_session` — without the others silently drops the
+/// selection on the next launch. A settings-side change to the same
+/// keys (the `settings.txt` store in `crates/saucefx-host/src/settings.rs`)
+/// is a different persistence path and does not restore a preset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PresetSession {
     /// Selected preset path; empty when the selection is Default.
