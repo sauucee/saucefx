@@ -2627,7 +2627,7 @@ fn natural_spline_slopes(points: &[(f64, f64)], moments: &[f64]) -> Vec<f64> {
 /// parameter maps linearly onto the segment's x-range, so the Bézier
 /// control points sit one third of the way along the spline's endpoint
 /// tangents; that makes the emitted path's first and second derivatives
-/// match the spline's at the joins. Trace and fill reuse this one path.
+/// match the spline's at the joins. The stroke is this one path; no fill.
 /// Band positions, gains, presets and audio are untouched — only drawing.
 fn eq_path(gains: &[f32; BAND_COUNT], width: f32) -> String {
     let points = eq_points(gains, width);
@@ -2635,7 +2635,7 @@ fn eq_path(gains: &[f32; BAND_COUNT], width: f32) -> String {
     let slopes = natural_spline_slopes(&points, &moments);
 
     // Six decimals keep serialized control points continuous well below a
-    // pixel. Both stroke and fill reuse this path.
+    // pixel. The stroke uses this path.
     let mut path = String::with_capacity(72 * BAND_COUNT);
     let _ = write!(path, "M {:.6} {:.6}", points[0].0, points[0].1);
     for index in 0..points.len() - 1 {
