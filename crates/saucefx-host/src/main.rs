@@ -139,47 +139,86 @@ fn preset_library_dir() -> PathBuf {
 
 /// Output menu rows from the engine. Row 1 is Automatic; an empty device
 /// name routes automatically. Device and port together identify an output.
-fn output_rows(entries: Vec<fxpw::OutputEntry>) -> Vec<MenuRow> {
+fn output_rows(entries: Vec<fxpw::OutputEntry>, active: Option<&(String, String)>) -> Vec<MenuRow> {
+    use saucefx_ui::binding::{automatic_detail, output_display};
     let entries = fxpw::listable_outputs(&entries);
     // The reference output menu: WITH SAUCEFX EFFECTS (automatic + devices),
-    // WITHOUT EFFECTS (direct playback), matching webSetOutput's ids.
+    // NOT CONNECTED (unavailable devices), WITHOUT EFFECTS (direct playback).
     let mut rows = vec![MenuRow::group("WITH SAUCEFX EFFECTS")];
     rows.push(MenuRow::output(
         "Automatic",
-        "Chooses a connected headset or speakers",
+        &automatic_detail(active_raw(&entries, active).as_deref()),
         "",
         "",
         true,
     ));
-    for entry in entries {
-        let label = if entry.port_description.is_empty() {
-            entry.description.clone()
-        } else {
-            entry.port_description.clone()
-        };
-        let label = if label.is_empty() {
-            entry.device.clone()
-        } else {
-            label
-        };
+    let mut unavailable: Vec<&fxpw::OutputEntry> = Vec::new();
+    for entry in &entries {
+        if !entry.available {
+            unavailable.push(entry);
+            continue;
+        }
+        let (label, detail) = output_display(&raw_output_label(entry), &entry.device, true);
         rows.push(MenuRow::output(
             &label,
-            &entry.description,
+            &detail,
             &entry.device,
             &entry.port,
-            entry.available,
+            true,
         ));
+    }
+    if !unavailable.is_empty() {
+        rows.push(MenuRow::group("NOT CONNECTED"));
+        for entry in unavailable {
+            let (label, detail) = output_display(&raw_output_label(entry), &entry.device, false);
+            rows.push(MenuRow::output(
+                &label,
+                &detail,
+                &entry.device,
+                &entry.port,
+                false,
+            ));
+        }
     }
     rows.push(MenuRow::group("WITHOUT EFFECTS"));
     rows.push(MenuRow::direct());
     rows
 }
 
+/// Producer string for one entry, as the React reference builds it:
+/// `port_description — description`, falling back to the description
+/// and then the raw device name.
+fn raw_output_label(entry: &fxpw::OutputEntry) -> String {
+    if !entry.port_description.is_empty() && !entry.description.is_empty() {
+        format!("{} — {}", entry.port_description, entry.description)
+    } else if !entry.description.is_empty() {
+        entry.description.clone()
+    } else {
+        entry.device.clone()
+    }
+}
+
+/// Raw active-device string for the Automatic caption: the matching
+/// entry's producer string, the raw active name when no entry matches,
+/// or `None` (waiting) when no device is active.
+fn active_raw(entries: &[fxpw::OutputEntry], active: Option<&(String, String)>) -> Option<String> {
+    let (name, port) = active?;
+    if name.is_empty() {
+        return None;
+    }
+    entries
+        .iter()
+        .find(|entry| entry.device == *name && entry.port == *port)
+        .map(raw_output_label)
+        .or_else(|| Some(name.clone()))
+}
+
 /// The native worker follows devices while hidden. Read its latest snapshot
 /// before showing the menu and report all changes in one window sync.
 fn refresh_outputs(binding: &mut UiBinding, engine: &mut fxpw::FxpwEngine) -> bool {
-    let mut changed =
-        engine.take_outputs_changed() && binding.refresh_outputs(output_rows(engine.outputs()));
+    let active = engine.active_output();
+    let mut changed = engine.take_outputs_changed()
+        && binding.refresh_outputs(output_rows(engine.outputs(), Some(&active)));
     let connected = engine.connected();
     if binding.audio_connected() != connected {
         binding.set_audio_connected(connected);
