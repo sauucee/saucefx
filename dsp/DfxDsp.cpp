@@ -111,6 +111,11 @@ DfxPreset DfxDsp::getPresetInfo(std::wstring preset_file_full_path)
 	return data_->getPresetInfo(preset_file_full_path);
 }
 
+int DfxDsp::getPresetInfo(std::wstring preset_file_full_path, DfxPreset *out)
+{
+	return data_->getPresetInfo(preset_file_full_path, out);
+}
+
 unsigned long DfxDsp::getTotalAudioProcessedTime()
 {
 	return data_->getTotalAudioProcessedTime();
@@ -123,7 +128,7 @@ void DfxDsp::resetTotalAudioProcessedTime()
 
 int DfxDsp::setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits)
 {
-	if (data_->being_destroyed_)
+	if (data_->being_destroyed_.load(std::memory_order_acquire))
 	{
 		return OKAY;
 	} else
@@ -149,7 +154,7 @@ void DfxDsp::setSpectrumEnabled(bool enabled)
 
 int DfxDsp::processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers)
 {
-	if (data_->being_destroyed_)
+	if (data_->being_destroyed_.load(std::memory_order_acquire))
 	{
 		return OKAY;
 	}

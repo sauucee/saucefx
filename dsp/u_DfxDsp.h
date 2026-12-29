@@ -127,16 +127,24 @@ public:
 	void setEffectValue(DfxDsp::Effect effect, float value);
 	bool trySetEffectValue(DfxDsp::Effect effect, float value);
 	DfxPreset getPresetInfo(std::wstring preset_file_full_path);
+	int getPresetInfo(std::wstring preset_file_full_path, DfxPreset *out);
 	unsigned long getTotalAudioProcessedTime();
 	void resetTotalAudioProcessedTime();
     void getSpectrumBandValues(float* rp_band_values, int i_array_size);
 
-	bool being_destroyed_ = false;
+	/* Written once by ~DfxDspPrivate() (release) and read on the audio
+	 * thread by DfxDsp::processAudio()/setSignalFormat() (acquire), so the
+	 * flag is never a data race and a true read synchronises-with the
+	 * teardown store. This orders visibility only; the caller must still
+	 * not run the audio callback concurrently with destruction. */
+	std::atomic<bool> being_destroyed_{false};
 private:
 	friend class DfxDsp;
 	std::atomic<bool> reset_history_{false};
 	int skipped_frames_ = 0; // owned by the audio thread
 	bool refresh_audio_eq_ = true; // owned by the audio thread
+	int timer_fail_streak_ = 0; // owned by the audio thread
+	int timer_defer_ = 0; // owned by the audio thread: buffers to skip retries
 	void processTimer();
 	int eqUpdateFromRegistry();
 	int getStateInfoFromVals(PT_HANDLE *hp_vals, bool b_include_eq = true);
@@ -149,11 +157,11 @@ private:
 	 * never take the lock themselves, so the real-time audio callback
 	 * can apply a whole preset without any nested acquisition. */
 	void powerOnUnlocked(bool on);
-	void setEffectValueUnlocked(DfxDsp::Effect effect, float value);
+	int setEffectValueUnlocked(DfxDsp::Effect effect, float value);
 	int getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_include_eq = true);
 	int applyPresetLocked(DfxPresetSnapshot *snapshot);
-	void setEqBandFrequencyUnlocked(int band_num, float freq);
-	void setEqBandBoostCutUnlocked(int band_num, float boost);
+	int setEqBandFrequencyUnlocked(int band_num, float freq);
+	int setEqBandBoostCutUnlocked(int band_num, float boost);
 
 	// DfxDspPrivate.cpp
 	int dfxpFreeAll();

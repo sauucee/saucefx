@@ -161,18 +161,22 @@ int DfxDspPrivate::applyPresetLocked(DfxPresetSnapshot *snapshot)
 	/* Propagate the loaded state exactly like fxpw.cpp's push_preset()
 	 * does after loadPreset(): rescale each effect, then re-assert every
 	 * EQ band. The lock is already held, so these run through the
-	 * *_Unlocked bodies. */
+	 * *_Unlocked bodies. A failed propagation is reported, not hidden:
+	 * the snapshot's state was loaded, but the running engine was not
+	 * fully re-asserted. */
 	for (effect = 0; effect < DfxDsp::Effect::NumEffects; effect++)
 	{
 		value = getEffectValue(static_cast<DfxDsp::Effect>(effect));
-		setEffectValueUnlocked(static_cast<DfxDsp::Effect>(effect), value * 10);
+		if (setEffectValueUnlocked(static_cast<DfxDsp::Effect>(effect), value * 10) != OKAY)
+			return(-1);
 	}
 
 	num_eq_bands = getNumEqBands();
 	for (band = 0; band < num_eq_bands; band++)
 	{
-		setEqBandFrequencyUnlocked(band, getEqBandFrequency(band));
-		setEqBandBoostCutUnlocked(band, getEqBandBoostCut(band));
+		if (setEqBandFrequencyUnlocked(band, getEqBandFrequency(band)) != OKAY ||
+		    setEqBandBoostCutUnlocked(band, getEqBandBoostCut(band)) != OKAY)
+			return(-1);
 	}
 
 	return(OKAY);
@@ -484,30 +488,44 @@ int DfxDspPrivate::createValsFromStateInfo(wchar_t *preset_name, PT_HANDLE **hpp
 DfxPreset DfxDspPrivate::getPresetInfo(std::wstring preset_file_full_path)
 {
 	DfxPreset dfx_preset;
+	dfx_preset.full_path = preset_file_full_path;
+	/* Legacy behaviour kept for callers that only render the name: an
+	 * unreadable file or a missing comment yields an empty name, which
+	 * fxpw.cpp turns into a path-stem fallback. New callers that must
+	 * tell the two apart use the checked overload below. */
+	getPresetInfo(preset_file_full_path, &dfx_preset);
+	return dfx_preset;
+}
+
+int DfxDspPrivate::getPresetInfo(std::wstring preset_file_full_path, DfxPreset *out)
+{
+	if (out == NULL)
+		return(NOT_OKAY);
+
 	PT_HANDLE *vals_hdl = NULL;
 	wchar_t *wcp_comment = NULL;
 
-	dfx_preset.full_path = preset_file_full_path;
-
 	// Read the file
 	if (readPreset(preset_file_full_path.data(), &vals_hdl) != OKAY)
-		return dfx_preset;
+		return(NOT_OKAY);
 
 	if (vals_hdl == NULL)
-		return dfx_preset;
+		return(NOT_OKAY);
 
 	/* Get the comment */
-	if (valsGetComment(vals_hdl, &wcp_comment) == OKAY && wcp_comment != NULL)
+	if (valsGetComment(vals_hdl, &wcp_comment) != OKAY || wcp_comment == NULL)
 	{
-		dfx_preset.name = wcp_comment;
-		//swprintf(wcp_line_str, L"%ls", wcp_comment);
+		// Free up the vals handle
+		valsFreeUp(&vals_hdl);
+		return(NOT_OKAY);
 	}
+	out->name = wcp_comment;
 
-	// Free up the vals handle 
+	// Free up the vals handle
 	valsFreeUp(&vals_hdl);
+	out->full_path = preset_file_full_path;
 
-	return dfx_preset;
-
+	return(OKAY);
 }
 
 /*

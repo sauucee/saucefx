@@ -481,15 +481,17 @@ float DfxDspPrivate::getEqBandFrequency(int band_num)
 	return band_freq;
 }
 
-void DfxDspPrivate::setEqBandFrequencyUnlocked(int band_num, float freq)
+int DfxDspPrivate::setEqBandFrequencyUnlocked(int band_num, float freq)
 {
-    PT_HANDLE* graphic_eq_handle;
+    PT_HANDLE* graphic_eq_handle = NULL;
+
+    if (dfxpEqGetGraphicEqHdl(dfxp_handle_, &graphic_eq_handle) != OKAY ||
+        graphic_eq_handle == NULL ||
+        GraphicEqSetBandFreq(graphic_eq_handle, band_num + 1, freq) != OKAY)
+        return(NOT_OKAY);
 
 	update_from_registry_.store(true, std::memory_order_release);
-
-    dfxpEqGetGraphicEqHdl(dfxp_handle_, &graphic_eq_handle);
-
-    GraphicEqSetBandFreq(graphic_eq_handle, band_num + 1, freq);
+	return(OKAY);
 }
 
 void DfxDspPrivate::setEqBandFrequency(int band_num, float freq)
@@ -523,11 +525,13 @@ float DfxDspPrivate::getEqBandBoostCut(int band_num)
 	return band_boost_cut;
 }
 
-void DfxDspPrivate::setEqBandBoostCutUnlocked(int band_num, float boost)
+int DfxDspPrivate::setEqBandBoostCutUnlocked(int band_num, float boost)
 {
-	update_from_registry_.store(true, std::memory_order_release);
+	if (dfxpEqSetBandBoostCut(dfxp_handle_, DFXP_STORAGE_TYPE_ALL, band_num + 1, boost) != OKAY)
+		return(NOT_OKAY);
 
-	dfxpEqSetBandBoostCut(dfxp_handle_, DFXP_STORAGE_TYPE_ALL, band_num + 1, boost);
+	update_from_registry_.store(true, std::memory_order_release);
+	return(OKAY);
 }
 
 void DfxDspPrivate::setEqBandBoostCut(int band_num, float boost)
