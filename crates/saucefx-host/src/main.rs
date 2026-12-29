@@ -9,6 +9,7 @@ mod paths;
 mod picker;
 mod portal_picker;
 mod presets;
+mod restart;
 mod saved_state;
 mod single_instance;
 mod updater;
@@ -89,11 +90,9 @@ fn reopening_refreshes_devices_immediately_without_delaying_hidden_saves() {
 const BOOT_WAITING_CAPTION: &str = "SauceFX — waiting for audio";
 const BOOT_FAILED_CAPTION: &str = "SauceFX — audio unavailable";
 
-/// How long the old instance lingers after the portal confirmed the
-/// replacement started, waiting for the replacement's map ack (issue
-/// #41). Bounded: when it expires the old instance exits exactly as
-/// before, so a replacement that crashes before mapping cannot strand it.
-const RESTART_ACK_TIMEOUT: Duration = Duration::from_secs(8);
+/// Alias of `restart::ACK_TIMEOUT`, kept for the existing call sites;
+/// the timing rules live in the `restart` module.
+const RESTART_ACK_TIMEOUT: Duration = restart::ACK_TIMEOUT;
 
 /// The per-user directory used when HOME is unset (service units, stripped
 /// sandboxes): two local users never share one state path by accident.
@@ -1084,10 +1083,15 @@ fn run_ui(
             // cannot strand this instance.
             let handshake_state = handshake.borrow_mut().take();
             if let Some((dir, deadline)) = handshake_state {
-                if dir.path().join("mapped").is_file() || Instant::now() >= deadline {
-                    let _ = slint::quit_event_loop();
-                } else {
+                let decision = restart::poll_wait(
+                    Instant::now(),
+                    deadline,
+                    restart::probe_ack(&dir.path().join("mapped")),
+                );
+                if decision == restart::WaitDecision::Wait {
                     *handshake.borrow_mut() = Some((dir, deadline));
+                } else {
+                    let _ = slint::quit_event_loop();
                 }
                 return;
             }
@@ -1594,13 +1598,15 @@ fn acknowledge_restart(window: slint::Weak<AppWindow>, path: PathBuf, deadline: 
         let handle = ui.window();
         // Wayland provides no visibility query. Retain the first-tick
         // fallback there, but only once the native window exists.
-        if handle.is_visible()
-            && handle.with_winit_window(|w| w.is_visible() != Some(false)) == Some(true)
-        {
-            // A cancelled restart may already have removed the directory.
-            let _ = std::fs::File::create_new(path);
-        } else {
-            acknowledge_restart(window, path, deadline);
+        let visible = handle.is_visible()
+            && handle.with_winit_window(|w| w.is_visible() != Some(false)) == Some(true);
+        match restart::should_ack(Instant::now(), deadline, visible) {
+            restart::AckAction::Write => {
+                // A cancelled restart may already have removed the directory.
+                let _ = std::fs::File::create_new(path);
+            }
+            restart::AckAction::Retry => acknowledge_restart(window, path, deadline),
+            restart::AckAction::Stop => {}
         }
     });
 }
@@ -1644,11 +1650,16 @@ fn run_boot_phase(
             *startup.borrow_mut() = fxpw::Startup::new();
         });
     }
-    if let Some(path) = std::env::var_os("SAUCEFX_RESTART_ACK_PATH")
-        .filter(|value| !value.is_empty())
-        .and_then(|value| confined_restart_path(&value, &state))
+    if let Some(path) = restart::ack_path_from_env_value(
+        std::env::var_os(restart::ACK_PATH_ENV).as_deref(),
+    )
+    .and_then(|path| confined_restart_path(path.as_os_str(), &state))
     {
-        acknowledge_restart(window.as_weak(), path, Instant::now() + RESTART_ACK_TIMEOUT);
+        acknowledge_restart(
+            window.as_weak(),
+            path,
+            restart::deadline(Instant::now(), RESTART_ACK_TIMEOUT),
+        );
     }
     // Second-launch markers while booting: a Quit request ends the process
     // (nothing to save or stop before the engine exists) and an Open raises

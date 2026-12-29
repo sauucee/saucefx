@@ -990,7 +990,7 @@ async fn restart_latest(
     }
     // The new instance confirms its reservation first, then acknowledges
     // the mapped window so its activation token stays valid (issue #41).
-    let ready_path = ack_path.with_extension("ready");
+    let ready_path = crate::restart::ready_path_for_ack(ack_path);
     envs.insert(
         RESTART_READY_ENV.to_string(),
         ready_path.to_string_lossy().into_owned(),

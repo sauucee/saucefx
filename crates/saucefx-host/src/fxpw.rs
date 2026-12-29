@@ -828,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the private PipeWire session in test-direct-output.sh"]
+    #[ignore = "requires a private PipeWire session (packaging/native harnesses run it with --ignored)"]
     fn direct_playback_startup_restores_the_saved_engine_output() {
         assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
         let _saved = TestSink::create("RestoreSavedOutput", "1000");
@@ -862,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the private PipeWire session in test-pulse-restart.sh"]
+    #[ignore = "requires a private PipeWire session (packaging/native harnesses run it with --ignored)"]
     fn engine_reconnects_after_pulse_restart() {
         assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
         let mut original = TestSink::create("RestartPhysicalOutput", "3000");
