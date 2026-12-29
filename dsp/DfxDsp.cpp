@@ -111,6 +111,11 @@ DfxPreset DfxDsp::getPresetInfo(std::wstring preset_file_full_path)
 	return data_->getPresetInfo(preset_file_full_path);
 }
 
+int DfxDsp::getPresetInfo(std::wstring preset_file_full_path, DfxPreset *out)
+{
+	return data_->getPresetInfo(preset_file_full_path, out);
+}
+
 unsigned long DfxDsp::getTotalAudioProcessedTime()
 {
 	return data_->getTotalAudioProcessedTime();

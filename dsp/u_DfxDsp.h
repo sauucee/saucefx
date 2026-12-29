@@ -127,6 +127,7 @@ public:
 	void setEffectValue(DfxDsp::Effect effect, float value);
 	bool trySetEffectValue(DfxDsp::Effect effect, float value);
 	DfxPreset getPresetInfo(std::wstring preset_file_full_path);
+	int getPresetInfo(std::wstring preset_file_full_path, DfxPreset *out);
 	unsigned long getTotalAudioProcessedTime();
 	void resetTotalAudioProcessedTime();
     void getSpectrumBandValues(float* rp_band_values, int i_array_size);

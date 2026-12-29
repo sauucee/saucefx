@@ -94,6 +94,12 @@ public:
 	float getEffectValue(Effect effect);
 	void setEffectValue(Effect effect, float value);
 	DfxPreset getPresetInfo(std::wstring preset_file_full_path);
+	/* Checked variant: returns OKAY only when the .fac was read and its
+	 * name extracted, and leaves *out untouched otherwise, so callers can
+	 * tell "no comment / unreadable file" from a real preset name. The
+	 * by-value form above is kept for existing callers and cannot
+	 * distinguish the two. */
+	int getPresetInfo(std::wstring preset_file_full_path, DfxPreset *out);
 	unsigned long getTotalAudioProcessedTime();
 	void resetTotalAudioProcessedTime();
     void getSpectrumBandValues(float* rp_band_values, int i_array_size);
