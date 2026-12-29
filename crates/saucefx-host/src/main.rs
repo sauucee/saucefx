@@ -163,11 +163,33 @@ fn confined_restart_path(value: &std::ffi::OsStr, state: &Path) -> Option<PathBu
 /// executable-relative lookup. Debug builds accept any absolute path so
 /// developers can point at a checkout.
 fn validated_root() -> Option<PathBuf> {
-    let root = std::env::var_os("SAUCEFX_ROOT")?;
-    let root = PathBuf::from(root);
+    validated_root_from(std::env::var_os("SAUCEFX_ROOT").as_deref())
+}
+
+/// `.` and `..` components are lexical traversal: they must be rejected
+/// before any starts_with confinement test, exactly as confined_restart_path
+/// does, or `/usr/share/saucefx/../../<attacker>` would pass the prefix check.
+fn has_dot_components(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    })
+}
+
+fn validated_root_from(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let root = PathBuf::from(raw?);
     if !root.is_absolute() {
         eprintln!(
             "saucefx: ignoring non-absolute SAUCEFX_ROOT: {}",
+            root.display()
+        );
+        return None;
+    }
+    if has_dot_components(&root) {
+        eprintln!(
+            "saucefx: ignoring SAUCEFX_ROOT containing . or .. components: {}",
             root.display()
         );
         return None;
@@ -1593,4 +1615,35 @@ fn run_boot_phase(
     drop(startup);
     drop(boot_timer);
     drop(ui_slot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validated_root_rejects_lexical_traversal() {
+        // A `..` path that lexically starts with an install root must be
+        // rejected, exactly as confined_restart_path rejects dot components.
+        assert_eq!(
+            validated_root_from(Some(std::ffi::OsStr::new(
+                "/usr/share/saucefx/../../etc/attacker/presets/Factsoft"
+            ))),
+            None
+        );
+        assert_eq!(
+            validated_root_from(Some(std::ffi::OsStr::new("/usr/share/saucefx/presets/."))),
+            None
+        );
+        // A plain legit path under an install root still passes.
+        assert_eq!(
+            validated_root_from(Some(std::ffi::OsStr::new("/usr/share/saucefx/presets"))),
+            Some(PathBuf::from("/usr/share/saucefx/presets"))
+        );
+        assert_eq!(
+            validated_root_from(Some(std::ffi::OsStr::new("relative/presets"))),
+            None
+        );
+        assert_eq!(validated_root_from(None), None);
+    }
 }
