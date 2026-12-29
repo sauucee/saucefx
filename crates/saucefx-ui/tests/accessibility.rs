@@ -26,8 +26,9 @@
 //! reader on a real window (never on CI, and not on the owner's machine
 //! while it is in use):
 //! 1. Linux + Orca (AT-SPI): launch the app and tab through the main window:
-//!    - the power pill announces as a switch ("Audio effects", on/off),
-//!    - the header buttons announce "Settings", "Minimize", "Close window",
+//!    - the power pill announces as a switch ("Enable audio processing",
+//!      on/off),
+//!    - the header buttons announce "Settings", "Minimize", "Close",
 //!    - each selector announces as a combobox with its current value,
 //!    - effect rows announce as sliders with their 0..10 value,
 //!    - EQ bands announce as sliders with their dB values, and the reset
@@ -343,6 +344,22 @@ fn every_role_declaration_carries_a_nonempty_label() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn header_labels_pin_exact_accessible_strings() {
+    let header = ui("header.slint");
+    for needed in [
+        "accessible-label: \"Enable audio processing\";",
+        "accessible-label: root.glyph == \"gear\" ? \"Settings\" : root.glyph == \"minus\" ? \"Minimize\" : \"Close\";",
+        "accessible-role: AccessibleRole.switch;",
+    ] {
+        assert!(
+            header.contains(needed),
+            "header.slint must declare `{needed}` exactly (manual-test doc \
+             in this file and frontend AppHeader.tsx mirror these strings)"
+        );
     }
 }
 
