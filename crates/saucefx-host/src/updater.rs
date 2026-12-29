@@ -202,21 +202,10 @@ impl Updater {
 
 fn supported() -> bool {
     std::env::var("FLATPAK_ID").as_deref() == Ok(APP_ID)
-        && std::fs::read_to_string("/.flatpak-info")
+        && std::fs::read("/.flatpak-info")
             .ok()
-            .is_some_and(|text| application_name(&text) == Some(APP_ID))
-}
-
-fn application_name(text: &str) -> Option<&str> {
-    let mut application = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            application = line == "[Application]";
-        } else if application && let Some(name) = line.strip_prefix("name=") {
-            return Some(name);
-        }
-    }
-    None
+            .and_then(|bytes| parse_deployment(&bytes).ok())
+            .is_some_and(|deployment| deployment.app_id == APP_ID)
 }
 
 fn service_error(error: impl std::fmt::Display) -> String {
@@ -1096,15 +1085,19 @@ mod tests {
 
     #[test]
     fn validates_running_application_identity() {
-        assert_eq!(
-            application_name(&format!(
-                "[Instance]\nname=wrong\n[Application]\nname={APP_ID}\n"
-            )),
-            Some(APP_ID)
-        );
-        assert_eq!(
-            application_name("[Instance]\nname=io.github.sauucee.SauceFX\n"),
-            None
+        // A wrong app id, a duplicate key, or a missing instance field is
+        // rejected by the strict parser that `supported()` now uses.
+        assert!(parse_deployment(
+            "[Application]\nname=wrong\n[Instance]\narch=x86_64\nbranch=master\napp-commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\napp-path=/var/lib/flatpak/app/io.github.sauucee.SauceFX/x86_64/master/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files\n"
+                .as_bytes()
+        )
+        .is_err());
+        assert!(
+            parse_deployment(
+                "[Application]\nname=io.github.sauucee.SauceFX\nname=io.github.sauucee.SauceFX\n"
+                    .as_bytes()
+            )
+            .is_err()
         );
         assert_eq!(
             parse_deployment(
