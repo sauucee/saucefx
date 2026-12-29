@@ -1321,9 +1321,10 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 			v.store(-1);
 		/* Same-key contention: writers 0 and 1 both write the shared hot
 		 * keys byFidelity and EQ\Band1, so track the last value written to
-		 * each shared key independently of the per-writer arrays. */
-		std::atomic<long long> last_shared_int{-1};
-		std::atomic<long long> last_shared_band{-1};
+		 * each shared key per writer. Record values only after writes complete
+		 * to avoid the race where a writer's last write lands after another's. */
+		std::atomic<long long> last_shared_int[2] = {{-1, -1}};
+		std::atomic<long long> last_shared_band[2] = {{-1, -1}};
 		std::mutex nonhot_mtx;
 		std::set<std::string> nonhot_seen;
 
@@ -1356,13 +1357,13 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 					const long long shared_enc =
 						10000000 + w * 1000000 +
 						seq * 100 + (seq % 89);
-					last_shared_int.store(shared_enc);
 					{
 						RtThreadMarker marker;
 						if (!writeKey(prefix + L"byFidelity",
 						      std::to_wstring(shared_enc)))
 							++write_failures;
 					}
+					last_shared_int[w].store(shared_enc);
 				}
 				/* sequence | checksum(seq % 97) in hundredths */
 				const long long hundredths = seq * 100 + (seq % 97);
@@ -1381,13 +1382,13 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 					const long long shared_hundredths =
 						1000000 + w * 1000000 +
 						seq * 100 + (seq % 97);
-					last_shared_band.store(shared_hundredths);
 					{
 						RtThreadMarker marker;
 						if (!writeKey(prefix + L"EQ\\Band1",
 						      wide_of(band_value(shared_hundredths))))
 							++write_failures;
 					}
+					last_shared_band[w].store(shared_hundredths);
 				}
 				/* Non-hot key: no mirror slot, so this takes the
 				 * synchronous StoreLock fall-through. Record the
@@ -1454,7 +1455,7 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 						++violations;
 					} else if (exists) {
 						const long long enc = std::wcstoll(buf, nullptr, 10);
-						const long long owner = enc / 1000000;
+						const long long owner = (enc - 10000000) / 1000000;
 						const long long seq = (enc % 1000000) / 100;
 						if (owner < 0 || owner > 1 ||
 						    seq < 1 || seq > kIters ||
@@ -1468,7 +1469,7 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 					} else if (exists) {
 						const long long hundredths =
 							std::llround(std::wcstod(buf, nullptr) * 100.0);
-						const long long owner = hundredths / 1000000;
+						const long long owner = (hundredths - 1000000) / 1000000;
 						const long long seq = (hundredths % 1000000) / 100;
 						if (owner < 0 || owner > 1 ||
 						    seq < 1 || seq > kIters ||
@@ -1525,28 +1526,47 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 		/* The deferred mirror writes must all land once the flusher
 		 * drains, and the RT threads must never have taken StoreLock.
 		 * byFidelity and EQ\Band1 are shared by writers 0 and 1, so the
-		 * file holds whichever of the two wrote last; the per-writer
-		 * loop accepts that last value for those two keys. */
+		 * file holds whichever of the two wrote last. Accept either writer's
+		 * last value for those keys; per-writer last values are recorded only
+		 * after writes complete to avoid the race. */
 		regShimFlush();
 		const auto store = readRegistryStore(file);
 		for (int w = 0; w < kWriters; ++w) {
 			const bool shared_owner = w < 2;
-			const std::string expect_int =
-				shared_owner ? std::to_string(last_shared_int.load())
-					      : std::to_string(last_int[w].load());
-			const std::string expect_band =
-				shared_owner ? band_value(last_shared_band.load())
-					      : band_value(last_band[w].load());
 			const std::string got_int =
 				store.at(asciiFromWide(std::wstring(int_suffixes[w])));
 			const std::string got_band =
 				store.at("EQ\\Band" + std::to_string(w + 1));
-			if (got_int != expect_int || got_band != expect_band) {
-				std::fprintf(stderr,
-					     "FAIL concurrency-stress: final file value "
-					     "for writer %d does not match its last write\n",
-					     w);
-				return false;
+			if (shared_owner) {
+				/* Accept if the file matches either writer's last value. */
+				const std::string int0 = std::to_string(last_shared_int[0].load());
+				const std::string int1 = std::to_string(last_shared_int[1].load());
+				const std::string band0 = band_value(last_shared_band[0].load());
+				const std::string band1 = band_value(last_shared_band[1].load());
+				if (got_int != int0 && got_int != int1) {
+					std::fprintf(stderr,
+						     "FAIL concurrency-stress: final file value "
+						     "for shared int key does not match either "
+						     "writer's last write\n");
+					return false;
+				}
+				if (got_band != band0 && got_band != band1) {
+					std::fprintf(stderr,
+						     "FAIL concurrency-stress: final file value "
+						     "for shared band key does not match either "
+						     "writer's last write\n");
+					return false;
+				}
+			} else {
+				const std::string expect_int = std::to_string(last_int[w].load());
+				const std::string expect_band = band_value(last_band[w].load());
+				if (got_int != expect_int || got_band != expect_band) {
+					std::fprintf(stderr,
+						     "FAIL concurrency-stress: final file value "
+						     "for writer %d does not match its last write\n",
+						     w);
+					return false;
+				}
 			}
 		}
 		{
