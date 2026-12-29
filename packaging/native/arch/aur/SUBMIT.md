@@ -19,7 +19,7 @@ cp /path/to/saucefx/packaging/native/arch/aur/.SRCINFO .
 # Optional but recommended on an Arch machine: test the build
 makepkg -si
 git add PKGBUILD .SRCINFO
-git commit -m "saucefx 0.3.10"
+git commit -m "saucefx <version>"
 git push
 ```
 
@@ -29,11 +29,19 @@ on a real Arch install is the final end-to-end check.
 
 ## Updating for a new release
 
-1. Bump `pkgver` (and reset `pkgrel=1`) in `PKGBUILD`.
-2. Refresh the checksum: `makepkg -g` (or download the new tag tarball and
-   `sha256sum` it).
-3. Regenerate `.SRCINFO`: `makepkg --printsrcinfo > .SRCINFO`.
-4. Commit and push both files.
+After the `v<version>` tag exists, run the bump script (it downloads the
+tag tarball and rewrites `pkgver`, `pkgrel` and the checksum in both
+files):
+
+```sh
+packaging/native/arch/aur/bump-aur.sh  # version defaults to Cargo.toml
+```
+
+Then copy `PKGBUILD` and `.SRCINFO` to the AUR repo, commit and push.
+To refresh by hand instead: bump `pkgver` (and reset `pkgrel=1`) in
+`PKGBUILD`, refresh the checksum (`makepkg -g`, or download the new tag
+tarball and `sha256sum` it), and regenerate `.SRCINFO` with
+`makepkg --printsrcinfo > .SRCINFO`.
 
 ## Notes
 

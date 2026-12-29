@@ -144,7 +144,7 @@ npm run build
 ### Flatpak bundle
 
 ```sh
-packaging/flatpak/build-flatpak.sh
+packaging/native/flatpak/build-flatpak.sh
 ```
 
 This writes `release/SauceFX-<version>-x86_64.flatpak`. Install it with
@@ -161,7 +161,7 @@ not available.
 On Fedora, install `rpm-build` and the development packages listed above, then:
 
 ```sh
-JUCE_DIR=/path/to/JUCE packaging/rpm/build-rpm.sh
+packaging/native/rpm/build-rpm.sh
 ```
 
 The script builds the native app, stages the install tree, and writes both

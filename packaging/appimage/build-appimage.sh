@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# LEGACY: JUCE-era 0.2.x packaging. Use packaging/native/appimage/ for current releases (see packaging/LEGACY.md).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
