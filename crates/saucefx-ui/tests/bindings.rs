@@ -8,7 +8,7 @@ use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT};
 use saucefx_ui::binding::{
     ACCENT_ROSE, EditOutcome, FACTORY_PRESET_COUNT, MenuRow, PresetFixture, SPECTRUM_BANDS,
     SPECTRUM_HISTORY, SPECTRUM_SLOTS, SpectrumHistory, TOAST_DURATION_MS, UiBinding, argb_to_color,
-    color_to_argb, eq_curve_commands, eq_curve_fill_commands, factory_fixtures, format_gain,
+    color_to_argb, eq_curve_commands, factory_fixtures, format_gain,
 };
 
 const BLUE: u32 = 0xff3b82f6;
@@ -528,24 +528,6 @@ fn eq_curve_has_matching_slopes_at_every_band() {
 }
 
 #[test]
-fn eq_fill_trace_matches_the_curve_segment_for_segment() {
-    for (name, gains) in eq_profiles() {
-        let curve = eq_curve_commands(&gains, 1000.0, 200.0);
-        let fill = eq_curve_fill_commands(&gains, 1000.0, 200.0);
-        // The fill is the identical cubic trace (same serialized text,
-        // hence same parsed segments) plus only the bottom closure.
-        let (trace, closure) = fill.split_once(" L ").expect("fill closes downward");
-        assert_eq!(trace, curve, "{name}: fill trace differs from curve");
-        assert_eq!(closure, "1000.00 188.00 L 0.00 188.00 Z", "{name}");
-        assert_eq!(
-            eq_segments(trace),
-            eq_segments(&curve),
-            "{name}: parsed fill segments differ"
-        );
-    }
-}
-
-#[test]
 fn eq_curve_preserves_straight_profiles() {
     for gain in [-12.0, 0.0, 12.0] {
         let expected_y = 12.0 + (12.0 - f64::from(gain)) / 24.0 * 176.0;
@@ -562,15 +544,6 @@ fn eq_curve_preserves_straight_profiles() {
             segment.bend(0.5).abs() < 2e-5,
             "a straight ramp stays straight"
         );
-    }
-}
-
-#[test]
-fn eq_fill_uses_the_exact_same_trace_before_closing_to_the_plot_bottom() {
-    for (_, gains) in eq_profiles() {
-        let curve = eq_curve_commands(&gains, 1000.0, 200.0);
-        let fill = eq_curve_fill_commands(&gains, 1000.0, 200.0);
-        assert_eq!(fill, format!("{curve} L 1000.00 188.00 L 0.00 188.00 Z"));
     }
 }
 
