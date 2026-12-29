@@ -143,7 +143,16 @@ static void test_ring_partial_transfers()
 	check(ring_pop(&r, dst, 50) == 40, "oversized pop returns available count",
 	      "wrong returned count");
 	check(frames_match(dst, 2000, 40), "partial pop FIFO order", "frame values differ");
-	check(dst[80] == -12345.0f, "partial pop wrote only the available frames",
+	/* The entire region beyond the returned count (dst[40..50)) must keep
+	 * the poison sentinel — pop must not touch any destination slot. */
+	bool tail_poison_ok = true;
+	for (size_t i = 40; i < 50; ++i) {
+		if (dst[i] != -12345.0f) {
+			tail_poison_ok = false;
+			break;
+		}
+	}
+	check(tail_poison_ok, "partial pop wrote only the available frames",
 	      "destination touched beyond return count");
 	check(ring_avail(&r) == 0, "avail after oversized pop", num(ring_avail(&r)));
 }
