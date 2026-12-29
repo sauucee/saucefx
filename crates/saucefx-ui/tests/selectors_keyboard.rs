@@ -323,6 +323,66 @@ fn arrow_step_skips_a_long_run_of_disabled_rows() {
     );
 }
 
+/// PageDown clamps at the last selectable row instead of wrapping to the
+/// top: from Alpha the first page lands on Foxtrot, the second clamps to
+/// Golf, and further PageDowns stay on Golf.
+#[test]
+fn page_down_clamps_at_the_last_row() {
+    let view = View::new();
+    view.install_output_catalog(1);
+    view.open_output_menu();
+    view.key(KEY_PAGE_DOWN);
+    assert_eq!(view.highlight(), 7, "first page lands on Foxtrot");
+    view.key(KEY_PAGE_DOWN);
+    assert_eq!(
+        view.highlight(),
+        8,
+        "second page clamps to the last row, Golf"
+    );
+    view.key(KEY_PAGE_DOWN);
+    assert_eq!(
+        view.highlight(),
+        8,
+        "PageDown on the last row stays, it does not wrap"
+    );
+    view.key(KEY_PAGE_UP);
+    assert_eq!(
+        view.highlight(),
+        2,
+        "PageUp from the last row pages back five selectable rows to Bravo"
+    );
+}
+
+/// A list with fewer than five selectable rows clamps both ways: PageDown
+/// from Alpha lands on Bravo (the last selectable row, skipping the
+/// disabled Charlie) instead of wrapping, and PageUp returns to Alpha.
+#[test]
+fn page_keys_clamp_on_a_short_list() {
+    let view = View::new();
+    view.install_custom_output_catalog(
+        vec![
+            MenuRow::group("OUTPUTS"),
+            MenuRow::output("Alpha", "", "alpha", "", true),
+            MenuRow::output("Bravo", "", "bravo", "", true),
+            MenuRow::output("Charlie", "", "charlie", "", false),
+        ],
+        1,
+    );
+    view.open_output_menu();
+    view.key(KEY_PAGE_DOWN);
+    assert_eq!(
+        view.highlight(),
+        2,
+        "PageDown on a short list clamps to the last selectable row"
+    );
+    view.key(KEY_PAGE_UP);
+    assert_eq!(
+        view.highlight(),
+        1,
+        "PageUp on a short list clamps to the first selectable row"
+    );
+}
+
 /// The closed trigger ignores unknown keys and the popup rejects nothing that
 /// is a navigation key: Down-arrow still steps one selectable row.
 #[test]

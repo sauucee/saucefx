@@ -253,8 +253,9 @@ export component MenuPopup inherits Rectangle {
                 }
                 reject
             } else if (event.text == Key.PageDown || event.text == Key.PageUp) {
-                // Page keys move a whole page of rows, skipping disabled/group
-                // rows with the same wrap/clamp rules as the arrow keys.
+                // Page keys move a whole page of selectable rows, skipping
+                // disabled/group rows and clamping at the ends (unlike the
+                // arrow keys, which wrap).
                 root.typeahead-prefix = "";
                 root.typeahead-reset-timer.stop();
                 let index = root.move-by-page(root.highlight, event.text == Key.PageDown ? 1 : -1);
@@ -439,24 +440,37 @@ export component MenuPopup inherits Rectangle {
         return next-enabled-scan(start, direction, root.entries.length);
     }
 
-    // PageUp/PageDown: walk five rows in one direction, skipping disabled/group
-    // rows via the same next-enabled step the arrows use, so a page lands on
-    // the next selectable row after the full step and clamps the same way
-    // (wrap() keeps it inside the list, -1 when nothing is selectable). The
-    // popup has no visible-row count in scope, so the parity note pages by
-    // five. Each step stops at the first non-selectable landing so a short list
-    // never wraps a failed step back onto row 0.
+    // Like next-enabled, but without wrap: -1 when the walk runs off the
+    // end of the list. Paging uses this so a page stops at the last (or
+    // first) selectable row instead of cycling back to the top.
+    pure function next-enabled-clamped-scan(from: int, direction: int, remaining: int) -> int {
+        if (remaining <= 0) { return -1; }
+        let candidate = from + direction;
+        if (candidate < 0 || candidate >= root.entries.length) { return -1; }
+        if (selectable(candidate)) { return candidate; }
+        return next-enabled-clamped-scan(candidate, direction, remaining - 1);
+    }
+
+    pure function next-enabled-clamped(start: int, direction: int) -> int {
+        return next-enabled-clamped-scan(start, direction, root.entries.length);
+    }
+
+    // PageUp/PageDown: walk five selectable rows in one direction, skipping
+    // disabled/group rows via next-enabled-clamped, and clamp at the ends:
+    // when fewer than five steps remain, the page lands on the last (or
+    // first) selectable row instead of wrapping. The popup has no
+    // visible-row count in scope, so the parity note pages by five.
     pure function move-by-page(start: int, direction: int) -> int {
-        let s1 = next-enabled(start, direction);
-        if (s1 < 0) { return -1; }
-        let s2 = next-enabled(s1, direction);
-        if (s2 < 0) { return -1; }
-        let s3 = next-enabled(s2, direction);
-        if (s3 < 0) { return -1; }
-        let s4 = next-enabled(s3, direction);
-        if (s4 < 0) { return -1; }
-        let s5 = next-enabled(s4, direction);
-        return s5;
+        let s1 = next-enabled-clamped(start, direction);
+        if (s1 < 0) { return start; }
+        let s2 = next-enabled-clamped(s1, direction);
+        if (s2 < 0) { return s1; }
+        let s3 = next-enabled-clamped(s2, direction);
+        if (s3 < 0) { return s2; }
+        let s4 = next-enabled-clamped(s3, direction);
+        if (s4 < 0) { return s3; }
+        let s5 = next-enabled-clamped(s4, direction);
+        return s5 < 0 ? s4 : s5;
     }
 
     // A typeahead character is a printable text key. The navigation, editing and
