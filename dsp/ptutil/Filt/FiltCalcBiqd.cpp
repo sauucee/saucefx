@@ -27,11 +27,11 @@ biqdRealtype flx_flatmp;
 
 #define PI 3.141592653589793238462643
 #define ROOT2O2 0.7071067811965475244
-#define SPN 1.65436e-24 	/* Smallest positive number ORIGINAL SETTING */
-/* #define SPN FLT_MIN */	/* Smallest positive number- from float.h */
+/* SPN removed: the old absolute-threshold guard could never fire; see
+ * the relative-threshold guards in filtCalcParametric/filtCalcShelf. */
 
 /* Local defines */
-biqdRealtype filtBW2ANGLE(biqdRealtype a, biqdRealtype bandwidth);
+double filtBW2ANGLE(double a, double bandwidth);
 
 /* ------------------------------------------------------------------------
 	filtBW2ANGLE - Given bilinear transform parameter and desired bandwidth
@@ -52,33 +52,44 @@ biqdRealtype filtBW2ANGLE(biqdRealtype a, biqdRealtype bandwidth);
 	       seem to be a precision problem.
 	       ADDED A HACK to approximate a solution for this case.
 ------------------------------------------------------------------------ */
-biqdRealtype filtBW2ANGLE(biqdRealtype a, biqdRealtype bandwidth)
-{	
-	biqdRealtype T, d, sn, cs, mag, delta, theta, tmp, a2, a4, asnd;
-	
-	T = (biqdRealtype)tan((biqdRealtype)(2*PI)*bandwidth);
-	a2 = a*a;
-	a4 = a2 * a2;
-	d = 2*a2*T;
-	sn = (1+a4)*T;
-	cs = (1-a4);
-	mag = (biqdRealtype)sqrt(sn*sn + cs*cs);
-	d /= mag;
-	delta = (biqdRealtype)atan2(sn, cs);
+double filtBW2ANGLE(double a, double bandwidth)
+{
+	double T, d, sn, cs, mag, delta, theta, tmp, a2, a4, asnd;
 
-	asnd = (biqdRealtype)asin(d);
-	
+	/* Bandwidth is a normalized frequency (cycles/sample); values outside
+	 * [0, 0.5] have no meaning here. Clamp so a slightly out-of-range
+	 * caller value cannot drive asin/atan2 into invalid arguments.
+	 * The bandwidth >= 0.5 branch below is an approximation kept for
+	 * historical low-Q inputs; live EQ clamps Q >= 1 and short-circuits
+	 * center frequencies at fs/2, so it is unreachable from the UI. */
+	bandwidth = fmin(fmax(bandwidth, 0.0), 0.5);
+
+	T = tan(2.0 * PI * bandwidth);
+	a2 = a * a;
+	a4 = a2 * a2;
+	d = 2.0 * a2 * T;
+	sn = (1.0 + a4) * T;
+	cs = (1.0 - a4);
+	mag = sqrt(sn * sn + cs * cs);
+	d /= mag;
+	/* Guard against rounding pushing d just past +/-1. */
+	d = fmin(fmax(d, -1.0), 1.0);
+	delta = atan2(sn, cs);
+
+	asnd = asin(d);
+
 	/* Note- fix hi freq low Q problems */
-	theta = (biqdRealtype)0.5 * ((biqdRealtype)PI - asnd - delta);	/* Bandedge for prototype */
-	tmp = (biqdRealtype)0.5 * (asnd - delta);			/* Take principal branch */
-	if (tmp > (biqdRealtype)0.0 && tmp < theta) 
+	theta = 0.5 * (PI - asnd - delta);	/* Bandedge for prototype */
+	tmp = 0.5 * (asnd - delta);			/* Take principal branch */
+	if (tmp > 0.0 && tmp < theta)
 		theta = tmp;
-		
+
     /* Max out returned theta for this case - hi freq, hi Q */
-    if ( (bandwidth >= (biqdRealtype)0.5) )		
-    	theta = (biqdRealtype)0.005;
-    	
-	return(theta/(biqdRealtype)(2*PI));				/* Return norm frequency */
+    /* Approximation only; see the clamp comment above. */
+    if ( (bandwidth >= 0.5) )
+    	theta = 0.005;
+
+	return(theta / (2.0 * PI));				/* Return norm frequency */
 }
 
 /* ------------------------------------------------------------------------
@@ -108,9 +119,11 @@ biqdRealtype filtBW2ANGLE(biqdRealtype a, biqdRealtype bandwidth)
 ------------------------------------------------------------------------ */
 int filtCalcParametric(struct filt2ndOrderBoostCutShelfFilterType *f)
 {
-  biqdRealtype bandwidth;
-  biqdRealtype a, A, F, xfmbw, C, tmp, alphan, alphad, a0, recipa0, asq, F2, a2plus1, ma2plus1;
-  biqdRealtype center_freq;
+  /* Coefficient math is done in double and rounded to float only when
+   * storing into f, so tan/pow/sqrt rounding cannot shift the poles. */
+  double bandwidth;
+  double a, A, F, xfmbw, C, tmp, alphan, alphad, a0, recipa0, asq, F2, a2plus1, ma2plus1;
+  double center_freq;
 
   /* Note that for 0.0 boost, design routine sends back non-zero b1,b2,a1,a2 coeffs that cause
    * numerator and denominator to cancel. Overridding these with 1.0, 0, 0 ...doesn't
@@ -177,47 +190,51 @@ int filtCalcParametric(struct filt2ndOrderBoostCutShelfFilterType *f)
         	f->Q = maxQ;
     }
 
-    center_freq = f->r_center_freq/f->r_samp_freq;
-    bandwidth = center_freq/f->Q;
+    center_freq = (double)f->r_center_freq / (double)f->r_samp_freq;
+    bandwidth = center_freq / (double)f->Q;
 
-	a = (biqdRealtype)tan( (biqdRealtype)PI*(center_freq - (biqdRealtype)0.25) );		/* Warp factor */
-	asq = a*a;
-	A = (biqdRealtype)pow((biqdRealtype)10.0, (biqdRealtype)f->boost/(biqdRealtype)20.0);		/* Cvrt dB to factor */
-	if (f->boost < (realtype)6.0 && f->boost > (realtype)-6.0) 
-		F = (biqdRealtype)sqrt(A);
-	else if (A > (biqdRealtype)1.0) 
-		F = A/(biqdRealtype)sqrt(2.0);
-	else F = A * (biqdRealtype)sqrt(2.0);
+	a = tan(PI * (center_freq - 0.25));		/* Warp factor */
+	asq = a * a;
+	A = pow(10.0, (double)f->boost / 20.0);		/* Cvrt dB to factor */
+	if (f->boost < (realtype)6.0 && f->boost > (realtype)-6.0)
+		F = sqrt(A);
+	else if (A > 1.0)
+		F = A / sqrt(2.0);
+	else F = A * sqrt(2.0);
 		/* If |boost/cut| < 6dB, then doesn't make sense to use 3dB pt.
 		   use of root makes bandedge at half the boost/cut amount
 		 */
 	xfmbw = filtBW2ANGLE(a, bandwidth);
 
-	C = (biqdRealtype)1.0 / (biqdRealtype)tan((biqdRealtype)(2*PI)*xfmbw);	/* co-tangent of angle */
-	F2 = F*F;
-	tmp = A*A - F2;
-	if (fabs(tmp) <= SPN)
+	C = 1.0 / tan(2.0 * PI * xfmbw);	/* co-tangent of angle */
+	F2 = F * F;
+	tmp = A * A - F2;
+	/* Near A*A == F2 the quotient below is dominated by rounding and the
+	 * original code fell back to C; use a relative threshold (the old
+	 * absolute SPN test could never fire for typical A) and clamp the
+	 * radicand so sqrt(negative) cannot produce NaN at tiny boosts. */
+	if (fabs(tmp) <= 1e-12 * fmax(1.0, A * A))
 		alphad = C;
-	else 
-		alphad = (biqdRealtype)sqrt( C*C * (F2 - (biqdRealtype)1.0) / tmp);
-	alphan = A*alphad;
+	else
+		alphad = sqrt(fmax(0.0, C * C * (F2 - 1.0) / tmp));
+	alphan = A * alphad;
 
-	a2plus1 = (biqdRealtype)1.0 + asq;
-	ma2plus1 = (biqdRealtype)1.0 - asq;
-	f->b0 = (realtype)(a2plus1 + alphan*ma2plus1);
-	f->b1 = (realtype)((biqdRealtype)4.0*a);
-	f->b2 = (realtype)(a2plus1 - alphan*ma2plus1);
+	a2plus1 = 1.0 + asq;
+	ma2plus1 = 1.0 - asq;
+	f->b0 = (realtype)(a2plus1 + alphan * ma2plus1);
+	f->b1 = (realtype)(4.0 * a);
+	f->b2 = (realtype)(a2plus1 - alphan * ma2plus1);
 
-	a0 = (realtype)(a2plus1 + alphad*ma2plus1);
-	f->a2 = (realtype)(a2plus1 - alphad*ma2plus1);
+	a0 = a2plus1 + alphad * ma2plus1;
+	f->a2 = (realtype)(a2plus1 - alphad * ma2plus1);
 
 	/* Normalize a0 */
-	recipa0 = (biqdRealtype)1.0/(biqdRealtype)a0;
-	f->b0 = (realtype)((biqdRealtype)f->b0 * recipa0);
-	f->b1 = (realtype)((biqdRealtype)f->b1 * recipa0);
-	f->b2 = (realtype)((biqdRealtype)f->b2 * recipa0);
+	recipa0 = 1.0 / a0;
+	f->b0 = (realtype)((double)f->b0 * recipa0);
+	f->b1 = (realtype)((double)f->b1 * recipa0);
+	f->b2 = (realtype)((double)f->b2 * recipa0);
 	f->a1 = f->b1;
-	f->a2 = (realtype)((biqdRealtype)f->a2 * recipa0);
+	f->a2 = (realtype)((double)f->a2 * recipa0);
   }
 		
   return(OKAY);
@@ -290,10 +307,13 @@ int filtCalcShelf(struct filt2ndOrderBoostCutShelfFilterType *f,
 
 	F2 = F*F;
 	tmp = A*A - F2;
-	if (fabs(tmp) <= SPN) 
+	/* Same relative-threshold guard as filtCalcParametric: the old
+	 * absolute SPN test could never fire, and pow() of a negative
+	 * quotient yields NaN. */
+	if (fabs(tmp) <= 1e-12f * fmaxf(1.0f, A * A))
 		gammad = (biqdRealtype)1.0;
-	else 
-		gammad = (biqdRealtype)pow( (F2 - (biqdRealtype)1.0)/tmp, (biqdRealtype)0.25);  /* Fourth root */
+	else
+		gammad = (biqdRealtype)pow(fmax(0.0, (double)((F2 - (biqdRealtype)1.0) / tmp)), (biqdRealtype)0.25);  /* Fourth root */
 	gamman = (biqdRealtype)sqrt(A)*gammad;
 
 	/* Once for the numerator */
