@@ -480,7 +480,7 @@ export component EqualizerPanel inherits Rectangle {
                         if (root.enabled && root.keyboard-enabled) { root.band-reset(i); }
                     }
                     pointer-event(event) => {
-                        if (event.kind == PointerEventKind.move) {
+                        if (event.kind == PointerEventKind.move && root.enabled && root.keyboard-enabled) {
                             root.active-band = i;
                             root.band-hovered(i);
                         }
