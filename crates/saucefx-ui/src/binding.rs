@@ -421,7 +421,8 @@ pub fn device_display(raw: &str) -> (String, String) {
         };
         return (label.to_string(), "Audio output".to_string());
     }
-    let built_in = device.eq_ignore_ascii_case("built-in audio");
+    let built_in = device.eq_ignore_ascii_case("built-in audio")
+        || device.eq_ignore_ascii_case("built in audio");
     if built_in
         && (port.is_empty()
             || ["line out", "speaker", "speakers", "analog output"]

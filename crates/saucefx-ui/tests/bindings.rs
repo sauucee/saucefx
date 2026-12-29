@@ -2325,6 +2325,11 @@ fn output_display_rewrites_raw_sink_strings_like_the_reference() {
         device_display("Built-in Audio Analog Stereo"),
         ("Speakers".to_string(), "Built-in audio".to_string())
     );
+    // Space variant: "Built in Audio" also matches (React regex ^built[- ]in audio$).
+    assert_eq!(
+        device_display("Built in Audio Analog Stereo"),
+        ("Speakers".to_string(), "Built-in audio".to_string())
+    );
     // Raw sink names become friendly device labels.
     assert_eq!(
         device_display("alsa_output.usb-DAC.analog-stereo"),
