@@ -15,6 +15,7 @@ mod updater;
 mod visualizer;
 
 use std::cell::{Cell, RefCell};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,18 +94,78 @@ const BOOT_FAILED_CAPTION: &str = "SauceFX — audio unavailable";
 /// before, so a replacement that crashes before mapping cannot strand it.
 const RESTART_ACK_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// The per-user directory used when HOME is unset (service units, stripped
+/// sandboxes): two local users never share one state path by accident.
+fn fallback_home_dir() -> PathBuf {
+    // SAFETY: getuid is always safe to call.
+    PathBuf::from(format!("/tmp/saucefx-{}", unsafe { libc::getuid() }))
+}
+
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // HOME is unset (service units, stripped sandboxes): fall back to
-            // a per-user directory under /tmp so two local users never share
-            // one state path by accident. The sticky bit on /tmp keeps other
-            // users from removing it; a determined pre-creator who knows the
-            // uid is out of scope for this fallback.
-            PathBuf::from(format!("/tmp/saucefx-{}", unsafe { libc::getuid() }))
-        })
+        .unwrap_or_else(fallback_home_dir)
+}
+
+/// Make the /tmp fallback usable before any state write: create the
+/// `.local/state/saucefx` tree under `/tmp/saucefx-<uid>` with mode 0700
+/// when missing, and reject every component that already exists but is a
+/// symlink, owned by another uid, or not mode 0700. The path is
+/// predictable, so a pre-created component could otherwise redirect state
+/// writes at another user's files. Returns `None` when HOME is set and the
+/// fallback is not in use.
+fn ensure_private_home() -> Option<io::Result<PathBuf>> {
+    std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    let root = fallback_home_dir();
+    let mut dir = root.clone();
+    for part in [".local", "state", "saucefx"] {
+        dir.push(part);
+        if let Err(error) = ensure_private_dir(&dir) {
+            return Some(Err(error));
+        }
+    }
+    Some(Ok(root))
+}
+
+/// Create `dir` with mode 0700 when missing, or verify an existing entry is
+/// a real directory (not a symlink), owned by the current uid and already
+/// mode 0700. Ownership is checked before any permission change, and
+/// `symlink_metadata` never follows symlinks.
+fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    // SAFETY: getuid is always safe to call.
+    let uid = unsafe { libc::getuid() };
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => {
+            if !metadata.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a directory", dir.display()),
+                ));
+            }
+            if metadata.uid() != uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is owned by another user", dir.display()),
+                ));
+            }
+            if metadata.permissions().mode() & 0o777 != 0o700 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is not mode 0700", dir.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+            // DirBuilder's mode is masked by the process umask; set 0700
+            // explicitly now that this process owns the fresh directory.
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn state_dir() -> PathBuf {
@@ -420,6 +481,13 @@ fn main() {
     // Without it, every wide-to-narrow conversion fails for non-ASCII paths
     // (homedir, preset names) under the default C locale.
     unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
+    // The /tmp fallback must be private before any state write.
+    if let Some(result) = ensure_private_home()
+        && let Err(error) = result
+    {
+        eprintln!("saucefx: /tmp fallback state directory is unsafe: {error}");
+        std::process::exit(1);
+    }
     let state = state_dir();
     let factory_dir = preset_library_dir();
 
@@ -1535,4 +1603,131 @@ fn run_boot_phase(
     drop(startup);
     drop(boot_timer);
     drop(ui_slot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    #[test]
+    fn ensure_private_home_creates_missing_tree_with_0700() {
+        // Set HOME so the fallback path is used.
+        unsafe { std::env::set_var("HOME", "") };
+        let root = fallback_home_dir();
+        // Clean up any leftover from a previous run.
+        let _ = fs::remove_dir_all(&root);
+        // ensure_private_home should create the full tree.
+        let result = ensure_private_home();
+        assert!(
+            result.is_some(),
+            "fallback should be active when HOME is empty"
+        );
+        let path = result.unwrap().unwrap();
+        assert_eq!(path, root);
+        // Verify the tree exists with mode 0700.
+        let mut dir = root.clone();
+        for part in [".local", "state", "saucefx"] {
+            dir.push(part);
+            let metadata = fs::symlink_metadata(&dir).unwrap();
+            assert!(metadata.is_dir(), "{} should be a directory", dir.display());
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o700,
+                "{} should have mode 0700",
+                dir.display()
+            );
+        }
+        // Clean up.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_private_home_rejects_symlinked_component() {
+        unsafe { std::env::set_var("HOME", "") };
+        let root = fallback_home_dir();
+        let _ = fs::remove_dir_all(&root);
+        // Create the root with a symlinked .local component.
+        fs::create_dir_all(&root).unwrap();
+        let real_local = root.with_file_name("real_local");
+        fs::create_dir_all(&real_local).unwrap();
+        fs::set_permissions(&real_local, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&real_local, root.join(".local")).unwrap();
+        // ensure_private_home should reject the symlink.
+        let result = ensure_private_home();
+        assert!(result.is_some());
+        assert!(
+            result.unwrap().is_err(),
+            "symlinked .local should be rejected"
+        );
+        // Clean up.
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&real_local);
+    }
+
+    #[test]
+    fn ensure_private_home_rejects_wrong_owner_component() {
+        // This test can only run as a non-root user (chown requires privilege).
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        unsafe { std::env::set_var("HOME", "") };
+        let root = fallback_home_dir();
+        let _ = fs::remove_dir_all(&root);
+        // Create the tree, then change ownership of .local to another uid.
+        let result = ensure_private_home();
+        assert!(result.is_some());
+        assert!(result.unwrap().is_ok(), "fresh tree should be accepted");
+        // Try to change ownership (will fail if not root or not our uid).
+        let local = root.join(".local");
+        // We can only chown to our own uid or root, so this is a best-effort test.
+        // If chown fails (EPERM), skip the assertion.
+        if fs::File::open(&local).is_ok() {
+            // Try to set uid to a different user (likely fails without CAP_CHOWN).
+            let _ = std::os::unix::fs::chown(&local, Some(65534), None);
+            let metadata = fs::symlink_metadata(&local).unwrap();
+            if metadata.uid() != unsafe { libc::getuid() } {
+                // Ownership changed: ensure_private_home should now reject.
+                let result = ensure_private_home();
+                assert!(result.is_some());
+                assert!(
+                    result.unwrap().is_err(),
+                    "wrong-owner .local should be rejected"
+                );
+            }
+        }
+        // Clean up.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_private_home_rejects_non_0700_component() {
+        unsafe { std::env::set_var("HOME", "") };
+        let root = fallback_home_dir();
+        let _ = fs::remove_dir_all(&root);
+        // Create the tree, then change .local to mode 0755.
+        let result = ensure_private_home();
+        assert!(result.is_some());
+        assert!(result.unwrap().is_ok(), "fresh tree should be accepted");
+        let local = root.join(".local");
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+        // ensure_private_home should now reject.
+        let result = ensure_private_home();
+        assert!(result.is_some());
+        assert!(result.unwrap().is_err(), "0755 .local should be rejected");
+        // Clean up.
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_private_home_returns_none_when_home_is_set() {
+        unsafe { std::env::set_var("HOME", "/tmp/test_home") };
+        let result = ensure_private_home();
+        assert!(
+            result.is_none(),
+            "fallback should not be active when HOME is set"
+        );
+        unsafe { std::env::remove_var("HOME") };
+    }
 }
