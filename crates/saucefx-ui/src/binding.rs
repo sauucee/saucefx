@@ -2014,7 +2014,6 @@ impl UiBinding {
             let width = geometry::EQ_VIEW_WIDTH;
             let path = eq_path(&gains, width);
             window.set_eq_curve(path.as_str().into());
-            window.set_eq_curve_fill(close_eq_path(path, width).into());
         }
         window.set_eq_readout(self.eq_readout().into());
     }
@@ -2590,17 +2589,6 @@ fn eq_path(gains: &[f32; BAND_COUNT], width: f32) -> String {
 /// Build the EQ trace as the source's cubic path in its 1000x200 virtual space.
 pub fn eq_curve_commands(gains: &[f32; BAND_COUNT], width: f32, _height: f32) -> String {
     eq_path(gains, width)
-}
-
-/// The same trace closed down to the plot bottom at both plot edges.
-pub fn eq_curve_fill_commands(gains: &[f32; BAND_COUNT], width: f32, _height: f32) -> String {
-    close_eq_path(eq_path(gains, width), width)
-}
-
-fn close_eq_path(mut path: String, width: f32) -> String {
-    let bottom = geometry::EQ_PLOT_BOTTOM;
-    let _ = write!(path, " L {width:.2} {bottom:.2} L 0.00 {bottom:.2} Z");
-    path
 }
 
 /// ARGB word -> Slint colour.

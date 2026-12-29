@@ -10,7 +10,7 @@
 mod support;
 
 use saucefx_ui::AppWindow;
-use saucefx_ui::binding::{EditOutcome, UiBinding, eq_curve_commands, eq_curve_fill_commands};
+use saucefx_ui::binding::{EditOutcome, UiBinding, eq_curve_commands};
 use slint::ComponentHandle;
 use slint::Model;
 
@@ -177,10 +177,6 @@ fn scenario_control_models() {
     assert_eq!(
         first.get_eq_curve(),
         eq_curve_commands(&edited, 1000.0, 200.0)
-    );
-    assert_eq!(
-        first.get_eq_curve_fill(),
-        eq_curve_fill_commands(&edited, 1000.0, 200.0)
     );
     first.invoke_effect_reset(2);
     first.invoke_eq_band_reset(7);

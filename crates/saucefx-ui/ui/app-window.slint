@@ -74,7 +74,6 @@ export component AppWindow inherits Window {
     in property <[string]> effect-labels: ["0", "0", "0", "0", "0"];
     in property <[float]> eq-gains: [];
     in property <string> eq-curve: "";
-    in property <string> eq-curve-fill: "";
     in property <[string]> eq-labels: ["20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "16k", "20k"];
     in property <[string]> eq-band-labels;
     in property <[string]> eq-band-value-texts;
@@ -373,7 +372,6 @@ export component AppWindow inherits Window {
                             band-hovered(index) => { root.eq-band-hovered(index); }
                             band-blurred(index) => { root.eq-band-blurred(index); }
                             curve-commands: root.eq-curve;
-                            fill-commands: root.eq-curve-fill;
                             enabled: root.power;
                             band-stepped(i, d) => { root.eq-band-stepped(i, d); }
                             band-reset(i) => { root.eq-band-reset(i); }

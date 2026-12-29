@@ -8,7 +8,7 @@ use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT};
 use saucefx_ui::binding::{
     ACCENT_ROSE, EditOutcome, FACTORY_PRESET_COUNT, MenuRow, PresetFixture, SPECTRUM_BANDS,
     SPECTRUM_HISTORY, SPECTRUM_SLOTS, SpectrumHistory, TOAST_DURATION_MS, UiBinding, argb_to_color,
-    color_to_argb, eq_curve_commands, eq_curve_fill_commands, factory_fixtures, format_gain,
+    color_to_argb, eq_curve_commands, factory_fixtures, format_gain,
 };
 
 const BLUE: u32 = 0xff3b82f6;
@@ -508,15 +508,6 @@ fn eq_curve_preserves_straight_profiles() {
             segment.bend(0.5).abs() < 2e-5,
             "a straight ramp stays straight"
         );
-    }
-}
-
-#[test]
-fn eq_fill_uses_the_exact_same_trace_before_closing_to_the_plot_bottom() {
-    for (_, gains) in eq_profiles() {
-        let curve = eq_curve_commands(&gains, 1000.0, 200.0);
-        let fill = eq_curve_fill_commands(&gains, 1000.0, 200.0);
-        assert_eq!(fill, format!("{curve} L 1000.00 188.00 L 0.00 188.00 Z"));
     }
 }
 
