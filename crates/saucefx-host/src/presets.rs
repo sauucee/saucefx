@@ -157,11 +157,24 @@ pub fn read_validated_preset(path: &Path) -> Option<String> {
     const MAX: u64 = 1024 * 1024;
     let mut text = String::new();
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        // Refuse a symlink at the final path component: a link planted in a
+        // scanned or imported directory must not be followed to a
+        // valid-looking .fac elsewhere and copied under the link's name.
+        // O_NOFOLLOW makes the open fail (ELOOP) instead of chasing it.
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
         .ok()?;
+    // The fd is already open, so a race that swaps the path afterwards
+    // cannot redirect the read. Confirm the opened inode itself is a
+    // regular file (not a fifo, device or socket that slipped past the
+    // metadata() check above) before reading it.
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 || !libc::S_ISREG(st.st_mode) {
+        return None;
+    }
     if !file.metadata().ok()?.is_file() {
         return None;
     }
