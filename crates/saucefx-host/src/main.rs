@@ -15,6 +15,7 @@ mod updater;
 mod visualizer;
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -108,6 +109,14 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(fallback_home_dir)
 }
 
+/// Pure HOME-gating predicate: returns true when the HOME value is set and
+/// non-empty, i.e. the /tmp fallback is NOT in use. Takes the value as a
+/// parameter so tests can exercise both branches without touching the
+/// process-global environment.
+fn home_is_set_and_nonempty(home: Option<&OsStr>) -> bool {
+    home.is_some_and(|h| !h.is_empty())
+}
+
 /// Make the /tmp fallback usable before any state write: create the
 /// `.local/state/saucefx` tree under `/tmp/saucefx-<uid>` with mode 0700
 /// when missing, and reject every component that already exists but is a
@@ -116,7 +125,10 @@ fn home_dir() -> PathBuf {
 /// writes at another user's files. Returns `None` when HOME is set and the
 /// fallback is not in use.
 fn ensure_private_home() -> Option<io::Result<PathBuf>> {
-    std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    let home = std::env::var_os("HOME").as_deref();
+    if home_is_set_and_nonempty(home) {
+        return None;
+    }
     let root = fallback_home_dir();
     if let Err(error) = ensure_private_tree(&root) {
         return Some(Err(error));
@@ -1736,23 +1748,24 @@ mod tests {
 
     #[test]
     fn ensure_private_home_returns_none_when_home_is_set() {
-        // This test checks the gating logic without relying on a real HOME.
-        // We verify that ensure_private_home returns None when HOME is set
-        // by checking the filter logic directly.
-        let home_value = std::env::var_os("HOME");
-        let is_set = home_value.as_ref().map(|h| !h.is_empty()).unwrap_or(false);
+        // The gating predicate is the whole fallback decision: ensure_private_home
+        // returns None when the predicate is true. Test the pure predicate
+        // directly so both branches are covered without mutating process-global HOME.
+        let set = Some(OsStr::new("/home/tester"));
+        assert!(
+            home_is_set_and_nonempty(set),
+            "HOME set and non-empty: fallback must not be used"
+        );
 
-        // The function should return None when HOME is set (non-empty).
-        // We can't easily test this without mutating the global HOME, so we
-        // verify the filter logic: `var_os("HOME").filter(|home| !home.is_empty())?`
-        // returns None (via the ?) when the filter rejects the value.
-        if is_set {
-            // HOME is currently set: ensure_private_home should return None.
-            // But we can't call it without affecting the real environment, so
-            // we just verify the filter semantics here.
-            assert!(home_value.is_some(), "HOME should be set in this scenario");
-        }
-        // This test is more of a documentation check; the real gating is
-        // tested implicitly by the tree tests which don't touch HOME.
+        let empty = Some(OsStr::new(""));
+        assert!(
+            !home_is_set_and_nonempty(empty),
+            "HOME set but empty: fallback must be used"
+        );
+
+        assert!(
+            !home_is_set_and_nonempty(None),
+            "HOME unset: fallback must be used"
+        );
     }
 }
