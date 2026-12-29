@@ -1093,9 +1093,15 @@ static void render_process(void *data)
 		const std::uint64_t last_push_ns =
 			a->gap_last_capture_push_ns.load(std::memory_order_relaxed);
 		if (last_push_ns) {
-			const std::uint64_t age_frames =
-				a->gap_render_frames_consumed.load(std::memory_order_relaxed) -
+			/* Two relaxed atomics are not read atomically as a pair:
+			 * capture can push between the loads, so a torn read can
+			 * make the consumed counters appear to go backwards.
+			 * Saturate at zero instead of wrapping. */
+			const std::uint64_t consumed =
+				a->gap_render_frames_consumed.load(std::memory_order_relaxed);
+			const std::uint64_t at_push =
 				a->gap_last_capture_push_render_consumed.load(std::memory_order_relaxed);
+			const std::uint64_t age_frames = consumed >= at_push ? consumed - at_push : 0;
 			a->gap_underrun_last_capture_age_frames.store(age_frames, std::memory_order_relaxed);
 			gap_note_max(&a->gap_underrun_max_capture_age_frames, age_frames);
 			const std::uint64_t now_ns =
