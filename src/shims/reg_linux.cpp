@@ -688,14 +688,71 @@ void deferHotWrite(int idx, int64_t raw)
 	g_flush_signal.post();
 }
 
+/* Generic RT deferral for writes that miss the hot fast path: non-hot keys
+ * (e.g. longest_buffer_msecs) and non-canonical hot values. The audio thread
+ * must never take StoreLock or touch the file, so the entry is copied into a
+ * fixed-size slot and the flusher applies it off the RT thread. Slots are
+ * claimed with a CAS from EMPTY to FILLING, so producers never race the
+ * consumer, which only retires READY slots. A full queue or an oversized
+ * key/value reports NOT_OKAY instead of blocking. */
+struct DeferredRawWrite {
+	std::atomic<int> state{0}; /* 0 empty, 1 filling, 2 ready */
+	int root = 0;
+	wchar_t key[256] = {};
+	wchar_t value[64] = {};
+};
+DeferredRawWrite g_deferred_raw[8];
+
+bool anyDeferredDirty()
+{
+	for (const auto &slot : g_deferred_raw)
+		if (slot.state.load(std::memory_order_acquire) == 2)
+			return true;
+	return false;
+}
+
+bool deferRawWrite(int root, const wchar_t *key, const wchar_t *value)
+{
+	if (key == NULL || value == NULL ||
+	    wcsnlen(key, sizeof(g_deferred_raw[0].key) / sizeof(wchar_t)) ==
+		    sizeof(g_deferred_raw[0].key) / sizeof(wchar_t) ||
+	    wcsnlen(value, sizeof(g_deferred_raw[0].value) / sizeof(wchar_t)) ==
+		    sizeof(g_deferred_raw[0].value) / sizeof(wchar_t))
+		return false;
+	/* Mirror upsertOne's row-safety checks so a deferred entry can never
+	 * corrupt the text store when the flusher applies it. */
+	for (const wchar_t *p = key; *p; ++p)
+		if (*p == L'\n' || *p == L'	')
+			return false;
+	for (const wchar_t *p = value; *p; ++p)
+		if (*p == L'\n')
+			return false;
+	for (auto &slot : g_deferred_raw) {
+		int expected = 0;
+		if (!slot.state.compare_exchange_strong(expected, 1,
+							std::memory_order_acq_rel))
+			continue;
+		slot.root = root;
+		wcsncpy(slot.key, key, sizeof(slot.key) / sizeof(wchar_t) - 1);
+		slot.key[sizeof(slot.key) / sizeof(wchar_t) - 1] = 0;
+		wcsncpy(slot.value, value, sizeof(slot.value) / sizeof(wchar_t) - 1);
+		slot.value[sizeof(slot.value) / sizeof(wchar_t) - 1] = 0;
+		slot.state.store(2, std::memory_order_release);
+		g_flush_signal.post();
+		return true;
+	}
+	return false;
+}
+
 bool drainDeferredWrites(bool background = false)
 {
-	if (!anyHotDirty())
+	if (!anyHotDirty() && !anyDeferredDirty())
 		return true;
 	/* Serialize the snapshot with GUI writes and other drains. RT writers
 	 * can keep replacing a pending value throughout the disk operation. */
 	StoreLock lock;
-	if ((background && g_open_batches) || !anyHotDirty())
+	if ((background && g_open_batches) ||
+	    (!anyHotDirty() && !anyDeferredDirty()))
 		return true;
 	// Mark failures before releasing StoreLock so a successful GUI save
 	// cannot race past the worker's transition into its retry wait.
@@ -719,8 +776,31 @@ bool drainDeferredWrites(bool background = false)
 		formatHotValue(pending[i], g_hot[i].is_float2, value, 48);
 		modified |= putEntry(std::wstring(kHotPrefix) + g_hot[i].suffix, value);
 	}
+	/* Deferred RT writes that missed the hot fast path. Copy the READY
+	 * slots now; they stay claimed until the save below succeeds, so a
+	 * producer cannot overwrite an entry being applied. */
+	struct RawPending {
+		DeferredRawWrite *slot;
+		int root;
+		std::wstring key;
+		std::wstring value;
+	};
+	std::vector<RawPending> raw_pending;
+	for (auto &slot : g_deferred_raw) {
+		if (slot.state.load(std::memory_order_acquire) != 2)
+			continue;
+		raw_pending.push_back(
+			{&slot, slot.root, std::wstring(slot.key), std::wstring(slot.value)});
+		modified |= putEntry(std::to_wstring(slot.root) + L"|" + slot.key,
+				     slot.value);
+	}
 	if (modified && !saveStore(path))
 		return failed();
+	/* Retire only after the save succeeded (or was unnecessary because
+	 * every entry already matched). A failed save leaves the slots READY
+	 * for the next drain. */
+	for (const auto &entry : raw_pending)
+		entry.slot->state.store(0, std::memory_order_release);
 	/* Recovery may have brought back a different registry. Refresh its
 	 * other controls too, without overwriting newer in-memory edits. */
 	if (changed)
@@ -930,18 +1010,27 @@ int PT_DECLSPEC regCreateKey_Wide(int root, wchar_t *wcp_key_path, wchar_t *wcp_
 	/* Phase 2: on the RT audio thread, a write to a primed hot key updates
 	 * the mirror slot atomically and marks it dirty for the non-RT flusher
 	 * -- no StoreLock, no file I/O, no allocation. The next RT read sees
-	 * the new value immediately. Non-canonical values (never produced by
-	 * the DSP) and non-hot keys keep the synchronous locked path so exact
-	 * strings and unknown keys stay correct. */
-	if (g_rt_thread && root == REG_CURRENT_USER &&
+	 * the new value immediately. A non-hot key is deferred into a
+	 * fixed-size slot for the flusher instead of taking the synchronous
+	 * locked path, so the audio callback never blocks on the store.
+	 * Non-canonical hot values (never produced by the DSP) still take the
+	 * locked path so the exact string is stored. */
+	if (g_rt_thread &&
 	    g_mirror_primed.load(std::memory_order_acquire)) {
-		int idx = matchHotKey(wcp_key_path);
+		const int idx = root == REG_CURRENT_USER
+					? matchHotKey(wcp_key_path)
+					: -1;
 		if (idx >= 0) {
 			int64_t raw = 0;
 			if (parseHotValue(idx, wcp_value ? wcp_value : L"", &raw)) {
 				deferHotWrite(idx, raw);
 				return OKAY;
 			}
+		} else {
+			return deferRawWrite(root, wcp_key_path,
+					     wcp_value ? wcp_value : L"")
+				       ? OKAY
+				       : NOT_OKAY;
 		}
 	}
 	if (wcsnlen(wcp_key_path, kMaxStoreRowBytes) == kMaxStoreRowBytes ||
@@ -991,6 +1080,15 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 		/* Non-canonical external value: fall through to locked
 		 * lookup so the caller receives the exact stored string. */
 	}
+
+	/* RT confinement for non-hot keys: once the mirror is primed, the
+	 * audio thread never takes StoreLock for a key outside the hot
+	 * table. Such reads report absent and session readers fall back to
+	 * their defaults. Non-canonical hot values keep the locked exact-
+	 * string fallback below. */
+	if (g_rt_thread && idx < 0 &&
+	    g_mirror_primed.load(std::memory_order_acquire))
+		return OKAY;
 
 	std::wstring value;
 	if (!lookup(root, std::wstring(wcp_key), &value))
