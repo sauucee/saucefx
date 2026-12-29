@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <atomic>
 #include <memory>
@@ -365,6 +366,33 @@ struct FXPW {
 	std::atomic<long long> frames_captured{0};
 	std::atomic<long long> frames_dropped{0};
 	std::atomic<long long> underruns{0};
+	/* Gap instrumentation (relaxed atomics only; read unlocked via
+	 * fxpw_get_stats). Distinguishes capture stalls (underrun with a
+	 * stale last-capture-push) from render-side discards and
+	 * consuming-flag skips. Instrumentation only: no zeroing, gate
+	 * or discard behaviour is changed. */
+	std::atomic<std::uint64_t> gap_underrun_max_shortfall{0};
+	std::atomic<std::uint64_t> gap_underrun_last_capture_age_frames{0};
+	std::atomic<std::uint64_t> gap_underrun_max_capture_age_frames{0};
+	std::atomic<std::uint64_t> gap_underrun_last_capture_age_ms{0};
+	std::atomic<std::uint64_t> gap_underrun_max_capture_age_ms{0};
+	std::atomic<std::uint64_t> gap_invalid_empty{0};
+	std::atomic<std::uint64_t> gap_invalid_corrupted{0};
+	std::atomic<std::uint64_t> gap_discard_stale_events{0};
+	std::atomic<std::uint64_t> gap_discard_stale_frames{0};
+	std::atomic<std::uint64_t> gap_trim_backlog_events{0};
+	std::atomic<std::uint64_t> gap_trim_backlog_frames{0};
+	std::atomic<std::uint64_t> gap_discard_before_events{0};
+	std::atomic<std::uint64_t> gap_discard_before_frames{0};
+	std::atomic<std::uint64_t> gap_ring_flush_events{0};
+	std::atomic<std::uint64_t> gap_ring_flush_frames{0};
+	std::atomic<std::uint64_t> gap_invalidate_events{0};
+	std::atomic<std::uint64_t> gap_consuming_skips{0};
+	/* Capture-age bookkeeping: render frames consumed since the last
+	 * successful capture push, plus that push's monotonic timestamp. */
+	std::atomic<std::uint64_t> gap_render_frames_consumed{0};
+	std::atomic<std::uint64_t> gap_last_capture_push_render_consumed{0};
+	std::atomic<std::uint64_t> gap_last_capture_push_ns{0};
 	double stats_ms;
 
 	bool quiet;
@@ -607,6 +635,26 @@ static void invalidate_gate(FXPW *a)
 /* ------------------------------------------------------------------ */
 /* capture stream: SauceFX sink monitor -> DSP -> ring                */
 
+/* Relaxed-only gap-counter helpers: one atomic op per event, no locks. */
+static void gap_note_max(std::atomic<std::uint64_t> *slot, std::uint64_t value)
+{
+	std::uint64_t current = slot->load(std::memory_order_relaxed);
+	while (value > current &&
+	       !slot->compare_exchange_weak(current, value,
+					    std::memory_order_relaxed,
+					    std::memory_order_relaxed)) {
+	}
+}
+
+static void gap_note_discard(std::atomic<std::uint64_t> *events,
+			     std::atomic<std::uint64_t> *frames, size_t count)
+{
+	if (count) {
+		events->fetch_add(1, std::memory_order_relaxed);
+		frames->fetch_add((std::uint64_t)count, std::memory_order_relaxed);
+	}
+}
+
 static void capture_process(void *data)
 {
 	FXPW *a = (FXPW *)data;
@@ -637,6 +685,12 @@ static void capture_process(void *data)
 	invalid_flags |= SPA_CHUNK_FLAG_EMPTY;
 #endif
 	if (d->chunk->flags & invalid_flags) {
+#ifdef SPA_CHUNK_FLAG_EMPTY
+		if (d->chunk->flags & SPA_CHUNK_FLAG_EMPTY)
+			a->gap_invalid_empty.fetch_add(1, std::memory_order_relaxed);
+#endif
+		if (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)
+			a->gap_invalid_corrupted.fetch_add(1, std::memory_order_relaxed);
 		src = a->capture_scratch;
 		memset(src, 0, d->chunk->size);
 	} else if (!(d->flags & SPA_DATA_FLAG_WRITABLE)) {
@@ -735,13 +789,26 @@ static void capture_process(void *data)
 	const bool rendering = a->has_render.load(std::memory_order_acquire);
 	size_t discarded = 0;
 	size_t wrote = rendering ? ring_push(&a->ring, src, (size_t)frames, &discarded) : 0;
+	if (discarded)
+		gap_note_discard(&a->gap_discard_stale_events, &a->gap_discard_stale_frames, discarded);
+	if (wrote) {
+		a->gap_last_capture_push_render_consumed.store(
+			a->gap_render_frames_consumed.load(std::memory_order_relaxed),
+			std::memory_order_relaxed);
+		a->gap_last_capture_push_ns.store(
+			(std::uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+			std::memory_order_relaxed);
+	}
 	a->frames_captured += (long long)wrote;
 	if (discarded || wrote != (size_t)frames)
 		a->frames_dropped += (long long)discarded + cap - (long long)wrote;
 	// An overflow invalidates only the frames queued so far. Capture owns
 	// wr, so even a delayed notification cannot erase a newer block.
-	if (rendering && wrote < (size_t)frames)
+	if (rendering && wrote < (size_t)frames) {
+		gap_note_discard(&a->gap_discard_before_events, &a->gap_discard_before_frames,
+				 (size_t)((long)frames - (long)wrote));
 		a->ring.discard_before.store(a->ring.wr.load(std::memory_order_relaxed), std::memory_order_release);
+	}
 
 	if (a->stats && frames > 0 && (a->cap_buffers++ % 100) == 0) {
 		double sum = 0;
@@ -790,6 +857,7 @@ static void render_unavailable(FXPW *a, const char *reason)
 {
 	a->render_failed = true;
 	a->has_render.store(false, std::memory_order_release);
+	a->gap_invalidate_events.fetch_add(1, std::memory_order_relaxed);
 	ring_invalidate(&a->ring);
 	a->wake.signal();
 	log_info(a, "output stream unavailable: %s", reason);
@@ -1007,15 +1075,35 @@ static void render_process(void *data)
 		// or wake. Drop only the part before the cutoff, then allow two
 		// cycles for capture/render ordering without accumulating latency.
 		size_t discarded = ring_discard_stale(&a->ring);
-		discarded += trim_render_backlog(a, (size_t)frames);
+		gap_note_discard(&a->gap_discard_stale_events, &a->gap_discard_stale_frames, discarded);
+		const size_t trimmed = trim_render_backlog(a, (size_t)frames);
+		gap_note_discard(&a->gap_trim_backlog_events, &a->gap_trim_backlog_frames, trimmed);
+		discarded += trimmed;
 		got = ring_pop(&a->ring, (float *)d->data, (size_t)frames);
 		a->ring.consuming.clear(std::memory_order_release);
 		if (discarded)
 			a->frames_dropped += (long long)discarded;
+	} else {
+		a->gap_consuming_skips.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	if ((long)got < frames) {
 		a->underruns++;
+		gap_note_max(&a->gap_underrun_max_shortfall, (std::uint64_t)(frames - (long)got));
+		const std::uint64_t last_push_ns =
+			a->gap_last_capture_push_ns.load(std::memory_order_relaxed);
+		if (last_push_ns) {
+			const std::uint64_t age_frames =
+				a->gap_render_frames_consumed.load(std::memory_order_relaxed) -
+				a->gap_last_capture_push_render_consumed.load(std::memory_order_relaxed);
+			a->gap_underrun_last_capture_age_frames.store(age_frames, std::memory_order_relaxed);
+			gap_note_max(&a->gap_underrun_max_capture_age_frames, age_frames);
+			const std::uint64_t now_ns =
+				(std::uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			const std::uint64_t age_ms = now_ns > last_push_ns ? (now_ns - last_push_ns) / 1000000 : 0;
+			a->gap_underrun_last_capture_age_ms.store(age_ms, std::memory_order_relaxed);
+			gap_note_max(&a->gap_underrun_max_capture_age_ms, age_ms);
+		}
 		memset((uint8_t *)d->data + got * sizeof(float) * nch, 0,
 		       size_bytes - got * sizeof(float) * nch);
 	}
@@ -1025,6 +1113,7 @@ static void render_process(void *data)
 	d->chunk->size = (uint32_t)size_bytes;
 	d->chunk->stride = sizeof(float) * nch;
 	b->size = (uint64_t)frames;
+	a->gap_render_frames_consumed.fetch_add((std::uint64_t)frames, std::memory_order_relaxed);
 
 	pw_stream_queue_buffer(a->render, b);
 }
@@ -1034,7 +1123,8 @@ static void render_state_changed(void *data, enum pw_stream_state previous,
 {
 	auto *a = static_cast<FXPW *>(data);
 	if (previous == PW_STREAM_STATE_STREAMING && state == PW_STREAM_STATE_PAUSED)
-		ring_invalidate(&a->ring);
+		a->gap_invalidate_events.fetch_add(1, std::memory_order_relaxed);
+	ring_invalidate(&a->ring);
 	if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)
 		render_unavailable(a, error != nullptr ? error : "output stream disconnected");
 }
@@ -1402,8 +1492,10 @@ static void disconnect_render(FXPW *a)
 	if (!a->ring.consuming.test_and_set(std::memory_order_acquire)) {
 		const size_t dropped = ring_flush(&a->ring);
 		a->ring.consuming.clear(std::memory_order_release);
-		if (dropped)
+		if (dropped) {
+			gap_note_discard(&a->gap_ring_flush_events, &a->gap_ring_flush_frames, dropped);
 			a->frames_dropped += (long long)dropped;
+		}
 	}
 	a->render_rate_match.store(nullptr, std::memory_order_release);
 	a->render_position.store(nullptr, std::memory_order_release);
@@ -1439,6 +1531,7 @@ static bool connect_render(FXPW *a, const std::string &name, uint32_t id)
 	uint8_t pod[1024];
 	spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod, sizeof(pod));
 	const spa_pod *params[] = {stream_format(builder, a->rate.load(std::memory_order_acquire))};
+	a->gap_invalidate_events.fetch_add(1, std::memory_order_relaxed);
 	ring_invalidate(&a->ring);
 	if (pw_stream_connect(a->render, PW_DIRECTION_OUTPUT, id,
 		static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT |
