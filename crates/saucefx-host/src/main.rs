@@ -130,9 +130,81 @@ fn config_dir() -> PathBuf {
     )
 }
 
+/// A restart marker is only ever written by this process into a temp dir it
+/// created under the state dir (`tempdir_in(&state)` in the restart handler).
+/// An environment-supplied path outside the state dir or the system temp dir
+/// is not a marker the app created, so ignore it rather than create or
+/// reserve a file at an attacker-chosen location.
+fn confined_restart_path(value: &std::ffi::OsStr, state: &Path) -> Option<PathBuf> {
+    let path = PathBuf::from(value);
+    let confined = path.is_absolute()
+        && path.file_name().is_some()
+        && !path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+        && (path.starts_with(state) || path.starts_with(std::env::temp_dir()));
+    if confined {
+        Some(path)
+    } else {
+        eprintln!(
+            "saucefx: ignoring restart marker outside the state and temp directories: {}",
+            path.display()
+        );
+        None
+    }
+}
+
+/// SAUCEFX_ROOT redirects the factory preset library. In release builds only
+/// absolute paths under a known install root (or beside the executable, as
+/// the AppImage layout does) are trusted; anything else falls back to the
+/// executable-relative lookup. Debug builds accept any absolute path so
+/// developers can point at a checkout.
+fn validated_root() -> Option<PathBuf> {
+    let root = std::env::var_os("SAUCEFX_ROOT")?;
+    let root = PathBuf::from(root);
+    if !root.is_absolute() {
+        eprintln!(
+            "saucefx: ignoring non-absolute SAUCEFX_ROOT: {}",
+            root.display()
+        );
+        return None;
+    }
+    #[cfg(debug_assertions)]
+    {
+        return Some(root);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let exe = std::fs::read_link("/proc/self/exe").ok();
+        let install_roots: Vec<PathBuf> = [
+            PathBuf::from("/usr/share/saucefx"),
+            PathBuf::from("/usr/local/share/saucefx"),
+            PathBuf::from("/app/share/saucefx"),
+        ]
+        .into_iter()
+        .chain(
+            exe.iter()
+                .flat_map(|exe| exe.ancestors().skip(1).map(|dir| dir.join("share/saucefx"))),
+        )
+        .collect();
+        if install_roots.iter().any(|base| root.starts_with(base)) {
+            Some(root)
+        } else {
+            eprintln!(
+                "saucefx: ignoring SAUCEFX_ROOT outside install roots: {}",
+                root.display()
+            );
+            None
+        }
+    }
+}
+
 /// Resolve the factory library using the launch override and executable path.
 fn preset_library_dir() -> PathBuf {
-    let root = std::env::var("SAUCEFX_ROOT").ok().map(PathBuf::from);
+    let root = validated_root();
     let exe = std::fs::read_link("/proc/self/exe").ok();
     presets::library_dir(root.as_deref(), exe.as_deref())
 }
@@ -417,7 +489,7 @@ fn main() {
     let restart_launch = std::env::args_os().any(|arg| arg == "--restart-wait");
     let ready = std::env::var_os(updater::RESTART_READY_ENV)
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
+        .and_then(|path| confined_restart_path(&path, &state));
     let request = if std::env::args_os().any(|arg| arg == "--quit") {
         Request::Quit
     } else if auto_start_launch {
@@ -1442,14 +1514,11 @@ fn run_boot_phase(
             *startup.borrow_mut() = fxpw::Startup::new();
         });
     }
-    if let Some(path) =
-        std::env::var_os("SAUCEFX_RESTART_ACK_PATH").filter(|value| !value.is_empty())
+    if let Some(path) = std::env::var_os("SAUCEFX_RESTART_ACK_PATH")
+        .filter(|value| !value.is_empty())
+        .and_then(|value| confined_restart_path(&value, &state))
     {
-        acknowledge_restart(
-            window.as_weak(),
-            path.into(),
-            Instant::now() + RESTART_ACK_TIMEOUT,
-        );
+        acknowledge_restart(window.as_weak(), path, Instant::now() + RESTART_ACK_TIMEOUT);
     }
     // Second-launch markers while booting: a Quit request ends the process
     // (nothing to save or stop before the engine exists) and an Open raises
