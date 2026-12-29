@@ -694,14 +694,22 @@ void deferHotWrite(int idx, int64_t raw)
  * fixed-size slot and the flusher applies it off the RT thread. Slots are
  * claimed with a CAS from EMPTY to FILLING, so producers never race the
  * consumer, which only retires READY slots. A full queue or an oversized
- * key/value reports NOT_OKAY instead of blocking. */
+ * key/value reports NOT_OKAY instead of blocking.
+ *
+ * Slot index is not arrival order: a stale entry can sit in a high slot
+ * (e.g. a previous drain failed or was deferred) while a newer write takes
+ * a low slot. Each claim therefore takes the next value from the global
+ * sequence counter, and the drain applies READY slots lowest-sequence-first
+ * so the last write to a key always wins. */
 struct DeferredRawWrite {
 	std::atomic<int> state{0}; /* 0 empty, 1 filling, 2 ready */
+	uint64_t seq = 0; /* arrival order; written before the READY release store */
 	int root = 0;
 	wchar_t key[256] = {};
 	wchar_t value[64] = {};
 };
 DeferredRawWrite g_deferred_raw[8];
+std::atomic<uint64_t> g_deferred_seq{0};
 
 bool anyDeferredDirty()
 {
@@ -730,8 +738,12 @@ bool deferRawWrite(int root, const wchar_t *key, const wchar_t *value)
 	for (auto &slot : g_deferred_raw) {
 		int expected = 0;
 		if (!slot.state.compare_exchange_strong(expected, 1,
-							std::memory_order_acq_rel))
+						std::memory_order_acq_rel))
 			continue;
+		/* Stamp arrival order at claim time, before the fill: a claim
+		 * that loses the race to publish READY still keeps its place
+		 * behind earlier claims. */
+		slot.seq = g_deferred_seq.fetch_add(1, std::memory_order_acq_rel);
 		slot.root = root;
 		wcsncpy(slot.key, key, sizeof(slot.key) / sizeof(wchar_t) - 1);
 		slot.key[sizeof(slot.key) / sizeof(wchar_t) - 1] = 0;
@@ -776,11 +788,29 @@ bool drainDeferredWrites(bool background = false)
 		formatHotValue(pending[i], g_hot[i].is_float2, value, 48);
 		modified |= putEntry(std::wstring(kHotPrefix) + g_hot[i].suffix, value);
 	}
-	/* Deferred RT writes that missed the hot fast path. Copy the READY
-	 * slots now; they stay claimed until the save below succeeds, so a
-	 * producer cannot overwrite an entry being applied. */
+	/* Deferred RT writes that missed the hot fast path. A claim still in
+	 * FILLING has already taken its sequence number; applying a later
+	 * READY slot first would let its earlier sibling overwrite it, so let
+	 * in-flight fills settle (two bounded copies) before collecting.
+	 * Producers never take StoreLock, so this cannot deadlock. */
+	for (int spin = 0; spin < 100000; ++spin) {
+		bool filling = false;
+		for (const auto &slot : g_deferred_raw)
+			if (slot.state.load(std::memory_order_acquire) == 1) {
+				filling = true;
+				break;
+			}
+		if (!filling)
+			break;
+		std::this_thread::yield();
+	}
+	/* Copy the READY slots now; they stay claimed until the save below
+	 * succeeds, so a producer cannot overwrite an entry being applied.
+	 * Apply lowest-sequence-first: slot order is not arrival order, and
+	 * putEntry upserts, so the last write to a key must be applied last. */
 	struct RawPending {
 		DeferredRawWrite *slot;
+		uint64_t seq;
 		int root;
 		std::wstring key;
 		std::wstring value;
@@ -789,11 +819,17 @@ bool drainDeferredWrites(bool background = false)
 	for (auto &slot : g_deferred_raw) {
 		if (slot.state.load(std::memory_order_acquire) != 2)
 			continue;
-		raw_pending.push_back(
-			{&slot, slot.root, std::wstring(slot.key), std::wstring(slot.value)});
-		modified |= putEntry(std::to_wstring(slot.root) + L"|" + slot.key,
-				     slot.value);
+		raw_pending.push_back({&slot, slot.seq, slot.root,
+				       std::wstring(slot.key),
+				       std::wstring(slot.value)});
 	}
+	std::sort(raw_pending.begin(), raw_pending.end(),
+		  [](const RawPending &a, const RawPending &b) {
+			  return a.seq < b.seq;
+		  });
+	for (const auto &entry : raw_pending)
+		modified |= putEntry(std::to_wstring(entry.root) + L"|" + entry.key,
+				     entry.value);
 	if (modified && !saveStore(path))
 		return failed();
 	/* Retire only after the save succeeded (or was unnecessary because
