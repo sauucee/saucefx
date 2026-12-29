@@ -1277,6 +1277,53 @@ mod tests {
     }
 
     #[test]
+    fn runtime_only_change_on_an_empty_transaction_does_not_report_an_app_update() {
+        let running = metadata(
+            "/var/lib/flatpak",
+            APP_ID,
+            "x86_64",
+            "master",
+            RUNNING_COMMIT,
+        );
+        let deployed = format!("{running}runtime-commit={UPDATED_COMMIT}\n");
+        assert_eq!(
+            terminal_status(1, parse_deployment(deployed.as_bytes())).unwrap(),
+            UpdateStatus::UpToDate
+        );
+    }
+
+    #[test]
+    fn malformed_deployed_metadata_never_reports_success() {
+        let malformed = metadata(
+            "/var/lib/flatpak",
+            APP_ID,
+            "x86_64",
+            "master",
+            UPDATED_COMMIT,
+        )
+        .replace(&format!("app-commit={UPDATED_COMMIT}\n"), "");
+        for code in [1, 2] {
+            assert!(terminal_status(code, parse_deployment(malformed.as_bytes())).is_err());
+        }
+    }
+
+    #[test]
+    fn subpath_checkout_is_compared_by_commit_not_directory_name() {
+        let with_suffix = |commit: &str| {
+            metadata("/var/lib/flatpak", APP_ID, "x86_64", "master", commit)
+                .replace(&format!("/{commit}/files"), &format!("/{commit}-en/files"))
+        };
+        assert_eq!(
+            terminal_status(2, parse_deployment(with_suffix(RUNNING_COMMIT).as_bytes())).unwrap(),
+            UpdateStatus::UpToDate
+        );
+        assert_eq!(
+            terminal_status(2, parse_deployment(with_suffix(UPDATED_COMMIT).as_bytes())).unwrap(),
+            UpdateStatus::RestartRequired
+        );
+    }
+
+    #[test]
     fn changed_app_commit_requires_restart_even_with_the_same_version() {
         assert_eq!(
             terminal_status(2, Ok(deployment(UPDATED_COMMIT))).unwrap(),
