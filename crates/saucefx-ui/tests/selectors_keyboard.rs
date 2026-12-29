@@ -14,6 +14,7 @@ use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, PhysicalSize};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 struct Offscreen(Rc<MinimalSoftwareWindow>);
 
@@ -380,6 +381,29 @@ fn page_keys_clamp_on_a_short_list() {
         view.highlight(),
         1,
         "PageUp on a short list clamps to the first selectable row"
+    );
+}
+
+/// The typeahead prefix resets ~500ms after the last keystroke: 'e' lands
+/// on Echo, and after the idle interval 'd' starts a fresh prefix and lands
+/// on Delta instead of extending the stale prefix to "ed" (no match).
+/// The offscreen platform runs on the real clock, so a sleep past the
+/// interval plus a settle fires the reset timer; the mock-clock testing
+/// backend is not usable here (one platform per process, hunk scope).
+#[test]
+fn typeahead_prefix_resets_after_the_idle_interval() {
+    let view = View::new();
+    view.install_output_catalog(1);
+    view.open_output_menu();
+    view.key("e");
+    assert_eq!(view.highlight(), 6, "'e' lands on Echo");
+    std::thread::sleep(Duration::from_millis(700));
+    settle();
+    view.key("d");
+    assert_eq!(
+        view.highlight(),
+        5,
+        "'d' after the idle interval starts a fresh prefix and lands on Delta"
     );
 }
 
