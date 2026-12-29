@@ -2556,30 +2556,99 @@ fn eq_points(gains: &[f32; BAND_COUNT], width: f32) -> [(f64, f64); BAND_COUNT] 
     })
 }
 
-/// Use the playground's cubic handles (`site/src/lib/curve.ts`, called by
-/// EqPlayground with tension 0.8) in the desktop chart's coordinate system.
-/// Only the drawing tangents change. The curve still goes through every
-/// band's gain and has a common tangent on both sides of each interior band.
+/// Second derivatives ("moments") of the natural cubic spline through
+/// `points`, with zero second derivative at both ends. Solves the symmetric
+/// tridiagonal system for the interior knots with the Thomas algorithm.
+fn natural_spline_moments(points: &[(f64, f64)]) -> Vec<f64> {
+    let n = points.len();
+    let mut moments = vec![0.0; n];
+    if n < 3 {
+        return moments;
+    }
+    let h = |i: usize| points[i + 1].0 - points[i].0;
+    // Interior unknowns moments[1..n-1]; row i (1-based knot) is
+    // h[i-1]*m[i-1] + 2*(h[i-1]+h[i])*m[i] + h[i]*m[i+1] = rhs.
+    let m = n - 2;
+    let mut lower = vec![0.0; m];
+    let mut diag = vec![0.0; m];
+    let mut upper = vec![0.0; m];
+    let mut rhs = vec![0.0; m];
+    for k in 0..m {
+        let i = k + 1;
+        lower[k] = h(i - 1);
+        diag[k] = 2.0 * (h(i - 1) + h(i));
+        upper[k] = h(i);
+        rhs[k] = 6.0
+            * ((points[i + 1].1 - points[i].1) / h(i) - (points[i].1 - points[i - 1].1) / h(i - 1));
+    }
+    // Forward elimination (diagonally dominant: diag > |lower| + |upper|).
+    for k in 1..m {
+        let factor = lower[k] / diag[k - 1];
+        diag[k] -= factor * upper[k - 1];
+        rhs[k] -= factor * rhs[k - 1];
+    }
+    let mut interior = vec![0.0; m];
+    for k in (0..m).rev() {
+        let above = if k + 1 < m {
+            upper[k] * interior[k + 1]
+        } else {
+            0.0
+        };
+        interior[k] = (rhs[k] - above) / diag[k];
+    }
+    moments[1..n - 1].copy_from_slice(&interior);
+    moments
+}
+
+/// dy/dx of the natural cubic spline at each knot.
+fn natural_spline_slopes(points: &[(f64, f64)], moments: &[f64]) -> Vec<f64> {
+    let n = points.len();
+    let mut slopes = vec![0.0; n];
+    for i in 0..n - 1 {
+        let h = points[i + 1].0 - points[i].0;
+        if h == 0.0 {
+            continue;
+        }
+        let secant = (points[i + 1].1 - points[i].1) / h;
+        slopes[i] = secant - h * (2.0 * moments[i] + moments[i + 1]) / 6.0;
+    }
+    if n >= 2 {
+        let h = points[n - 1].0 - points[n - 2].0;
+        if h != 0.0 {
+            slopes[n - 1] = (points[n - 1].1 - points[n - 2].1) / h
+                + h * (moments[n - 2] + 2.0 * moments[n - 1]) / 6.0;
+        }
+    }
+    slopes
+}
+
+/// Natural cubic spline through every band handle: continuous first AND
+/// second derivative at every internal join, passing exactly through each
+/// band's (x, y). Each spline segment is emitted as a cubic Bézier whose
+/// parameter maps linearly onto the segment's x-range, so the Bézier
+/// control points sit one third of the way along the spline's endpoint
+/// tangents; that makes the emitted path's first and second derivatives
+/// match the spline's at the joins. Trace and fill reuse this one path.
+/// Band positions, gains, presets and audio are untouched — only drawing.
 fn eq_path(gains: &[f32; BAND_COUNT], width: f32) -> String {
-    const PLAYGROUND_TENSION: f64 = 0.8;
     let points = eq_points(gains, width);
+    let moments = natural_spline_moments(&points);
+    let slopes = natural_spline_slopes(&points, &moments);
 
     // Six decimals keep serialized control points continuous well below a
     // pixel. Both stroke and fill reuse this path.
     let mut path = String::with_capacity(72 * BAND_COUNT);
     let _ = write!(path, "M {:.6} {:.6}", points[0].0, points[0].1);
     for index in 0..points.len() - 1 {
-        let current = points[index];
-        let next = points[index + 1];
-        let previous = points[index.saturating_sub(1)];
-        let after = points.get(index + 2).unwrap_or(&next);
+        let (current, next) = (points[index], points[index + 1]);
+        let h = next.0 - current.0;
         let _ = write!(
             path,
             " C {:.6} {:.6}, {:.6} {:.6}, {:.6} {:.6}",
-            current.0 + (next.0 - previous.0) / 6.0 * PLAYGROUND_TENSION,
-            current.1 + (next.1 - previous.1) / 6.0 * PLAYGROUND_TENSION,
-            next.0 - (after.0 - current.0) / 6.0 * PLAYGROUND_TENSION,
-            next.1 - (after.1 - current.1) / 6.0 * PLAYGROUND_TENSION,
+            current.0 + h / 3.0,
+            current.1 + slopes[index] * h / 3.0,
+            next.0 - h / 3.0,
+            next.1 - slopes[index + 1] * h / 3.0,
             next.0,
             next.1
         );

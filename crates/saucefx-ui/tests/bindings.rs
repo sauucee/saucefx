@@ -295,7 +295,7 @@ fn spectrum_colours_follow_the_source_gradient_maths() {
 
 type EqPoint = [f64; 2];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct EqSegment {
     from: EqPoint,
     control1: EqPoint,
@@ -377,6 +377,8 @@ fn eq_segments(commands: &str) -> Vec<EqSegment> {
 fn eq_profiles() -> Vec<(&'static str, [f32; BAND_COUNT])> {
     let mut impulse = [0.0; BAND_COUNT];
     impulse[17] = 12.0;
+    let mut valley = [0.0; BAND_COUNT];
+    valley[17] = -12.0;
     let mut endpoints = [0.0; BAND_COUNT];
     endpoints[0] = 12.0;
     endpoints[BAND_COUNT - 1] = -12.0;
@@ -385,6 +387,7 @@ fn eq_profiles() -> Vec<(&'static str, [f32; BAND_COUNT])> {
         ("upper limit", [12.0; BAND_COUNT]),
         ("lower limit", [-12.0; BAND_COUNT]),
         ("isolated band", impulse),
+        ("isolated valley", valley),
         ("endpoints", endpoints),
         (
             "ramp",
@@ -440,10 +443,75 @@ fn eq_curve_passes_through_every_band_without_turning_back() {
 }
 
 #[test]
+fn eq_curve_is_a_natural_cubic_spline_through_every_handle() {
+    // Coordinates are serialized to six decimals, so a parsed control
+    // point is within 5e-7 of the emitted value: first-derivative jumps
+    // stay below ~3e-6 and second-derivative jumps below ~1.2e-5. The
+    // tolerances below sit just above those rounding bounds.
+    for (name, gains) in eq_profiles() {
+        for width in [480.0, 1000.0, 1600.0] {
+            let segments = eq_curve_segments(&gains, width);
+            assert_eq!(segments.len(), BAND_COUNT - 1, "{name}");
+            // Handle alignment: every segment starts/ends exactly on its
+            // band's (x, y) (same tolerance as the through-every-band test).
+            for (band, segment) in segments.iter().enumerate() {
+                for (index, point) in [(band, segment.from), (band + 1, segment.to)] {
+                    let x = (index as f64 + 0.5) / BAND_COUNT as f64 * width;
+                    let y = 12.0 + (12.0 - f64::from(gains[index])) / 24.0 * 176.0;
+                    assert!((point[0] - x).abs() < 1e-5, "{name}: band {index} x");
+                    assert!((point[1] - y).abs() < 1e-5, "{name}: band {index} y");
+                }
+            }
+            // C1 and C2 at every internal join: both the derivative vector
+            // and the second-derivative vector must match across the join.
+            for (band, pair) in segments.windows(2).enumerate() {
+                assert_eq!(pair[0].to, pair[1].from, "{name}: join {band}");
+                for axis in 0..2 {
+                    assert!(
+                        (pair[0].derivative(1.0)[axis] - pair[1].derivative(0.0)[axis]).abs()
+                            < 1e-5,
+                        "{name}: first-derivative jump at band {} axis {axis} (width {width})",
+                        band + 1
+                    );
+                    assert!(
+                        (pair[0].second_derivative(1.0)[axis]
+                            - pair[1].second_derivative(0.0)[axis])
+                            .abs()
+                            < 3e-5,
+                        "{name}: second-derivative jump at band {} axis {axis} (width {width})",
+                        band + 1
+                    );
+                }
+            }
+            // Natural boundary conditions: zero second derivative at the ends.
+            assert!(
+                segments[0]
+                    .second_derivative(0.0)
+                    .iter()
+                    .all(|v| v.abs() < 3e-5),
+                "{name}: natural start (width {width})"
+            );
+            assert!(
+                segments
+                    .last()
+                    .unwrap()
+                    .second_derivative(1.0)
+                    .iter()
+                    .all(|v| v.abs() < 3e-5),
+                "{name}: natural end (width {width})"
+            );
+        }
+    }
+}
+
+fn eq_curve_segments(gains: &[f32; BAND_COUNT], width: f64) -> Vec<EqSegment> {
+    eq_segments(&eq_curve_commands(gains, width as f32, 200.0))
+}
+
+#[test]
 fn eq_curve_has_matching_slopes_at_every_band() {
-    // The reference smoothPath is Catmull-Rom: C1 (shared knot tangents) but
-    // deliberately NOT curvature-continuous — the curvature jumps are the
-    // bendy character the reference shows.
+    // Slope (dy/dx) is the x-normalised view of the first-derivative
+    // continuity checked vector-wise above; kept as its own assertion.
     for (name, gains) in eq_profiles() {
         for width in [480.0, 1000.0, 1600.0] {
             let segments = eq_segments(&eq_curve_commands(&gains, width, 200.0));
@@ -459,35 +527,21 @@ fn eq_curve_has_matching_slopes_at_every_band() {
     }
 }
 
-/// Recorded SVG `d` from the public playground after a vertical 1 kHz drag.
-/// Compare the actual handles of all cubic segments (including both shoulders),
-/// not Rust's output against a second copy of its own formula. The website
-/// serializes its 100x100 viewBox to two decimals; normalize the desktop's
-/// different dB margins and horizontal units before comparing.
 #[test]
-fn single_band_bend_matches_the_recorded_playground_curve() {
-    let reference = eq_segments(include_str!(
-        "../../../tests/fixtures/playground-1khz-plus12.path"
-    ));
-    let mut gains = [0.0; BAND_COUNT];
-    gains[17] = 12.0;
-    for width in [480.0, 1000.0, 1600.0] {
-        let actual = eq_segments(&eq_curve_commands(&gains, width, 200.0));
-        for (band, (a, r)) in actual.iter().zip(&reference).enumerate() {
-            for (point, want) in [
-                (a.from, r.from),
-                (a.control1, r.control1),
-                (a.control2, r.control2),
-                (a.to, r.to),
-            ] {
-                let x = point[0] * 100.0 / f64::from(width);
-                let y = 50.0 + (point[1] - 100.0) * (46.0 / 88.0);
-                assert!(
-                    (x - want[0]).abs() <= 0.00501 && (y - want[1]).abs() <= 0.00501,
-                    "playground bend at band {band}: ({x}, {y}) vs {want:?}"
-                );
-            }
-        }
+fn eq_fill_trace_matches_the_curve_segment_for_segment() {
+    for (name, gains) in eq_profiles() {
+        let curve = eq_curve_commands(&gains, 1000.0, 200.0);
+        let fill = eq_curve_fill_commands(&gains, 1000.0, 200.0);
+        // The fill is the identical cubic trace (same serialized text,
+        // hence same parsed segments) plus only the bottom closure.
+        let (trace, closure) = fill.split_once(" L ").expect("fill closes downward");
+        assert_eq!(trace, curve, "{name}: fill trace differs from curve");
+        assert_eq!(closure, "1000.00 188.00 L 0.00 188.00 Z", "{name}");
+        assert_eq!(
+            eq_segments(trace),
+            eq_segments(&curve),
+            "{name}: parsed fill segments differ"
+        );
     }
 }
 
