@@ -48,6 +48,8 @@ jobs:
         run: make -C src -j2 test-eq-registry
       - name: Run valsRead(.fac) hardening regression
         run: make -C src test-vals-read
+      - name: Run misc shim behavioural tests
+        run: make -C src test-misc
       - name: Check DSP signals and audio callback latency
         run: make -C src -j2 test-dsp-signals test-audio-latency
       - name: Verify stereo playback across a full audio server restart

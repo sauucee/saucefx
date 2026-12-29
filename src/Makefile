@@ -21,6 +21,7 @@ PW_ARCHIVES := $(PWBRIDGE_LIB) $(LIB)
 EQ_REGISTRY_TEST := $(BIN)/eqregistrytest
 DSP_SIGNAL_TEST := $(BIN)/dspsignaltest
 VALS_READ_TEST := $(BIN)/valsreadtest
+MISC_TEST := $(BIN)/misctest
 EQ_RACE_ITERS ?= 250
 
 CC  := gcc
@@ -59,7 +60,7 @@ INCLUDES := -I$(SRC_DIR)/include \
 SRCS := $(shell cat $(SRC_DIR)/sources.txt)
 OBJS := $(patsubst %,$(OBJDIR)/%,$(patsubst %.cpp,%.o,$(patsubst %.c,%.o,$(SRCS))))
 
-.PHONY: all run test test-eq-registry test-dsp-signals test-vals-read test-audio-latency test-silence-gate test-output-routing rt clean
+.PHONY: all run test test-eq-registry test-dsp-signals test-vals-read test-misc test-audio-latency test-silence-gate test-output-routing rt clean
 
 # make -C src must produce both archives the Rust host links
 # (crates/saucefx-host/build.rs); the bridge half needs
@@ -114,10 +115,23 @@ $(VALS_READ_TEST): $(SRC_DIR)/harness/valsreadtest.cpp $(LIB) | $(BIN)
 test-vals-read: $(VALS_READ_TEST)
 	$(VALS_READ_TEST)
 
+# Linux POSIX shim behavioural tests (src/shims/misc_linux.cpp): link
+# against the shim object (compiled separately) to avoid the st_mtime
+# macro collision when the shim is #included.
+$(OBJDIR)/src/shims/misc_linux.o: $(SRC_DIR)/shims/misc_linux.cpp | $(OBJDIR)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(DEFINES) $(INCLUDES) -c -o $@ $<
+
+$(MISC_TEST): $(SRC_DIR)/harness/misctest.cpp $(OBJDIR)/src/shims/misc_linux.o | $(BIN)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(DEFINES) $(INCLUDES) -o $@ $^ -lm
+
+test-misc: $(MISC_TEST)
+	$(MISC_TEST)
+
 # Sink lifecycle regressions: restart reaping (SIGKILL + relaunch) and
 # live-sibling preservation. Needs pactl, plus unprivileged user/PID
 # namespaces for the restart test; scripts exit 77 when unavailable.
-test: test-eq-registry test-dsp-signals test-vals-read test-audio-latency test-silence-gate $(BIN)/silencefloor rt test-output-routing
+test: test-eq-registry test-dsp-signals test-vals-read test-misc test-audio-latency test-silence-gate $(BIN)/silencefloor rt test-output-routing
 	@bash $(SRC_DIR)/harness/sinkrestarttest.sh "$(abspath $(RT))"; \
 		rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ]
 	@bash $(SRC_DIR)/harness/sinklivesiblingtest.sh "$(abspath $(RT))"; \
@@ -178,7 +192,7 @@ test-silence-gate: $(SILENCE_GATE_TEST)
 
 # Track recipe changes and only load dependencies of current build targets.
 # The CLI and each harness compile directly into a binary, with no .o step.
-BINARIES := $(HARNESS) $(EQ_REGISTRY_TEST) $(DSP_SIGNAL_TEST) $(VALS_READ_TEST) \
+BINARIES := $(HARNESS) $(EQ_REGISTRY_TEST) $(DSP_SIGNAL_TEST) $(VALS_READ_TEST) $(MISC_TEST) \
             $(RT) $(OUTPUT_ROUTING_TEST) $(BIN)/silencefloor $(AUDIO_LATENCY_TEST) $(SILENCE_GATE_TEST)
 $(OBJS) $(PW_OBJS) $(BINARIES): Makefile
 DEPS := $(OBJS:.o=.d) $(PW_OBJS:.o=.d) $(addsuffix .d,$(BINARIES))
