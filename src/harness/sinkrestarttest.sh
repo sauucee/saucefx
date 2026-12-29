@@ -26,6 +26,13 @@ LOG2=$(mktemp)
 ENGINE_PID=
 PEER_PID=
 
+# Unload failures are fatal in CI so a leaked fixture is reported instead of
+# silently masking the next run; local runs stay tolerant of a racing daemon.
+STRICT=0
+if [ -n "${GITHUB_ACTIONS:-}" ] || [ "${SAUCEFX_HARNESS_STRICT:-}" = "1" ]; then
+    STRICT=1
+fi
+
 sink_rows()
 {
     pactl list short modules 2>/dev/null |
@@ -53,7 +60,14 @@ cleanup()
         for idx in $(pactl list short modules 2>/dev/null |
                 awk -v name="sink_name=$SINK " \
                     'index($0, name) && $2 == "module-null-sink" { print $1 }'); do
-            pactl unload-module "$idx" 2>/dev/null || true
+            if [ "$STRICT" -eq 1 ]; then
+                pactl unload-module "$idx" || {
+                    echo "error: failed to unload leftover module $idx ($SINK)" >&2
+                    exit 1
+                }
+            else
+                pactl unload-module "$idx" 2>/dev/null || true
+            fi
         done
     fi
     rm -f "$LOG1" "$LOG2"
