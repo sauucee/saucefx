@@ -175,6 +175,22 @@ export component MenuPopup inherits Rectangle {
     in-out property <int> highlight: -1;
     changed highlight => { root.reveal-row(root.highlight); }
 
+    // Typeahead state (Base UI parity): printable keys accumulate a prefix and
+    // jump to the next enabled row whose label starts with it, case-insensitively.
+    // The prefix resets after ~500ms of idle (the timer below) or on any
+    // navigation key, so a stray key never carries into the next word.
+    private property <string> typeahead-prefix: "";
+    typeahead-reset-timer := Timer {
+        interval: 500ms;
+        running: false;
+        // One-shot: clear the idle prefix and stop, so an open menu with no
+        // typing never keeps the event loop awake.
+        triggered => {
+            root.typeahead-prefix = "";
+            root.typeahead-reset-timer.running = false;
+        }
+    }
+
     in property <length> available-height: Layout.menu-max-height + 10px;
     width: 292px;
     // Hug the list, but cap at the reference popup max-height (320px) so a
@@ -202,6 +218,8 @@ export component MenuPopup inherits Rectangle {
 
         key-pressed(event) => {
             if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                root.typeahead-prefix = "";
+                root.typeahead-reset-timer.stop();
                 let index = root.next-enabled(root.highlight, event.text == Key.DownArrow ? 1 : -1);
                 if (index >= 0) {
                     root.highlight = index;
@@ -212,6 +230,8 @@ export component MenuPopup inherits Rectangle {
             } else if (event.text == Key.PageDown || event.text == Key.PageUp) {
                 // Page keys move a whole page of rows, skipping disabled/group
                 // rows with the same wrap/clamp rules as the arrow keys.
+                root.typeahead-prefix = "";
+                root.typeahead-reset-timer.stop();
                 let index = root.move-by-page(root.highlight, event.text == Key.PageDown ? 1 : -1);
                 if (index >= 0) {
                     root.highlight = index;
@@ -220,6 +240,8 @@ export component MenuPopup inherits Rectangle {
                 }
                 reject
             } else if (event.text == Key.Home || event.text == Key.End) {
+                root.typeahead-prefix = "";
+                root.typeahead-reset-timer.stop();
                 let index = event.text == Key.Home ? root.first-enabled : root.last-enabled;
                 if (index >= 0) {
                     root.highlight = index;
@@ -236,6 +258,18 @@ export component MenuPopup inherits Rectangle {
                 return accept;
             } else if (event.text == Key.Escape || event.text == Key.Tab || event.text == "\u{0019}") {
                 root.dismissed();
+                return accept;
+            } else if (root.is-typeahead-char(event.text)) {
+                // Typeahead: accumulate the printable character into the prefix
+                // and jump to the next enabled row it matches. A prefix that
+                // matches nothing keeps the current highlight.
+                root.typeahead-prefix = root.typeahead-prefix + event.text.to-lowercase();
+                root.restart-typeahead-timer();
+                let index = root.typeahead-target(root.highlight, root.typeahead-prefix);
+                if (index >= 0) {
+                    root.highlight = index;
+                    root.reveal-row(index);
+                }
                 return accept;
             } else {
                 reject
@@ -392,6 +426,48 @@ export component MenuPopup inherits Rectangle {
         return s5;
     }
 
+    // A typeahead character is a printable text key. The navigation, editing and
+    // modifier keys all carry control codes below ' ' or the F-key/function
+    // range at and above 0xF700; anything between is ordinary text. Slint
+    // strings compare with < and >, so the popup can reject the special range
+    // without a per-character codepoint table.
+    pure function is-typeahead-char(text: string) -> bool {
+        return text != "" && text >= " " && text < "\u{f700}";
+    }
+
+    // Whether one row is an enabled candidate for `prefix` (already lowercased).
+    pure function typeahead-candidate(index: int, prefix: string) -> bool {
+        return selectable(index)
+            && root.entries[index].label.to-lowercase().starts-with(prefix);
+    }
+
+    // Typeahead target: the next enabled row whose label starts with `prefix`
+    // (case-insensitive), searched forward from `start` with wrap, exactly like
+    // the arrow-key walk. Slint pure functions cannot loop, so the scan is
+    // unrolled; the depth covers any realistic output catalog (the reference
+    // output list is a handful of rows). A prefix that matches nothing returns
+    // -1 and the caller keeps the current highlight.
+    pure function typeahead-target(start: int, prefix: string) -> int {
+        let p = prefix.to-lowercase();
+        let i1 = wrap(start + 1);
+        if (typeahead-candidate(i1, p)) { return i1; }
+        let i2 = wrap(i1 + 1);
+        if (typeahead-candidate(i2, p)) { return i2; }
+        let i3 = wrap(i2 + 1);
+        if (typeahead-candidate(i3, p)) { return i3; }
+        let i4 = wrap(i3 + 1);
+        if (typeahead-candidate(i4, p)) { return i4; }
+        let i5 = wrap(i4 + 1);
+        if (typeahead-candidate(i5, p)) { return i5; }
+        let i6 = wrap(i5 + 1);
+        if (typeahead-candidate(i6, p)) { return i6; }
+        let i7 = wrap(i6 + 1);
+        if (typeahead-candidate(i7, p)) { return i7; }
+        let i8 = wrap(i7 + 1);
+        if (typeahead-candidate(i8, p)) { return i8; }
+        return -1;
+    }
+
     // Keep the highlighted row inside the flick view, like the reference
     // select scrolling the active option into view. Slint content-y is the
     // signed offset of the content, negative when scrolled down.
@@ -407,6 +483,15 @@ export component MenuPopup inherits Rectangle {
         } else if (bottom > -flick.content-y + flick.height) {
             flick.content-y = -clamp(bottom - flick.height, 0, lowest);
         }
+    }
+
+    // Restart the typeahead idle timer on every printable keystroke so the
+    // prefix clears ~500ms after the LAST key, not the first. Slint's Timer
+    // only re-arms when `running` actually changes, and `restart()` is a no-op
+    // on a timer that never ran, so drive the false -> true transition by hand.
+    function restart-typeahead-timer() {
+        root.typeahead-reset-timer.running = false;
+        root.typeahead-reset-timer.running = true;
     }
 
     init => {
