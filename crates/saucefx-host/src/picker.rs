@@ -13,7 +13,10 @@ use std::sync::{
 /// The AppImage wrapper forwards it so zenity uses host GTK libraries, but
 /// an attacker-controlled entry (e.g. a writable directory) would let a
 /// chosen shared object load into the dialog process, so non-system
-/// entries are dropped rather than forwarded verbatim.
+/// entries are dropped rather than forwarded verbatim. `..` and `.`
+/// components are lexical traversal and are rejected first, as
+/// confined_restart_path does, so `/usr/lib/../../tmp/evil` cannot pass
+/// the starts_with prefix test.
 fn sanitized_host_ld_library_path(host: &OsStr) -> Option<OsString> {
     let bytes = host.as_bytes();
     let mut kept: Vec<&[u8]> = Vec::new();
@@ -23,6 +26,12 @@ fn sanitized_host_ld_library_path(host: &OsStr) -> Option<OsString> {
         }
         let path = Path::new(OsStr::from_bytes(entry));
         if path.is_absolute()
+            && !path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
             && ["/usr/lib", "/usr/local/lib", "/lib", "/usr/lib64", "/lib64"]
                 .iter()
                 .any(|base| path.starts_with(base))
@@ -384,6 +393,30 @@ mod tests {
             None
         );
         assert_eq!(sanitized_host_ld_library_path(OsStr::new("")), None);
+    }
+
+    #[test]
+    fn host_ld_library_path_rejects_lexical_traversal_entries() {
+        // `/usr/lib/../../tmp/evil` lexically starts with /usr/lib but
+        // resolves outside the system roots; the dot components reject it.
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new("/usr/lib/../../tmp/evil")),
+            None
+        );
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new("/usr/lib/./evil")),
+            None
+        );
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new(
+                "/usr/lib/../../tmp/evil:/usr/lib/x86_64-linux-gnu"
+            )),
+            Some(OsString::from("/usr/lib/x86_64-linux-gnu"))
+        );
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new("/usr/lib/x86_64-linux-gnu")),
+            Some(OsString::from("/usr/lib/x86_64-linux-gnu"))
+        );
     }
 
     fn run(cmd: &mut Command) -> std::io::Result<Option<Vec<u8>>> {
