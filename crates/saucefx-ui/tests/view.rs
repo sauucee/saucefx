@@ -5,9 +5,11 @@
 //! the window paints, so a source-substring change cannot satisfy them.
 //!
 //! Each scenario runs as its own test against a fresh window, so a failure
-//! names the scenario that broke. Tests are serialized because the winit
-//! backend allows one event loop per process. The same assertions run
-//! offscreen on a headless Linux host.
+//! names the scenario that broke. All scenarios run on one dedicated worker
+//! thread: Slint's platform context is thread-local while its event-loop
+//! proxy is process-global, so a second test thread cannot install a
+//! platform (see `run_scenario`). The same assertions run offscreen on a
+//! headless Linux host.
 
 mod support;
 
@@ -17,11 +19,11 @@ use std::rc::Rc;
 use saucefx_core::settings::ThemeMode;
 use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT};
 use saucefx_core::updates::UpdateStatus;
+use saucefx_ui::binding::{eq_curve_commands, UiBinding};
 use saucefx_ui::AppWindow;
-use saucefx_ui::binding::{UiBinding, eq_curve_commands};
+use slint::platform::{PointerEventButton, WindowEvent};
 use slint::ComponentHandle;
 use slint::Model;
-use slint::platform::{PointerEventButton, WindowEvent};
 
 /// Absolute x of the drawn EQ chart, taken from the protected reference DOM
 /// (`visual-013/reference-013-rects.json`): the `.eq-chart` box starts at 324
@@ -2099,20 +2101,87 @@ fn scenario_toast_live_region(
     sync(window, binding);
 }
 
+/// A scenario as a plain function pointer so it can cross threads.
+type Scenario = fn(&AppWindow, &Rc<RefCell<UiBinding>>, &mut Checks);
+
+struct Job {
+    scenario: Scenario,
+    reply: std::sync::mpsc::Sender<Result<(), String>>,
+}
+
 /// Run one scenario against a fresh window and report only its own failures.
-/// The winit backend allows one event loop per process, so scenario tests are
-/// serialized with a lock and the offscreen platform is installed at most once.
-fn run_scenario(scenario: impl FnOnce(&AppWindow, &Rc<RefCell<UiBinding>>, &mut Checks)) {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    static OFFSCREEN: std::sync::Once = std::sync::Once::new();
-    OFFSCREEN.call_once(support::use_offscreen_if_headless);
+///
+/// Why a worker thread, and why no event loop: this harness never calls
+/// `slint::run_event_loop*` or `process_events`. Scenarios only dispatch
+/// logical `WindowEvent`s and call `update_timers_and_animations()`, so no
+/// OS window is ever created -- the winit backend defers actual window
+/// creation to `ensure_window`, which only runs from the event loop.
+/// That makes sequential windows safe only on one thread, though:
+/// in Slint 1.19.1 the platform context is a thread-local `OnceCell`
+/// (`GLOBAL_CONTEXT` in `i-slint-core::context`), but the event-loop
+/// proxy is a process-global `OnceCell` (`EVENTLOOP_PROXY` in
+/// `i-slint-core::platform`). The first thread to create a window installs
+/// the winit backend (building its single `winit::EventLoop`); a second
+/// test thread then fails `set_platform` with `AlreadySet` and
+/// `AppWindow::new()` errors. A mutex does not help -- it only serializes
+/// threads, it does not give them the first thread's context.
+///
+/// So all 28 `#[test]` functions hand their scenario to one dedicated
+/// worker thread, which creates a fresh window per scenario on its own
+/// thread (where the platform was installed exactly once). Fresh-window
+/// isolation is preserved; only the thread is shared.
+static WORKER: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
+
+fn run_one(scenario: Scenario) {
     let window = AppWindow::new().expect("create the Slint window");
     let binding = UiBinding::install(&window);
     window.show().expect("show the window");
     let mut checks = Checks::new();
     scenario(&window, &binding, &mut checks);
     checks.finish();
+}
+
+fn run_scenario(scenario: Scenario) {
+    let sender = WORKER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            // Only this thread ever installs a platform or creates a
+            // window, so the offscreen fallback (headless Linux) and the
+            // winit backend are each installed at most once.
+            support::use_offscreen_if_headless();
+            while let Ok(job) = receiver.recv() {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_one(job.scenario)
+                }))
+                .map_err(|payload| {
+                    if let Some(message) = payload.downcast_ref::<&str>() {
+                        (*message).to_string()
+                    } else if let Some(message) = payload.downcast_ref::<String>() {
+                        message.clone()
+                    } else {
+                        "scenario panicked".to_string()
+                    }
+                });
+                let _ = job.reply.send(result);
+            }
+        });
+        sender
+    });
+    let (reply, results) = std::sync::mpsc::channel();
+    sender
+        .send(Job { scenario, reply })
+        .expect("send scenario to the view-test worker thread");
+    if let Err(message) = results.recv().expect("worker thread reported a result") {
+        panic!("{message}");
+    }
+}
+
+fn scenario_update_settings_wrapper(
+    window: &AppWindow,
+    binding: &Rc<RefCell<UiBinding>>,
+    checks: &mut Checks,
+) {
+    scenario_update_settings(window, binding, checks, &Rc::new(RefCell::new(0)));
 }
 
 #[test]
@@ -2182,9 +2251,7 @@ fn view_settings_focus_order() {
 
 #[test]
 fn view_update_settings() {
-    run_scenario(|window, binding, checks| {
-        scenario_update_settings(window, binding, checks, &Rc::new(RefCell::new(0)));
-    });
+    run_scenario(scenario_update_settings_wrapper);
 }
 
 #[test]
