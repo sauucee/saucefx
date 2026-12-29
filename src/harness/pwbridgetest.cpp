@@ -107,6 +107,47 @@ static void test_ring_full_and_flush()
 	check(ring_pop(&r, dst, 4) == 0, "pop after flush", "non-zero");
 }
 
+static void test_ring_partial_transfers()
+{
+	section("ring partial push/pop");
+	static float src[RING_FRAMES * 2];
+	static float dst[RING_FRAMES * 2];
+	struct ring r;
+	ring_init(&r);
+
+	/* Oversized push: with the ring only partially filled, a request
+	 * larger than the free space must accept exactly the free count. */
+	make_frames(src, 0, 100);
+	check(ring_push(&r, src, 100) == 100, "prime ring with 100", "short push");
+	const size_t free_space = RING_FRAMES - 100;
+	make_frames(src, 1000, free_space + 50);
+	check(ring_push(&r, src, free_space + 50) == free_space,
+	      "oversized push returns free count", "wrong accepted count");
+	check(ring_avail(&r) == RING_FRAMES, "ring exactly full after oversized push",
+	      num(ring_avail(&r)));
+	/* Drain everything: the ring must hold exactly the two source
+	 * patterns in FIFO order — no frame of the rejected remainder. */
+	check(ring_pop(&r, dst, RING_FRAMES) == RING_FRAMES, "drain full ring",
+	      "short pop");
+	check(frames_match(dst, 0, 100), "first chunk values", "frame values differ");
+	check(frames_match(dst + 200, 1000, free_space), "second chunk values",
+	      "frame values differ");
+	check(ring_avail(&r) == 0, "avail after drain", num(ring_avail(&r)));
+
+	/* Oversized pop: a request larger than the available count must
+	 * return exactly the available count and preserve FIFO order. */
+	make_frames(src, 2000, 40);
+	check(ring_push(&r, src, 40) == 40, "prime 40 frames", "short push");
+	for (size_t i = 0; i < RING_FRAMES * 2; ++i)
+		dst[i] = -12345.0f;
+	check(ring_pop(&r, dst, 50) == 40, "oversized pop returns available count",
+	      "wrong returned count");
+	check(frames_match(dst, 2000, 40), "partial pop FIFO order", "frame values differ");
+	check(dst[80] == -12345.0f, "partial pop wrote only the available frames",
+	      "destination touched beyond return count");
+	check(ring_avail(&r) == 0, "avail after oversized pop", num(ring_avail(&r)));
+}
+
 static void test_ring_invalidate()
 {
 	section("ring invalidate / discard_stale");
@@ -273,8 +314,11 @@ static void test_null_handle_entry_points()
 	int rate = -7, channels = -7, state = -7, ring_frames = -7;
 	fxpw_get_stats(nullptr, &frames, &dropped, &underruns, &rate, &channels, &state,
 		       &ring_frames);
-	check(frames == -7 && dropped == -7 && rate == -7, "get_stats(NULL) leaves outputs untouched",
-	      "outputs written");
+	/* fxpw_get_stats(NULL) returns before touching any output, so every
+	 * caller-supplied field must still hold its pre-set sentinel. */
+	check(frames == -7 && dropped == -7 && underruns == -7 && rate == -7 &&
+	      channels == -7 && state == -7 && ring_frames == -7,
+	      "get_stats(NULL) leaves every output at its sentinel", "outputs written");
 
 	char out[64];
 	check(fxpw_preset_name(nullptr, L"dir/Preset.fac", out, sizeof(out)) == 0 &&
@@ -394,6 +438,7 @@ int main()
 		      std::strcmp(std::getenv("DEBUG_TRACE"), "0") != 0;
 	test_ring_fifo_and_wrap();
 	test_ring_full_and_flush();
+	test_ring_partial_transfers();
 	test_ring_invalidate();
 	test_supports_buffer_request();
 	test_sink_name_is_safe();
