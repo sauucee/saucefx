@@ -79,7 +79,8 @@ DSP_FUNC_DEF int DSPS_LEX_INIT(float *fp_params, float *fp_memory, long l_memsiz
 	long i;
 	struct dspLexStructType *s = (struct dspLexStructType *)(COMM_MEM_OFFSET);
  
-	s->dsp_sampling_freq = r_samp_freq;
+	if (!(i_init_flag & DSPS_ZERO_MEMORY))
+		s->dsp_sampling_freq = r_samp_freq;
 
 	if( i_init_flag & DSPS_INIT_PARAMS )
 	{
@@ -105,11 +106,6 @@ DSP_FUNC_DEF int DSPS_LEX_INIT(float *fp_params, float *fp_memory, long l_memsiz
 		s->modulation_depth = (realtype)27.7795;
 		s->decay = (realtype)0.565664;
 		s->pre_delay = 1;
-
-		s->old_damp_val1_l = (realtype)0.0;
-		s->old_damp_val2_l = (realtype)0.0;
-		s->old_bandwidth_val_l = (realtype)0.0;
-		s->D4_out = (realtype)0.0;
  	}
 
 	if( i_init_flag & DSPS_INIT_MEMORY )
@@ -122,7 +118,6 @@ DSP_FUNC_DEF int DSPS_LEX_INIT(float *fp_params, float *fp_memory, long l_memsiz
 		 */
 		s->osc_mult_table = fp_memory;
 		s->osc_plus_table = s->osc_mult_table + LEX_NUM_OSC_PTS;
-		s->osc_table_p = (LEX_OSC_PHASE * (LEX_NUM_OSC_PTS - 1))/360.0;                    
 		s->f_num_pts = LEX_NUM_OSC_PTS - 1;
 
 		/* Use First (zero) point of sine up to the very last point before zero, repeating zero */ 
@@ -156,8 +151,14 @@ DSP_FUNC_DEF int DSPS_LEX_INIT(float *fp_params, float *fp_memory, long l_memsiz
 	/* Zero internal signal memory spaces to eliminates glitches on restarts */
 	if( (i_init_flag & DSPS_INIT_MEMORY) || (i_init_flag & DSPS_ZERO_MEMORY) )
 	{
-		/* Now do DSPSOFT init */
-		for(i=0; i<(DSPS_SOFT_MEM_LEX_LENGTH - 2 * LEX_NUM_OSC_PTS); i++)
+		s->old_damp_val1_l = s->old_damp_val2_l = 0.0f;
+		s->old_bandwidth_val_l = s->D4_out = 0.0f;
+		s->osc_table_p = (LEX_OSC_PHASE * (LEX_NUM_OSC_PTS - 1))/360.0;
+		const long length = (i_init_flag & DSPS_INIT_MEMORY) ?
+			DSPS_SOFT_MEM_LEX_LENGTH - 2 * LEX_NUM_OSC_PTS : s->MasterLen;
+		if (i_init_flag & DSPS_ZERO_MEMORY)
+			s->ptr = s->MasterStart;
+		for(i=0; i<length; i++)
 			fp_memory[i + 2 * LEX_NUM_OSC_PTS] = 0.0;
 	}
 

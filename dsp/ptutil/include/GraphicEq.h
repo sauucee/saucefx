@@ -58,6 +58,7 @@ void PT_DECLSPEC GraphicEqSetNormalization(PT_HANDLE* hp_GraphicEq, float gain_d
 void PT_DECLSPEC GraphicEqSetVolumeLeveling(PT_HANDLE* hp_GraphicEq, float gain_db);
 
 /* GraphicEqSet.cpp */
+int PT_DECLSPEC GraphicEqCopySettings(PT_HANDLE *controls, PT_HANDLE *audio, realtype sample_rate);
 int PT_DECLSPEC GraphicEqSetBandBoostCut(PT_HANDLE *hp_GraphicEq, int i_band_num, realtype r_boost_cut);
 int PT_DECLSPEC GraphicEqReCalcAllBandCoeffs(PT_HANDLE *hp_GraphicEq);
 int PT_DECLSPEC GraphicEqReSetAllBandFreqs(PT_HANDLE *hp_GraphicEq, realtype r_min_band_freq, realtype r_max_band_freq);
@@ -75,6 +76,7 @@ int PT_DECLSPEC GraphicEqGetFilterQ(PT_HANDLE* hp_GraphicEq, float* q_multiplier
 int PT_DECLSPEC GraphicEqGetBalance(PT_HANDLE* hp_GraphicEq, float* balance_db);
 
 /* GraphicEqProcess.cpp */
+int PT_DECLSPEC GraphicEqResetHistory(PT_HANDLE *hp_GraphicEq);
 int PT_DECLSPEC GraphicEqProcess(PT_HANDLE *hp_GraphicEq,
 								 realtype *rp_signal_in,	 /* Input signal, points interleaved */
 								 realtype *rp_signal_out, /* Array to store the processed signal */

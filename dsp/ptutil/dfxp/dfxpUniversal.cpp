@@ -21,6 +21,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 /* dfxpUniversal.cpp */
 
+#include "DfxDsp.h"
 #include "codedefs.h"
 
 #include <windows.h>
@@ -51,28 +52,35 @@ int dfxpUniversalSetSignalFormat(PT_HANDLE *hp_dfxp, int i_bps, int i_nch, int i
 
 	cast_handle = (struct dfxpHdlType *)(hp_dfxp);
 
-	if (cast_handle == NULL)
-		return(OKAY);
+	if (!cast_handle || !cast_handle->fully_initialized)
+		return NOT_OKAY;
 
 	/* Check if the format has changed */  
-	if ((i_bps != cast_handle->universal.last_called_bps) || 
+	if (cast_handle->universal.last_called_bps <= 0 ||
+		(i_bps != cast_handle->universal.last_called_bps) ||
 		 (i_nch != cast_handle->universal.last_called_nch) || 
 		 (i_srate != cast_handle->universal.last_called_srate) || 
 		 (i_valid_bits != cast_handle->universal.last_called_valid_bits))
 	{
-	   /* Note call is always set up for 32 bit processing since conversion is done
-		 * before and after processing calls
-		 */
-		cast_handle->universal.last_called_bps = i_bps;
-		cast_handle->universal.last_called_nch = i_nch;
-		cast_handle->universal.last_called_srate = i_srate;
-		cast_handle->universal.last_called_valid_bits = i_valid_bits;
+		// Invalidate the old format first. A failed setup must be retried,
+		// including when the next callback supplies exactly the same values.
+		cast_handle->universal.last_called_bps = DFXP_UNIVERSAL_FORMAT_UNSET;
+		if ((i_bps != 8 && i_bps != 16 && i_bps != 24 && i_bps != 32) ||
+		    (i_nch != 1 && i_nch != 2 && i_nch != 4 && i_nch != 6 && i_nch != 8) ||
+		    i_srate < DFXP_MIN_SAMPLING_FREQ || i_srate > DFXP_MAX_SAMPLING_FREQ ||
+		    i_valid_bits <= 0 || i_valid_bits > i_bps)
+			return NOT_OKAY;
 
 		if (dfxpBeginProcess(hp_dfxp, i_bps, i_nch, i_srate) != OKAY)
 			return(NOT_OKAY);
 
 		if (dfxpSetValidBits(hp_dfxp, i_valid_bits) != OKAY)
 			return(NOT_OKAY);
+
+		cast_handle->universal.last_called_bps = i_bps;
+		cast_handle->universal.last_called_nch = i_nch;
+		cast_handle->universal.last_called_srate = i_srate;
+		cast_handle->universal.last_called_valid_bits = i_valid_bits;
 	}
 
 	return(OKAY);
@@ -175,12 +183,12 @@ int dfxpUniversalModifySamples(PT_HANDLE *hp_dfxp, short int *si_input_samples, 
 		}
 		else if ( cast_handle->universal.last_called_bps == 32 )
 		{
-			// Real processing does processing in place, first copy output to input
+			// Float processing is in-place. Validate even when both pointers match.
 			r_in = (realtype *)bp_in;
 			r_out = (realtype *)bp_out;
 
 			for(index=0; index < (num_process_loop * cast_handle->universal.last_called_nch); index++)
-				r_out[index] = r_in[index];
+				r_out[index] = DfxDsp::sanitizeSample(r_in[index]);
 
 			if (dfxpModifyRealtypeSamples(hp_dfxp, r_out, num_process_loop, i_reorder) != OKAY)
 				return(NOT_OKAY);
@@ -199,12 +207,12 @@ int dfxpUniversalModifySamples(PT_HANDLE *hp_dfxp, short int *si_input_samples, 
 		}
 		else if ( cast_handle->universal.last_called_bps == 32 )
 		{
-			// Real processing does processing in place, first copy output to input
+			// The final partial block needs the same input guard.
 			r_in = (realtype *)bp_in;
 			r_out = (realtype *)bp_out;
 
 			for(index=0; index < (leftover_sample_sets * cast_handle->universal.last_called_nch); index++)
-				r_out[index] = r_in[index];
+				r_out[index] = DfxDsp::sanitizeSample(r_in[index]);
 
 			if (dfxpModifyRealtypeSamples(hp_dfxp, r_out, leftover_sample_sets, i_reorder) != OKAY)
 				return(NOT_OKAY);
@@ -357,7 +365,7 @@ int dfxp_UniversalUpdateTotalTimeProcessed(PT_HANDLE *hp_dfxp, int i_num_sample_
 
 	if (!bypass_all)
 	{
-		cast_handle->ul_total_msecs_audio_processed_time += ul_msecs_processed_by_buffer;
+		cast_handle->ul_total_msecs_audio_processed_time.fetch_add(ul_msecs_processed_by_buffer, std::memory_order_relaxed);
 	}
 	
 	/* Get the old total processed time */

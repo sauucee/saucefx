@@ -52,6 +52,10 @@ struct sosSectionType {
    realtype a2;
    realtype a1_old;
    realtype a2_old;
+	// Low-frequency parametric filters retain these small differences
+	// directly, before the rounded coefficients can cancel each other.
+	realtype pole_sum;
+	realtype gain_delta;
 	realtype state1;
 	realtype state2;
 	realtype state3;

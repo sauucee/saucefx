@@ -4,22 +4,45 @@
 # virtual sink inside the sandbox. Exact-PID cleanup only.
 set -euo pipefail
 if [ "${1:-}" != --isolated ]; then
-    exec dbus-run-session -- xvfb-run -a bash "$0" --isolated
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-flatpak-test.XXXXXX")
+    # Flatpak adds long socket names under .flatpak-helper. A nested TMPDIR
+    # can put them beyond the Unix socket path limit before the app starts.
+    RUN_DIR=$(mktemp -d /tmp/sfx-fp.XXXXXX) || { rmdir "$WORK"; exit 1; }
+    trap 'rm -rf --one-file-system -- "$WORK" "$RUN_DIR"' EXIT
+    # Keep the existing installation visible while giving the desktop, the
+    # sandbox's ~/.var/app and all the audio servers a disposable login session.
+    export FLATPAK_USER_DIR="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}"
+    export HOME="$WORK/home" XDG_RUNTIME_DIR="$RUN_DIR"
+    # Exercise a host configuration path distinct from both ~/.config and the
+    # sandbox's private config directory. Flatpak grants xdg-config/autostart.
+    export XDG_CONFIG_HOME="$WORK/host-config" XDG_DATA_HOME="$HOME/.local/share"
+    export XDG_CACHE_HOME="$HOME/.cache" XDG_STATE_HOME="$HOME/.local/state"
+    # Flatpak mounts xdg-run/pipewire-0 at the host socket's absolute path.
+    # In a disposable runtime that differs from /run/user/$UID in the sandbox.
+    export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+    export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+    export GIO_USE_VFS=local
+    unset PIPEWIRE_REMOTE PIPEWIRE_CONFIG_DIR WIREPLUMBER_CONFIG_DIR PULSE_RUNTIME_PATH FXSOUND_REG_FILE
+    mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d" \
+        "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+    chmod 700 "$XDG_RUNTIME_DIR"
+    unset WAYLAND_DISPLAY WAYLAND_SOCKET
+    # Activated desktop services must inherit the same home and X display.
+    xvfb-run -a dbus-run-session -- bash "$0" --isolated "$WORK"
+    exit
 fi
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-flatpak-test.XXXXXX")
+WORK=$2
 PIDS=()
 cleanup() {
     local result=$?
     if [ "$result" -ne 0 ]; then cat "$WORK"/*.log >&2 || true; fi
     for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     for pid in "${PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
-    rm -rf -- "$WORK"
 }
 trap cleanup EXIT
 
-mkdir -p "$HOME/.config/wireplumber/wireplumber.conf.d"
-cat > "$HOME/.config/wireplumber/wireplumber.conf.d/90-isolated.conf" <<'EOF'
+cat > "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d/90-isolated.conf" <<'EOF'
 wireplumber.profiles = { main = {
   monitor.alsa = disabled
   monitor.bluez = disabled
@@ -39,7 +62,7 @@ for ((i=0; i<100; ++i)); do if pactl info >/dev/null 2>&1; then break; fi; sleep
 pactl info >/dev/null
 
 app=io.github.sauucee.SauceFX
-flatpak run --no-documents-portal "$app" --autostart >"$WORK/app.log" 2>&1 &
+flatpak run --user --no-documents-portal "$app" --autostart >"$WORK/app.log" 2>&1 &
 APP_PID=$!
 PIDS+=("$APP_PID")
 for ((i=0; i<300; ++i)); do
@@ -52,13 +75,16 @@ kill -0 "$APP_PID"
 # First launch must discover and apply the installed factory Default. Check
 # the saved app state rather than just the presence of a file in the package.
 for ((i=0; i<100; ++i)); do
-    if flatpak run --no-documents-portal --command=sh io.github.sauucee.SauceFX -c \
+    if flatpak run --user --no-documents-portal --command=sh "$app" -c \
         'grep -qx "preset=/app/share/saucefx/presets/Factsoft/Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt"' \
         2>/dev/null; then break; fi
     sleep 0.1
 done
-flatpak run --no-documents-portal --command=sh io.github.sauucee.SauceFX -c \
+flatpak run --user --no-documents-portal --command=sh "$app" -c \
     'grep -qx "preset=/app/share/saucefx/presets/Factsoft/Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt" && grep -qx "factory-preset=Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt"'
+grep -Fxq "Exec=flatpak run $app --autostart" "$XDG_CONFIG_HOME/autostart/saucefx.desktop"
+test ! -e "$HOME/.config/autostart/saucefx.desktop"
+test -f "$XDG_RUNTIME_DIR/app/$app/app.lock"
 # The login instance is processing audio, but should not yet have a mapped window.
 if xdotool search --onlyvisible --name '^SauceFX' >/dev/null; then
     echo 'FAIL: the login window was already visible' >&2; exit 1
@@ -75,7 +101,7 @@ with open(path) as stream:
 assert 'ShowWindow' in entry['Desktop Entry']['Actions'].split(';')
 cmd = shlex.split(entry['Desktop Action ShowWindow']['Exec'])
 assert pathlib.Path(cmd[0]).name == 'flatpak' and cmd[1] == 'run' and cmd[-1] == app, cmd
-result = subprocess.run(cmd[:2] + ['--no-documents-portal'] + cmd[2:],
+result = subprocess.run(cmd[:2] + ['--user', '--no-documents-portal'] + cmd[2:],
                         check=True, timeout=12, capture_output=True, text=True)
 assert 'asked it to show its window' in result.stderr, result.stderr
 PY
@@ -95,11 +121,11 @@ entry.read(sys.argv[1]); app = sys.argv[2]
 assert 'Quit' in entry['Desktop Entry']['Actions'].split(';')
 cmd = shlex.split(entry['Desktop Action Quit']['Exec'])
 assert pathlib.Path(cmd[0]).name == 'flatpak' and cmd[1] == 'run' and cmd[-2:] == [app, '--quit'], cmd
-subprocess.run(cmd[:2] + ['--no-documents-portal'] + cmd[2:], check=True, timeout=12)
+subprocess.run(cmd[:2] + ['--user', '--no-documents-portal'] + cmd[2:], check=True, timeout=12)
 PY
 for ((i=0; i<100; ++i)); do if ! kill -0 "$APP_PID" 2>/dev/null; then break; fi; sleep .1; done
 ! kill -0 "$APP_PID" 2>/dev/null || { echo 'Quit left the original instance running' >&2; exit 1; }
 wait "$APP_PID"
-flatpak run --no-documents-portal "$app" --quit
+flatpak run --user --no-documents-portal "$app" --quit
 ! pactl list short sinks | grep -qw SauceFX || { echo 'Quit started another engine' >&2; exit 1; }
-echo "PASS: hidden login, normal Show Window and graceful desktop Quit"
+echo "PASS: custom host autostart path, hidden login, normal Show Window and graceful desktop Quit"

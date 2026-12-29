@@ -507,13 +507,6 @@ int PT_DECLSPEC qntIToRTimeConstantBeta(PT_HANDLE **hpp_beta_qnt, PT_HANDLE *hp_
 	
    int index;
 
-	/* Allocate the linear handle */
-	cast_handle_beta = (struct qntHdlType *)calloc(1,
-						sizeof(struct qntHdlType));
-	if (cast_handle_beta == NULL)
-		return(NOT_OKAY);
-		
-	/* Assign the db handle */
 	cast_handle_time_constant = (struct qntHdlType *)hp_time_constant_qnt;
 	if (cast_handle_time_constant == NULL)
 		return(NOT_OKAY);
@@ -521,20 +514,11 @@ int PT_DECLSPEC qntIToRTimeConstantBeta(PT_HANDLE **hpp_beta_qnt, PT_HANDLE *hp_
 	if (cast_handle_time_constant->in_out_mode != QNT_INT_TO_REAL)
 		return(NOT_OKAY);
 
-	cast_handle_beta->slout_hdl = hp_slout;
-	cast_handle_beta->in_out_mode = QNT_INT_TO_REAL;
-   cast_handle_beta->min_int_input = cast_handle_time_constant->min_int_input;
-   cast_handle_beta->int_array = NULL;
-   cast_handle_beta->long_array = NULL;
-   cast_handle_beta->i_force_value_index = 0; /* Init index to legal value */
-     
-   /* Allocate the arrays of reals */
-	cast_handle_beta->array_size = cast_handle_time_constant->array_size;
-	cast_handle_beta->real_array = (realtype *)calloc(cast_handle_time_constant->array_size,
-				               sizeof(realtype));
-	if (cast_handle_beta->real_array == NULL)
-		return(NOT_OKAY);                       
-		
+	cast_handle_beta = qntPrepare(hpp_beta_qnt, hp_slout, QNT_INT_TO_REAL,
+		cast_handle_time_constant->min_int_input, cast_handle_time_constant->array_size);
+	if (!cast_handle_beta)
+		return NOT_OKAY;
+
    /* Calc linear values, set to 0 gain at and below threshold */
    for (index=0; index < cast_handle_time_constant->array_size; index++)
    {            

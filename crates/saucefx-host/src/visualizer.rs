@@ -1,11 +1,13 @@
 //! Pace the visualizer from drawable frames, not an always-running audio poll.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use saucefx_ui::AppWindow;
-use saucefx_ui::binding::{SPECTRUM_BANDS, SPECTRUM_IDLE_ALPHA, SPECTRUM_SLOTS};
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+use saucefx_ui::binding::{SPECTRUM_BANDS, SPECTRUM_IDLE_ALPHA, SPECTRUM_SLOTS, UiBinding};
+use slint::winit_030::{
+    EventResult, WinitWindowAccessor, winit::event::WindowEvent, winit::window::WindowId,
+};
 use slint::{ComponentHandle, Timer, TimerMode};
 
 const INTERVAL: Duration = Duration::from_millis(50);
@@ -60,6 +62,36 @@ fn input_trace(event: &WindowEvent) -> Option<String> {
 /// a second registration replacing this one (slint stores a single filter).
 pub type ActivationTokenSink = Rc<RefCell<Option<Box<dyn FnMut(String) + 'static>>>>;
 
+/// The compositor may send an initial Focused(false) even to a window
+/// that never received input. Only a loss *after* activation means that
+/// the user may have moved on to another window (including a file picker).
+#[derive(Clone, Default)]
+pub struct WindowFocus(Rc<Cell<Option<bool>>>);
+
+impl WindowFocus {
+    fn observe(&self, event: &WindowEvent) {
+        if let WindowEvent::Focused(gained) = event
+            && (*gained || self.0.get().is_some())
+        {
+            self.0.set(Some(*gained));
+        }
+    }
+
+    pub fn switched_away(&self) -> bool {
+        self.0.get() == Some(false)
+    }
+
+    /// Startup and the mixer share one native window. The mixer replaces
+    /// this initial event filter, retaining any focus changes during boot.
+    pub fn watch_boot(&self, window: &AppWindow) {
+        let focus = self.clone();
+        window.window().on_winit_window_event(move |_, event| {
+            focus.observe(event);
+            EventResult::Propagate
+        });
+    }
+}
+
 /// Whether the window still has something that can change on the next tick.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cadence {
@@ -73,9 +105,8 @@ pub enum Cadence {
 
 /// Decide the next redraw cadence from the frame the binding currently holds.
 ///
-/// `last_active_ms` is only refreshed by `push_spectrum`, so the host closure
-/// must not push an all-zero frame once the history has drained — otherwise
-/// the alpha highlight would never expire and this could never return `Idle`.
+/// Only a positive, finite magnitude renews the activity highlight. Empty
+/// frames drain the history before the timer switches to idle checks.
 pub fn frame_cadence(
     bands: &[f32; SPECTRUM_BANDS],
     bars: &[f32; SPECTRUM_SLOTS],
@@ -97,26 +128,109 @@ fn redraw_interval(cadence: Cadence) -> Duration {
     }
 }
 
+#[derive(Default)]
+struct FrameState {
+    id: Option<WindowId>,
+    occluded: bool,
+    checked_visible: Option<Instant>,
+    last_frame: Option<Instant>,
+}
+
+impl FrameState {
+    fn select_window(&mut self, id: WindowId) -> bool {
+        if self.id == Some(id) {
+            return false;
+        }
+        // Slint can unregister a hidden native window before Destroyed arrives.
+        *self = Self {
+            id: Some(id),
+            ..Self::default()
+        };
+        true
+    }
+
+    fn drawable(&mut self, now: Instant, minimized: impl FnOnce() -> bool) -> bool {
+        if self.occluded {
+            return false;
+        }
+        // X11 can still report focus after minimization. Bound the lifetime of
+        // a positive check without asking the server on every 50 ms frame.
+        if self
+            .checked_visible
+            .is_none_or(|last| now.duration_since(last) >= IDLE_INTERVAL)
+        {
+            if minimized() {
+                self.checked_visible = None;
+                return false;
+            }
+            self.checked_visible = Some(now);
+        }
+        true
+    }
+}
+
+fn minimized(window: &slint::Window) -> bool {
+    window.with_winit_window(|w| w.is_minimized()).flatten() == Some(true)
+}
+
 pub fn install(
     window: &AppWindow,
+    playback_active: impl Fn() -> bool + 'static,
     mut sample: impl FnMut(&AppWindow, bool) -> Cadence + 'static,
     activation_token: ActivationTokenSink,
+    focus: WindowFocus,
 ) {
     let weak = window.as_weak();
-    let wake = Timer::default();
-    let mut occluded = false;
-    let mut last_frame: Option<Instant> = None;
+    let wake = Rc::new(Timer::default());
+    // Install the callback once. Redraws only change its deadline, and the
+    // callback never keeps its timer or the native window alive.
+    {
+        let timer = Rc::downgrade(&wake);
+        let next = weak.clone();
+        wake.start(TimerMode::SingleShot, INTERVAL, move || {
+            let (Some(window), Some(timer)) = (next.upgrade(), timer.upgrade()) else {
+                return;
+            };
+            let handle = window.window();
+            if !handle.is_visible() {
+                return;
+            }
+            // Idle checks read atomics without an X11 query or a draw. Only a
+            // compositor-delivered frame may sample the spectrum, so a hidden
+            // Wayland surface also stops the analyzer when playback starts.
+            if timer.interval() == IDLE_INTERVAL && !playback_active() {
+                timer.restart();
+            } else {
+                handle.request_redraw();
+            }
+        });
+        wake.stop();
+    }
+    let mut frames = FrameState::default();
     let trace_input = std::env::var_os("SAUCEFX_TRACE_INPUT").is_some();
     if trace_input {
         eprintln!("saucefx: input trace ready");
     }
     window.window().on_winit_window_event(move |native, event| {
-        if trace_input {
-            if let Some(line) = input_trace(event) {
-                eprintln!("saucefx: input {line}");
-            }
+        focus.observe(event);
+        if trace_input && let Some(line) = input_trace(event) {
+            eprintln!("saucefx: input {line}");
+        }
+        if matches!(
+            event,
+            WindowEvent::RedrawRequested | WindowEvent::Focused(_) | WindowEvent::Occluded(_)
+        ) && native.with_winit_window(|w| frames.select_window(w.id())) == Some(true)
+        {
+            wake.stop();
         }
         match event {
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // Slint applies the new factor after this filter returns.
+                // prepare_visible_window runs on the next event-loop turn.
+                if let Some(window) = weak.upgrade() {
+                    crate::prepare_visible_window(&window, false);
+                }
+            }
             WindowEvent::ActivationTokenDone { token, .. } => {
                 // Hand the raw token to whoever asked for it (the updater, so
                 // the relaunched instance can activate itself). Nobody
@@ -127,43 +241,64 @@ pub fn install(
                 }
             }
             WindowEvent::Occluded(covered) => {
-                occluded = *covered;
-                if occluded {
+                frames.occluded = *covered;
+                frames.checked_visible = None;
+                if *covered {
                     wake.stop();
-                    last_frame = None;
+                    frames.last_frame = None;
                 } else if native.is_visible() {
                     native.request_redraw();
                 }
             }
+            WindowEvent::Focused(gained) => {
+                // Some X11 window managers report a spurious focus gain on
+                // minimize. Let Slint handle the event and the WM settle before
+                // stopping the text cursor, even if no more frames arrive.
+                if *gained {
+                    let weak = weak.clone();
+                    Timer::single_shot(INTERVAL, move || {
+                        if let Some(window) = weak.upgrade()
+                            && window.window().is_visible()
+                            && minimized(window.window())
+                        {
+                            UiBinding::prepare_to_hide(&window);
+                        }
+                    });
+                }
+                // Include idle windows: a polling timer alone never requests
+                // a frame while playback is silent.
+                frames.checked_visible = None;
+                wake.stop();
+                if native.is_visible() && !frames.occluded {
+                    native.request_redraw();
+                }
+            }
             WindowEvent::Destroyed => {
-                // Slint may create a new native window when reopened.
-                occluded = false;
-                last_frame = None;
+                frames = FrameState::default();
                 wake.stop();
             }
-            WindowEvent::RedrawRequested if !wake.running() && !occluded => {
-                if !native.is_visible()
-                    || native.with_winit_window(|w| w.is_minimized()).flatten() == Some(true)
-                {
-                    last_frame = None;
+            WindowEvent::RedrawRequested if !wake.running() => {
+                let now = Instant::now();
+                if !native.is_visible() || !frames.drawable(now, || minimized(native)) {
+                    frames.last_frame = None;
                 } else if let Some(window) = weak.upgrade() {
-                    let now = Instant::now();
-                    let fresh = last_frame
+                    // The first read after an unmapped or hidden window wakes
+                    // the analyzer. Give it one block before choosing idle pace.
+                    let resumed = frames
+                        .last_frame
+                        .is_none_or(|last| now.duration_since(last) >= IDLE_INTERVAL * 2);
+                    let fresh = frames
+                        .last_frame
                         .replace(now)
                         .is_none_or(|previous| now.duration_since(previous) > INTERVAL * 2);
                     let cadence = sample(&window, fresh);
-                    let interval = redraw_interval(cadence);
-                    let next = weak.clone();
-                    // Only a delivered redraw can sample or re-arm this timer.
-                    // Wayland doesn't expose is_minimized, but withholds frames
-                    // for surfaces the compositor isn't drawing.
-                    wake.start(TimerMode::SingleShot, interval, move || {
-                        if let Some(window) = next.upgrade()
-                            && window.window().is_visible()
-                        {
-                            window.window().request_redraw();
-                        }
-                    });
+                    let interval = if resumed {
+                        INTERVAL
+                    } else {
+                        redraw_interval(cadence)
+                    };
+                    wake.set_interval(interval);
+                    wake.restart();
                 }
             }
             _ => {}
@@ -175,6 +310,49 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_positive_visibility_check_expires_even_when_focus_is_stale() {
+        let mut state = FrameState::default();
+        let start = Instant::now();
+        assert!(state.drawable(start, || false));
+        assert!(state.drawable(start + INTERVAL, || panic!("queried X11 on every frame")));
+        assert!(!state.drawable(start + IDLE_INTERVAL, || true));
+        assert!(state.drawable(start + IDLE_INTERVAL + INTERVAL, || false));
+    }
+
+    #[test]
+    fn a_new_native_window_does_not_inherit_paused_or_recent_frames() {
+        let mut state = FrameState::default();
+        let now = Instant::now();
+        assert!(state.select_window(WindowId::from(1)));
+        assert!(state.drawable(now, || false));
+        state.last_frame = Some(now);
+        state.occluded = true;
+        assert!(!state.select_window(WindowId::from(1)));
+        assert!(!state.drawable(now, || false));
+
+        // Slint can unregister the first ID before Destroyed is delivered.
+        assert!(state.select_window(WindowId::from(2)));
+        assert!(state.last_frame.is_none());
+        assert!(!state.drawable(now, || true));
+        assert!(state.drawable(now, || false));
+    }
+
+    #[test]
+    fn restart_recovers_a_never_focused_window_without_interrupting_another_app() {
+        let boot = WindowFocus::default();
+        boot.observe(&WindowEvent::Focused(false));
+        assert!(!boot.switched_away());
+        boot.observe(&WindowEvent::Focused(true));
+        let mixer = boot.clone();
+        assert!(!mixer.switched_away());
+        mixer.observe(&WindowEvent::Focused(false));
+        mixer.observe(&WindowEvent::RedrawRequested);
+        assert!(boot.switched_away());
+        mixer.observe(&WindowEvent::Focused(true));
+        assert!(!boot.switched_away());
+    }
 
     #[test]
     fn silent_drained_spectrum_with_idle_alpha_polls() {

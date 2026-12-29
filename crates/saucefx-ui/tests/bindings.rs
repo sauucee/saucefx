@@ -6,9 +6,9 @@ use std::rc::Rc;
 
 use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT};
 use saucefx_ui::binding::{
-    ACCENT_ROSE, EditOutcome, FACTORY_PRESET_COUNT, PresetFixture, SPECTRUM_BANDS,
+    ACCENT_ROSE, EditOutcome, FACTORY_PRESET_COUNT, MenuRow, PresetFixture, SPECTRUM_BANDS,
     SPECTRUM_HISTORY, SPECTRUM_SLOTS, SpectrumHistory, TOAST_DURATION_MS, UiBinding, argb_to_color,
-    color_to_argb, eq_curve_commands, eq_curve_fill_commands, factory_fixtures, format_gain,
+    color_to_argb, eq_curve_commands, factory_fixtures, format_gain,
 };
 
 const BLUE: u32 = 0xff3b82f6;
@@ -237,6 +237,11 @@ fn spectrum_bars_go_idle_after_the_reference_timeout_and_clear_when_off() {
     let mut values = [0.0; SPECTRUM_BANDS];
     values[0] = 0.8;
     binding.push_spectrum(&values, 1_000);
+    assert_eq!(
+        binding.spectrum_alpha(999),
+        0.78,
+        "a clock rollback must not keep animating"
+    );
     assert_eq!(binding.spectrum_alpha(1_000), 1.0);
     assert_eq!(binding.spectrum_alpha(2_199), 1.0);
     assert_eq!(
@@ -351,8 +356,10 @@ fn eq_segments(commands: &str) -> Vec<EqSegment> {
         value
     };
     let mut from = [coordinate(fields[1]), coordinate(fields[2])];
-    fields[3..]
-        .chunks_exact(7)
+    let (curves, remainder) = fields[3..].as_chunks::<7>();
+    assert!(remainder.is_empty());
+    curves
+        .iter()
         .map(|fields| {
             assert_eq!(fields[0], "C", "each band pair uses one connected cubic");
             let segment = EqSegment {
@@ -501,15 +508,6 @@ fn eq_curve_preserves_straight_profiles() {
             segment.bend(0.5).abs() < 2e-5,
             "a straight ramp stays straight"
         );
-    }
-}
-
-#[test]
-fn eq_fill_uses_the_exact_same_trace_before_closing_to_the_plot_bottom() {
-    for (_, gains) in eq_profiles() {
-        let curve = eq_curve_commands(&gains, 1000.0, 200.0);
-        let fill = eq_curve_fill_commands(&gains, 1000.0, 200.0);
-        assert_eq!(fill, format!("{curve} L 1000.00 188.00 L 0.00 188.00 Z"));
     }
 }
 
@@ -1145,6 +1143,11 @@ struct MockEngine {
     outputs: Vec<(String, String)>,
     preferences: Vec<(String, String)>,
     loaded: Vec<String>,
+    reject_load: bool,
+    reject_output: bool,
+    pending_output: bool,
+    routed: Vec<bool>,
+    freqs: Vec<f32>,
 }
 
 impl saucefx_ui::binding::Engine for MockEngine {
@@ -1154,23 +1157,54 @@ impl saucefx_ui::binding::Engine for MockEngine {
     fn apply_effect(&mut self, index: usize, value: f32) {
         self.effects.push((index, value));
     }
-    fn apply_eq_gain(&mut self, index: usize, gain: f32) {
+    fn apply_eq_band(&mut self, index: usize, hz: f32, gain: f32) {
+        if let Some(center) = self.freqs.get_mut(index) {
+            *center = hz;
+        }
         self.eq.push((index, gain));
     }
-    fn set_output_preference(&mut self, name: &str, port: &str) {
+    fn set_output_preference(&mut self, name: &str, port: &str) -> bool {
         self.preferences.push((name.to_string(), port.to_string()));
+        !self.reject_output
     }
-    fn apply_output(&mut self, name: &str, port: &str) {
+    fn apply_output(&mut self, name: &str, port: &str, routed: bool) -> bool {
         self.outputs.push((name.to_string(), port.to_string()));
+        self.routed.push(routed);
+        !self.reject_output
+    }
+    fn output_pending(&self) -> bool {
+        self.pending_output
+    }
+    fn band_freqs(&self) -> &[f32] {
+        &self.freqs
     }
     fn load_preset(&mut self, path: &str) -> Option<([f32; EFFECT_COUNT], [f32; BAND_COUNT])> {
         self.loaded.push(path.to_string());
+        if self.reject_load {
+            return None;
+        }
         let mut effects = [0.0; EFFECT_COUNT];
         effects[0] = 7.5;
         let mut eq = [0.0; BAND_COUNT];
         eq[17] = -4.25;
         Some((effects, eq))
     }
+}
+
+#[test]
+fn repeated_slider_positions_only_forward_changes_to_the_engine() {
+    let engine = Rc::new(RefCell::new(MockEngine::default()));
+    let mut binding = UiBinding::default();
+    binding.set_engine(engine.clone());
+
+    for value in [0.0, 4.6, 5.0, 5.2, 10.0, 11.0, 10.0, 4.9] {
+        assert_eq!(binding.set_effect(1, value), EditOutcome::Applied);
+    }
+    for gain in [0.0, -2.6, -3.0, -3.2, -12.0, -13.0, -12.0, -2.9] {
+        assert_eq!(binding.set_eq_gain(17, gain), EditOutcome::Applied);
+    }
+    assert_eq!(engine.borrow().effects, [(1, 5.0), (1, 10.0), (1, 5.0)]);
+    assert_eq!(engine.borrow().eq, [(17, -3.0), (17, -12.0), (17, -3.0)]);
 }
 
 #[test]
@@ -1289,6 +1323,174 @@ fn equalizer_reset_forwards_bands_only_and_the_rack_keeps_its_own_reset() {
     assert_eq!(engine.borrow().effects.len(), EFFECT_COUNT);
     assert_eq!(engine.borrow().effects[0], (0, 0.0));
     assert_eq!(binding.effects()[0], 0.0);
+}
+
+#[test]
+fn preset_rescans_never_replace_live_output_devices() {
+    let mut ui = UiBinding::new();
+    let rows = vec![
+        MenuRow::group("WITH SAUCEFX EFFECTS"),
+        MenuRow::output("Automatic", "", "", "", true),
+        MenuRow::output("Headset", "", "usb.live", "headphones", true),
+    ];
+    let mut preset = PresetFixture::flat("Library", true);
+    preset.path = "/factory/library.fac".into();
+    ui.install_catalog(vec![preset.clone()], vec![], rows.clone(), 1);
+    assert!(ui.choose_output(2));
+    let mut custom = PresetFixture::flat("Night", false);
+    custom.path = "/user/night.fac".into();
+    ui.install_presets(vec![preset.clone(), custom.clone()]);
+    assert_eq!(ui.output_rows(), rows);
+    assert_eq!(ui.output_name(), "Headset");
+    ui.apply_saved_preset("Night", "/user/night.fac", vec![preset, custom]);
+    assert_eq!(ui.output_rows(), rows);
+    assert_eq!(ui.output_name(), "Headset");
+}
+
+#[test]
+fn no_factory_presets_never_selects_the_save_action_or_custom_heading() {
+    let mut ui = UiBinding::new();
+    ui.install_catalog(vec![], vec![], vec![], 0);
+    assert!(!ui.load_selected_preset());
+    assert!(!ui.save_open());
+    assert!(!ui.preset_name().starts_with("Save"));
+    let custom = PresetFixture::flat("Only custom", false);
+    ui.install_catalog(vec![custom], vec![], vec![], 0);
+    assert!(ui.load_selected_preset());
+    assert_eq!(ui.preset_name(), "Only custom");
+}
+
+#[test]
+fn factory_relocation_ignores_matching_custom_filenames() {
+    let mut ui = UiBinding::new();
+    let mut custom = PresetFixture::flat("Unrelated", false);
+    custom.path = "/user/Default.fac".into();
+    ui.install_catalog(vec![custom], vec![], vec![], 0);
+    assert_eq!(ui.find_preset_by_basename("Default.fac"), None);
+}
+
+#[test]
+fn rejected_preset_keeps_current_sound_and_explains_the_failure() {
+    let mut ui = UiBinding::new();
+    let mut broken = PresetFixture::flat("Unreadable", false);
+    broken.path = "/user/broken.fac".into();
+    ui.install_catalog(
+        vec![PresetFixture::flat("Test", true), broken],
+        vec![],
+        vec![],
+        0,
+    );
+    ui.set_engine(Rc::new(RefCell::new(MockEngine {
+        reject_load: true,
+        ..Default::default()
+    })));
+    ui.set_effect(0, 2.0);
+    let before = ui.state().clone();
+    assert!(!ui.choose_preset(3));
+    assert_eq!(ui.state(), &before);
+    assert_eq!(ui.preset_name(), "Test");
+    assert!(
+        ui.toast_message()
+            .is_some_and(|text| text.contains("Unreadable"))
+    );
+}
+
+#[test]
+fn save_suggestion_is_available_under_the_same_rules_as_save_validation() {
+    let mut ui = UiBinding::new();
+    ui.install_catalog(
+        vec![
+            PresetFixture::flat("Night", true),
+            PresetFixture::flat("Night CUSTOM", false),
+            PresetFixture::flat("night Custom 2 ", false),
+        ],
+        vec![],
+        vec![],
+        0,
+    );
+    ui.open_save();
+    assert_eq!(ui.save_name(), "Night Custom 3");
+    assert!(ui.save_valid());
+}
+
+#[test]
+fn save_validation_handles_large_numbered_libraries_and_replaced_names() {
+    let mut ui = UiBinding::new();
+    let mut selected = PresetFixture::flat("Étage", true);
+    selected.path = "/factory/etage.fac".into();
+    let mut fixtures = vec![
+        selected.clone(),
+        PresetFixture::flat(" étage CUSTOM ", false),
+    ];
+    fixtures.extend((2..=2048).map(|n| PresetFixture::flat(&format!("Étage Custom {n}"), false)));
+    ui.install_catalog(fixtures, vec![], vec![], 0);
+    ui.open_save();
+    assert_eq!(ui.save_name(), "Étage Custom 2049");
+    assert!(ui.save_valid());
+    ui.set_save_name("  ÉTAGE custom 2048 ");
+    assert!(!ui.save_valid());
+
+    ui.install_presets(vec![selected, PresetFixture::flat("New Room", false)]);
+    assert_eq!(ui.save_name(), "Étage Custom");
+    assert!(ui.save_valid());
+    ui.set_save_name(" new room ");
+    assert!(!ui.save_valid());
+}
+
+#[test]
+fn rejected_output_keeps_the_last_selection_while_queued_output_explains_the_delay() {
+    let mut ui = UiBinding::new();
+    let engine = Rc::new(RefCell::new(MockEngine::default()));
+    ui.set_engine(engine.clone());
+    assert!(ui.choose_output(2));
+    engine.borrow_mut().reject_output = true;
+    assert!(!ui.choose_output(3));
+    assert_eq!(ui.output_name(), "Test speakers");
+    assert_eq!(
+        ui.state().output().preferred_name,
+        "alsa_output.test-speakers"
+    );
+    assert!(ui.toast_message().is_some());
+    ui.clear_toast();
+    engine.borrow_mut().reject_output = false;
+    engine.borrow_mut().pending_output = true;
+    assert!(ui.choose_output(3));
+    assert_eq!(ui.output_name(), "Test headphones");
+    assert!(
+        ui.toast_message()
+            .is_some_and(|text| text.contains("retry"))
+    );
+}
+
+#[test]
+fn a_sink_named_direct_is_a_routed_device() {
+    let mut ui = UiBinding::new();
+    let mut outputs = ui.output_rows().to_vec();
+    outputs.insert(2, MenuRow::output("Studio", "", "direct", "front", true));
+    ui.refresh_outputs(outputs.clone());
+    assert!(ui.choose_output(2));
+    assert!(ui.state().output().routed);
+    assert_eq!(ui.state().output().preferred_name, "direct");
+    ui.restore_output("direct", "front", false);
+    ui.refresh_outputs(outputs);
+    assert_eq!(ui.output_name(), "Direct playback");
+    assert!(!ui.state().output().routed);
+}
+
+#[test]
+fn remembered_port_on_now_portless_device_does_not_create_a_duplicate() {
+    let mut ui = UiBinding::new();
+    ui.restore_output("alsa_output.test-speakers", "jack", true);
+    assert_eq!(ui.output_name(), "Test speakers");
+    assert!(!ui.output_rows()[ui.selected_output()].disabled);
+    assert_eq!(
+        ui.output_rows()
+            .iter()
+            .filter(|row| row.output_name == "alsa_output.test-speakers")
+            .count(),
+        1
+    );
+    assert_eq!(ui.state().output().preferred_port, "jack");
 }
 
 #[test]
@@ -1474,8 +1676,9 @@ fn direct_playback_restore_keeps_the_saved_device_preference() {
     );
     assert_eq!(
         engine.borrow().outputs,
-        vec![("direct".to_string(), String::new())]
+        vec![(String::new(), String::new())]
     );
+    assert_eq!(engine.borrow().routed, vec![false]);
     let rows = binding.output_rows().to_vec();
     assert!(!binding.refresh_outputs(rows));
     assert_eq!(binding.output_name(), "Direct playback");
@@ -1600,6 +1803,8 @@ fn session_capture_rejects_invalid_gains_and_keeps_fractional_ones() {
     assert!(!binding.apply_captured_values(&[0.0; EFFECT_COUNT], &captured));
     assert_eq!(binding.state().applied_eq_gain(3), Some(0.0));
     assert_eq!(binding.state().applied_eq_gain(9), Some(0.0));
+    assert_eq!(binding.eq_gains(), [0.0; BAND_COUNT]);
+    assert!(!binding.edited());
 
     // A finite in-range fractional session is accepted verbatim.
     captured[9] = 0.75;
@@ -1927,4 +2132,171 @@ fn refresh_with_no_outputs_keeps_preferred_choice() {
         "bluez_output.x",
         "the preference itself is untouched"
     );
+}
+
+#[test]
+fn settings_import_while_bypassed_loads_the_new_baseline_and_leaves_power_off() {
+    let mut ui = UiBinding::new();
+    let mut custom = PresetFixture::flat("Downloaded", false);
+    custom.eq[10] = 2.25;
+    ui.install_catalog(vec![custom], vec![], vec![], 0);
+    ui.toggle_power();
+    assert!(ui.load_imported_preset(2));
+    assert!(!ui.power());
+    assert_eq!(ui.state().applied_eq_gain(10), Some(2.25));
+    assert!(!ui.load_imported_preset(3));
+    assert!(!ui.save_open());
+}
+
+#[test]
+fn custom_band_centres_reach_the_live_readout_and_the_reset_baseline() {
+    let mut ui = UiBinding::new();
+    let mut freqs = saucefx_core::state::EQ_FREQUENCIES.to_vec();
+    freqs[7] = 108.0;
+    let engine = Rc::new(RefCell::new(MockEngine {
+        freqs,
+        ..Default::default()
+    }));
+    let mut preset = PresetFixture::flat("Studio", false);
+    preset.path = "/custom/Studio.fac".into();
+    ui.install_catalog(vec![preset], vec![], vec![], 0);
+    ui.set_engine(engine);
+    assert!(ui.choose_preset(2));
+    ui.set_active_eq_band(Some(7));
+    assert_eq!(ui.eq_readout(), "108 Hz · 0 dB");
+    assert_eq!(ui.state().applied_eq_frequency(7), Some(108.0));
+    assert!(!ui.edited());
+}
+
+#[test]
+fn silent_frames_decay_without_extending_activity_and_bypass_ignores_samples() {
+    let mut binding = UiBinding::default();
+    binding.push_spectrum(&[0.4; SPECTRUM_BANDS], 1000);
+    for at in (1100..=2200).step_by(100) {
+        binding.push_spectrum(&[0.0; SPECTRUM_BANDS], at);
+    }
+    assert_eq!(binding.spectrum_bars(), [0.0; SPECTRUM_SLOTS]);
+    assert_eq!(binding.spectrum_alpha(2200), 0.78);
+    binding.toggle_power();
+    binding.push_spectrum(&[1.0; SPECTRUM_BANDS], 2300);
+    binding.toggle_power();
+    assert_eq!(binding.spectrum_bars(), [0.0; SPECTRUM_SLOTS]);
+    assert_eq!(binding.spectrum_alpha(2300), 0.78);
+}
+
+#[test]
+fn invalid_magnitudes_never_reach_the_drawn_bars() {
+    let mut binding = UiBinding::default();
+    let mut values = [0.0; SPECTRUM_BANDS];
+    values[..4].copy_from_slice(&[f32::NAN, f32::INFINITY, -0.4, 0.75]);
+    binding.push_spectrum(&values, 100);
+    let bars = binding.spectrum_bars();
+    assert!(bars.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert_eq!(bars[35], 0.75);
+}
+
+#[test]
+fn valid_fac_centres_can_extend_beyond_the_default_iso_bands() {
+    let mut freqs = saucefx_core::state::EQ_FREQUENCIES.to_vec();
+    freqs[0] = 10.0;
+    freqs[BAND_COUNT - 1] = 21000.0;
+    let mut ui = UiBinding::default();
+    let mut preset = PresetFixture::flat("Extended", false);
+    preset.path = "/custom/Extended.fac".into();
+    ui.install_catalog(vec![preset], vec![], vec![], 0);
+    ui.set_engine(Rc::new(RefCell::new(MockEngine {
+        freqs,
+        ..Default::default()
+    })));
+    assert!(ui.load_selected_preset());
+    assert_eq!(ui.state().applied_eq_frequency(0), Some(10.0));
+    assert_eq!(
+        ui.state().applied_eq_frequency(BAND_COUNT - 1),
+        Some(21000.0)
+    );
+    assert!(!ui.edited());
+}
+
+#[test]
+fn infinite_eq_edits_leave_the_previous_gain_alone() {
+    let mut ui = UiBinding::default();
+    assert_eq!(ui.set_eq_gain(5, 4.0), EditOutcome::Applied);
+    for gain in [f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(ui.set_eq_gain(5, gain), EditOutcome::NotFinite);
+        assert_eq!(ui.eq_gains()[5], 4.0);
+    }
+}
+
+#[test]
+fn identical_custom_frequency_layout_restores_each_physical_band_by_index() {
+    use saucefx_core::session::{PresetSession, SESSION_MAX_BANDS};
+    let mut freqs = saucefx_core::state::EQ_FREQUENCIES;
+    freqs.swap(5, 6);
+    freqs[18] = freqs[17];
+    let mut preset = PresetFixture::flat("Studio", false);
+    preset.path = "/custom/Studio.fac".into();
+    let mut session = PresetSession {
+        preset_path: preset.path.clone(),
+        factory_preset: None,
+        power: false,
+        effects: [0.0; EFFECT_COUNT],
+        eq_bands: BAND_COUNT,
+        eq_freqs: [0.0; SESSION_MAX_BANDS],
+        eq_gains: [0.0; SESSION_MAX_BANDS],
+    };
+    session.eq_freqs[..BAND_COUNT].copy_from_slice(&freqs);
+    session.eq_gains[5] = 2.0;
+    session.eq_gains[17] = -3.0;
+    session.eq_gains[18] = 1.5;
+    let mut ui = UiBinding::new();
+    ui.install_catalog(vec![preset], vec![], vec![], 0);
+    ui.set_engine(Rc::new(RefCell::new(MockEngine {
+        freqs: freqs.to_vec(),
+        ..Default::default()
+    })));
+    assert!(ui.restore_session(&session));
+    assert!(!ui.power());
+    assert_eq!(ui.eq_gains(), session.eq_gains[..BAND_COUNT]);
+}
+
+#[test]
+fn a_missing_custom_preset_keeps_its_complete_eq_layout_in_the_engine_and_ui() {
+    use saucefx_core::session::{PresetSession, SESSION_MAX_BANDS, encode_session, parse_session};
+    use saucefx_core::state::EQ_FREQUENCIES;
+
+    let mut saved = PresetSession {
+        preset_path: "/custom/Moved.fac".into(),
+        factory_preset: None,
+        power: true,
+        effects: [0.0; EFFECT_COUNT],
+        eq_bands: BAND_COUNT,
+        eq_freqs: [0.0; SESSION_MAX_BANDS],
+        eq_gains: [0.0; SESSION_MAX_BANDS],
+    };
+    saved.eq_freqs[..BAND_COUNT].copy_from_slice(&EQ_FREQUENCIES);
+    saved.eq_freqs[0] = 10.012345;
+    saved.eq_freqs[7] = 117.375;
+    saved.eq_freqs[18] = saved.eq_freqs[17];
+    saved.eq_gains[0] = 2.375;
+    saved.eq_gains[7] = -5.125;
+    saved.eq_gains[17] = -2.0;
+    saved.eq_gains[18] = 3.0;
+    let session = parse_session(&encode_session(&saved).unwrap()).unwrap();
+    assert_eq!(session, saved);
+
+    let engine = Rc::new(RefCell::new(MockEngine {
+        freqs: EQ_FREQUENCIES.to_vec(),
+        ..Default::default()
+    }));
+    let mut ui = UiBinding::new();
+    ui.set_engine(engine.clone());
+    assert!(ui.restore_session(&session));
+    assert_eq!(ui.state().eq_frequencies(), saved.eq_freqs[..BAND_COUNT]);
+    assert_eq!(ui.eq_gains(), saved.eq_gains[..BAND_COUNT]);
+    assert!(!ui.edited());
+    ui.set_eq_gain(7, 4.0);
+    ui.reset_eq_band(7);
+    assert_eq!(ui.eq_gains()[7], -5.125);
+    assert_eq!(engine.borrow().freqs, saved.eq_freqs[..BAND_COUNT]);
+    assert_eq!(engine.borrow().eq.last(), Some(&(7, -5.125)));
 }

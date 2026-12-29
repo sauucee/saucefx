@@ -54,51 +54,46 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #define DFXG_VALS_FILE_VERSION        9.0
 
-/*
-* Modeled after dfxg_LoadPreset() in dfxgPreset.cpp.
-*/
-int DfxDspPrivate::loadPreset(std::wstring preset_file_full_path)
+/* A generic VALS file may contain arbitrary application data. Validate the
+ * DFX switches before returning a candidate to any direct or deferred loader.
+ * No DSP or audio stream is needed to check these fields. */
+static int readPreset(wchar_t *path, PT_HANDLE **vals)
 {
-	//	int exists;
-	PT_HANDLE *new_vals_hdl = NULL;
-	//	int legal_free_preset;
-	//	int is_factory_preset;
-
-	/* Read the file */
-	if (valsRead(&preset_file_full_path[0], IS_FALSE, NULL, &new_vals_hdl) != OKAY)
+	if (valsRead(path, IS_FALSE, NULL, vals) != OKAY)
 		return(NOT_OKAY);
 
-	/* Store the vals settings into the global state info */
-	if (getStateInfoFromVals(new_vals_hdl, true) != OKAY)
+	realtype version;
+	if (valsGetFileVersion(*vals, &version) != OKAY)
 	{
-		valsFreeUp(&new_vals_hdl);
+		valsFreeUp(vals);
 		return(NOT_OKAY);
 	}
+	const int last_switch = version >= 4 ? DFXG_VALS_APP_DEPEND_HEADPHONE_INDEX :
+		version >= 3 ? DFXG_VALS_APP_DEPEND_BASS_BOOST_INDEX :
+		DFXG_VALS_APP_DEPEND_DYNAMIC_BOOST_INDEX;
+	for (int index = 0; index <= last_switch; ++index)
+	{
+		int enabled;
+		if (valsGetAppDependentInt(*vals, index, &enabled) != OKAY ||
+		    (enabled != IS_FALSE && enabled != IS_TRUE))
+		{
+			valsFreeUp(vals);
+			return(NOT_OKAY);
+		}
+	}
+	return(OKAY);
+}
 
-	/* Store the preset num in the registry */
-	// SHOULD LET JUCE REMEMBER CURRENT PRESET SELECTION
-	//if (writeRegistrySessionLongValue((long)i_prelst_index, DFXG_REGISTRY_CURRENT_PRESET_NUM_WIDE) != OKAY)
-	//return(NOT_OKAY);
-
-	/* Store the new clean preset settigns */
-	//if (dfxg_PresetStoreCleanSettings(hp_dfxg) != OKAY)
-	//return(NOT_OKAY);
-
-	/* Check if the preset is dirty (It should not be dirty at this point) */
-	//if (dfxg_PresetCalcAndSetDirtyFlag(hp_dfxg) != OKAY)
-	//return(NOT_OKAY);
-
-	/*setEffectValue(DfxDsp::Effect::Fidelity, fidelity_.value*10.0f);
-	setEffectValue(DfxDsp::Effect::Ambience, ambience_.value*10.0f);
-	setEffectValue(DfxDsp::Effect::Surround, surround_.value*10.0f);
-	setEffectValue(DfxDsp::Effect::DynamicBoost, dynamic_boost_.value*10.0f);
-	setEffectValue(DfxDsp::Effect::Bass, bass_boost_.value*10.0f);*/
-
-	/* Free the vals handle */
-	if (valsFreeUp(&new_vals_hdl) != OKAY)
+int DfxDspPrivate::loadPreset(std::wstring preset_file_full_path)
+{
+	PT_HANDLE *vals = NULL;
+	if (readPreset(preset_file_full_path.data(), &vals) != OKAY)
 		return(NOT_OKAY);
 
-	return(OKAY);
+	const int result = getStateInfoFromVals(vals, true);
+	if (valsFreeUp(&vals) != OKAY)
+		return(NOT_OKAY);
+	return(result);
 }
 
 /*
@@ -115,7 +110,7 @@ DfxPresetSnapshot *DfxDspPrivate::prefetchPreset(const std::wstring &preset_file
 
 	/* valsRead() only reads the path, but it takes a non-const buffer,
 	 * so work on a copy. */
-	if (valsRead(&local_path[0], IS_FALSE, NULL, &new_vals_hdl) != OKAY)
+	if (readPreset(local_path.data(), &new_vals_hdl) != OKAY)
 		return(NULL);
 
 	DfxPresetSnapshot *snapshot = new (std::nothrow) DfxPresetSnapshot;
@@ -271,14 +266,9 @@ int DfxDspPrivate::exportPreset(std::wstring preset_source_file_full_path, std::
 {
 	PT_HANDLE* vals_hdl = NULL;
 
-	if (valsRead(&preset_source_file_full_path[0], IS_FALSE, NULL, &vals_hdl) != OKAY)
+	/* Exporting a file must never install it into the running DSP. */
+	if (readPreset(preset_source_file_full_path.data(), &vals_hdl) != OKAY)
 		return(NOT_OKAY);
-
-	if (getStateInfoFromVals(vals_hdl, true) != OKAY)
-	{
-		valsFreeUp(&vals_hdl);
-		return(NOT_OKAY);
-	}
 
 	preset_name.append(L".fac");
 	if (valsSave(vals_hdl, &preset_export_path[0], &preset_name[0]) != OKAY)
@@ -310,11 +300,6 @@ int DfxDspPrivate::getStateInfoFromVals(PT_HANDLE *hp_vals, bool b_include_eq)
 */
 int DfxDspPrivate::getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_include_eq)
 {
-	int i_value;
-	int button_on;
-	realtype vals_file_version;
-	//	int update_from_registry_active_original_setting;
-
 	if (hp_vals == NULL)
 		return(NOT_OKAY);
 
@@ -332,111 +317,49 @@ int DfxDspPrivate::getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_inclu
 		}
 	} update_from_registry_guard{ update_from_registry_ };
 
-	/* Get the vals file version */
-	if (valsGetFileVersion(hp_vals, &vals_file_version) != OKAY)
+	/* Decode every knob into local storage before changing live controls. A
+	 * late conversion error must leave even the first knob untouched. This
+	 * code also runs on the callback thread, so keep the staging on the stack. */
+	realtype version;
+	if (valsGetFileVersion(hp_vals, &version) != OKAY)
 		return(NOT_OKAY);
 
-	/* Set the fidelity information */
-	if (valsGetAppDependentInt(hp_vals, DFXG_VALS_APP_DEPEND_FIDELITY_INDEX, &(button_on)) != OKAY)
+	auto readEffect = [&](int flag, int param, realtype &value) {
+		int enabled, midi;
+		if (valsGetAppDependentInt(hp_vals, flag, &enabled) != OKAY ||
+		    valsGetMainParamValue(hp_vals, param, &midi) != OKAY ||
+		    qntIToRCalc(midi_to_rval_qnt_handle_, midi, &value) != OKAY)
+			return false;
+		/* The UI represents a bypassed knob as zero. Reasserting its
+		 * stored nonzero setting would turn the effect back on. */
+		if (!enabled)
+			value = 0;
+		return true;
+	};
+	realtype fidelity, ambience, surround, boost, bass = 0;
+	int headphone = IS_FALSE;
+	if (!readEffect(DFXG_VALS_APP_DEPEND_FIDELITY_INDEX, DFXG_VALS_FIDELITY_INDEX, fidelity) ||
+	    !readEffect(DFXG_VALS_APP_DEPEND_AMBIENCE_INDEX, DFXG_VALS_AMBIENCE_INDEX, ambience) ||
+	    !readEffect(DFXG_VALS_APP_DEPEND_SURROUND_INDEX, DFXG_VALS_SURROUND_INDEX, surround) ||
+	    !readEffect(DFXG_VALS_APP_DEPEND_DYNAMIC_BOOST_INDEX, DFXG_VALS_DYNAMIC_BOOST_INDEX, boost) ||
+	    (version >= 3 && !readEffect(DFXG_VALS_APP_DEPEND_BASS_BOOST_INDEX, DFXG_VALS_BASS_BOOST_INDEX, bass)) ||
+	    (version >= 4 && valsGetAppDependentInt(hp_vals, DFXG_VALS_APP_DEPEND_HEADPHONE_INDEX, &headphone) != OKAY))
 		return(NOT_OKAY);
 
-	fidelity_.bypass = !(button_on);
-
-	if (valsGetMainParamValue(hp_vals, DFXG_VALS_FIDELITY_INDEX, &i_value) != OKAY)
+	if (b_include_eq && getGraphicEqInfoFromVals(hp_vals) != OKAY)
 		return(NOT_OKAY);
 
-	if (qntIToRCalc(midi_to_rval_qnt_handle_, i_value, &(fidelity_.value)) != OKAY)
-		return(NOT_OKAY);
-
-	/* Set the ambience information */
-	if (valsGetAppDependentInt(hp_vals, DFXG_VALS_APP_DEPEND_AMBIENCE_INDEX, &(button_on)) != OKAY)
-		return(NOT_OKAY);
-
-	ambience_.bypass = !(button_on);
-
-	if (valsGetMainParamValue(hp_vals, DFXG_VALS_AMBIENCE_INDEX, &i_value) != OKAY)
-		return(NOT_OKAY);
-
-	if (qntIToRCalc(midi_to_rval_qnt_handle_, i_value, &(ambience_.value)) != OKAY)
-		return(NOT_OKAY);
-
-	/* Set the surround information */
-	if (valsGetAppDependentInt(hp_vals, DFXG_VALS_APP_DEPEND_SURROUND_INDEX, &(button_on)) != OKAY)
-		return(NOT_OKAY);
-
-	surround_.bypass = !(button_on);
-
-	if (valsGetMainParamValue(hp_vals, DFXG_VALS_SURROUND_INDEX, &i_value) != OKAY)
-		return(NOT_OKAY);
-
-	if (qntIToRCalc(midi_to_rval_qnt_handle_, i_value, &(surround_.value)) != OKAY)
-		return(NOT_OKAY);
-
-	/* Set the dynamic_boost information */
-	if (valsGetAppDependentInt(hp_vals, DFXG_VALS_APP_DEPEND_DYNAMIC_BOOST_INDEX, &(button_on)) != OKAY)
-		return(NOT_OKAY);
-
-	dynamic_boost_.bypass = !(button_on);
-
-	if (valsGetMainParamValue(hp_vals, DFXG_VALS_DYNAMIC_BOOST_INDEX, &i_value) != OKAY)
-		return(NOT_OKAY);
-
-	if (qntIToRCalc(midi_to_rval_qnt_handle_, i_value, &(dynamic_boost_.value)) != OKAY)
-		return(NOT_OKAY);
-
-	/* Set the bass_boost information */
-	if (vals_file_version < 3.0)
-	{
-		button_on = IS_TRUE;
-		i_value = 0;
-	}
-	else
-	{
-		if (valsGetAppDependentInt(hp_vals, DFXG_VALS_APP_DEPEND_BASS_BOOST_INDEX, &(button_on)) != OKAY)
-			return(NOT_OKAY);
-
-		bass_boost_.bypass = !(button_on);
-
-		if (valsGetMainParamValue(hp_vals, DFXG_VALS_BASS_BOOST_INDEX, &i_value) != OKAY)
-			return(NOT_OKAY);
-
-		if (qntIToRCalc(midi_to_rval_qnt_handle_, i_value, &(bass_boost_.value)) != OKAY)
-			return(NOT_OKAY);
-	}
-
-	/* Set the headphone information */
-	if (vals_file_version < 4.0)
-	{
-		headphone_on_ = IS_FALSE;
-	}
-	else
-	{
-		if (valsGetAppDependentInt(hp_vals, DFXG_VALS_APP_DEPEND_HEADPHONE_INDEX, &(headphone_on_)) != OKAY)
-			return(NOT_OKAY);
-	}
-
-	/*
-	* Set the music information
-	*
-	* NOTE: As of DFX Version 13, we only allow music mode 2.
-	*
-	*/
+	auto install = [](dfxg_section_type &section, realtype value) {
+		section.value = value;
+		section.bypass = value == 0;
+	};
+	install(fidelity_, fidelity);
+	install(ambience_, ambience);
+	install(surround_, surround);
+	install(dynamic_boost_, boost);
+	install(bass_boost_, bass);
+	headphone_on_ = headphone;
 	music_mode_ = DFX_UI_MUSIC_MODE_MUSIC2;
-
-	/* Communicate the changes to the DSP processing module */
-	/*
-	if (dfxg_CommunicateAll(hp_dfxg) != OKAY)
-	{
-	cast_handle->timers.update_from_registry.active = update_from_registry_active_original_setting;
-	return(NOT_OKAY);
-	}
-	*/
-	if (b_include_eq)
-	{
-		/* Get the EQ settings from the preset */
-		if (getGraphicEqInfoFromVals(hp_vals) != OKAY)
-			return(NOT_OKAY);
-	}
 
 	/* update_from_registry_ is restored by update_from_registry_guard. */
 	return(OKAY);
@@ -567,7 +490,7 @@ DfxPreset DfxDspPrivate::getPresetInfo(std::wstring preset_file_full_path)
 	dfx_preset.full_path = preset_file_full_path;
 
 	// Read the file
-	if (valsRead(&preset_file_full_path[0], IS_FALSE, NULL, &vals_hdl) != OKAY)
+	if (readPreset(preset_file_full_path.data(), &vals_hdl) != OKAY)
 		return dfx_preset;
 
 	if (vals_hdl == NULL)

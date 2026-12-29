@@ -28,8 +28,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 IMAGE=$(realpath "${1:?pass the AppImage path}")
 if [ "${2:-}" != --isolated ]; then
-    exec dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" \
-        bash "$0" "$IMAGE" --isolated
+    exec "$SCRIPT_DIR/run-test-session.sh" x11 bash "$0" "$IMAGE" --isolated
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-audio-wait.XXXXXX")
@@ -52,6 +51,7 @@ export HOME="$WORK/home" GIO_USE_VFS=local
 export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
 unset APPDIR APPIMAGE APPIMAGE_EXTRACT_AND_RUN FXSOUND_REG_FILE PIPEWIRE_REMOTE PULSE_RUNTIME_PATH
+unset PIPEWIRE_CONFIG_DIR WIREPLUMBER_CONFIG_DIR
 mkdir -p "$XDG_RUNTIME_DIR" "$HOME" "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d" \
     "$WORK/shots"
 chmod 700 "$XDG_RUNTIME_DIR"
@@ -72,6 +72,11 @@ mkdir -p "$WORK/Portable App"
 (cd "$WORK/Portable App" && "$IMAGE" --appimage-extract >/dev/null)
 APPDIR_TEST="$WORK/Portable App/squashfs-root"
 APP_STATE_DIR="$XDG_STATE_HOME/saucefx"
+APP_RUNTIME_DIR="$XDG_RUNTIME_DIR/app/io.github.sauucee.SauceFX"
+assert_no_quit_request() {
+    test ! -e "$APP_RUNTIME_DIR/quit.request"
+    test ! -e "$APP_STATE_DIR/quit.request"
+}
 mkdir -p "$APP_STATE_DIR"
 printf 'theme=dark\noutput=saucefx\n' > "$APP_STATE_DIR/settings.txt"
 python3 - "$APP_STATE_DIR/preset-session.txt" <<'PY'
@@ -87,9 +92,6 @@ for i, frequency in enumerate(frequencies):
     lines += [f'eq{i}freq={frequency}', f'eq{i}gain={3 if i == 17 else 0}']
 Path(sys.argv[1]).write_text('\n'.join(lines) + '\n')
 PY
-
-openbox >"$WORK/wm.log" 2>&1 &
-PIDS+=("$!")
 
 start_audio() {
     pipewire >"$WORK/pipewire-$1.log" 2>&1 &
@@ -166,7 +168,18 @@ wait_for_waiting() {
         kill -0 "$APP_PID"
         sleep 0.1
     done
-    echo 'FAIL: Open did not show a single waiting window' >&2
+    echo "FAIL: expected one waiting window for PID $APP_PID at line ${BASH_LINENO[0]}" >&2
+    echo 'Visible SauceFX windows (ID and title):' >&2
+    app_windows >&2
+    # Include unmapped windows and unexpected classes. A PID-only xdotool
+    # search can mistake a chained command for its optional search pattern.
+    timeout 5 bash -c '
+        xprop -root _NET_SUPPORTING_WM_CHECK _NET_CLIENT_LIST _NET_ACTIVE_WINDOW
+        for id in $(xdotool search --pid "$1"); do
+            echo "X11 window $id"
+            xprop -id "$id" _NET_WM_PID WM_CLASS WM_STATE _NET_WM_NAME
+        done
+    ' _ "$APP_PID" >&2 || true
     return 1
 }
 # On the standard-size window the two real edits below were independently
@@ -188,6 +201,12 @@ edit_and_check_save() {
     return 1
 }
 
+# A replacement can be ready to take over before its waiting card is
+# mapped. Keep the old window alive through a dropped X11 MapRequest.
+timeout 20 python3 "$SCRIPT_DIR/test-map-request.py" "$APPDIR_TEST/AppRun" --restart-wait \
+    >"$WORK/restart-map.log" 2>&1
+echo 'audio-wait: restart acknowledged only after the replacement window mapped'
+
 # --- 1: a headless login receives exactly ONE deliberate Open ---
 launch "$WORK/app1.log" --autostart
 for ((i=0; i<100; ++i)); do
@@ -198,8 +217,13 @@ for ((i=0; i<100; ++i)); do
 done
 grep -q 'retrying the audio engine' "$WORK/app1.log"
 test -z "$(app_windows)"
-timeout 5 "$APPDIR_TEST/AppRun" >"$WORK/open-once.log" 2>&1
+# A window manager taking over the desktop at login can lose the first
+# MapRequest. Reproduce that race without depending on Openbox startup speed.
+# Accept just that request on the private display, then let Openbox take over.
+timeout 12 python3 "$SCRIPT_DIR/test-map-request.py" "$APPDIR_TEST/AppRun" >"$WORK/open-once.log" 2>&1
 grep -Fq 'asked it to show its window' "$WORK/open-once.log"
+openbox >"$WORK/wm.log" 2>&1 &
+PIDS+=("$!")
 wait_for_waiting
 LOGIN_WAIT_ID=$WAIT_ID
 import -window root "$WORK/shots/1-waiting.png" 2>/dev/null || true
@@ -251,6 +275,43 @@ echo "audio-wait: one Open became the working mixer on the same window; Clarity 
 for ((i = 0; i < 100; ++i)); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.1; done
 test "$(kill -0 "$APP_PID" 2>/dev/null && echo alive || echo dead)" = dead
 wait "$APP_PID"  # The working session must quit cleanly, not just disappear.
+
+# Leave Pulse operational but make the capture connection hang. A second
+# Open must reach the login process and allow Alt+F4 during the FIRST
+# connection attempt. A server that immediately refuses a connection does
+# not exercise this path.
+python3 - "$APPDIR_TEST/AppRun" "$WORK" <<'PY'
+import os, pathlib, socket, subprocess, sys, time
+app, work = sys.argv[1:]
+remote = 'saucefx-stalled'
+with socket.socket(socket.AF_UNIX) as server, open(work + '/stalled.log', 'wb') as log:
+    server.bind(os.path.join(os.environ['PIPEWIRE_RUNTIME_DIR'], remote))
+    server.listen()
+    server.settimeout(10)
+    primary = subprocess.Popen([app, '--autostart'], env=dict(os.environ, PIPEWIRE_REMOTE=remote),
+                               stdout=log, stderr=log)
+    try:
+        with server.accept()[0] as connection:
+            deadline = time.monotonic() + 4
+            subprocess.run([app], stdout=log, stderr=log, check=True, timeout=3)
+            window = subprocess.check_output(
+                ['xdotool', 'search', '--sync', '--onlyvisible', '--name', '^SauceFX .*waiting for audio$'],
+                text=True, timeout=max(0.01, deadline - time.monotonic())).strip()
+            assert window.isdigit(), window
+            subprocess.run(['xdotool', 'windowactivate', '--sync', window, 'key', 'alt+F4'],
+                           timeout=2, check=True)
+            assert primary.wait(timeout=2) == 0
+    finally:
+        if primary.poll() is None:
+            primary.kill()
+            primary.wait()
+assert 'retrying the audio engine' not in pathlib.Path(work, 'stalled.log').read_text()
+PY
+if pactl list short modules | grep -F 'sink_name=SauceFX '; then
+    echo 'FAIL: closing the waiting window left a virtual sink behind' >&2
+    exit 1
+fi
+echo 'audio-wait: Open and Alt+F4 work while PipeWire is stalled, no leaked sink'
 stop_audio
 
 # --- 3b (audit-036 fix #2): desktop Quit stops the windowless login wait ---
@@ -269,7 +330,8 @@ grep -q 'retrying the audio engine' "$WORK/app3.log"
 test -z "$(app_windows)"
 HEADLESS_PID=$APP_PID
 kill -0 "$HEADLESS_PID"
-test ! -e "$APP_STATE_DIR/quit.request"
+test -f "$APP_RUNTIME_DIR/app.lock"
+assert_no_quit_request
 # One deadline from invocation, not three seconds starting after an
 # unbounded helper. The parent still owns and reaps the original instance.
 if ! timeout -k 1 3 bash -c '
@@ -280,7 +342,7 @@ if ! timeout -k 1 3 bash -c '
     exit 1
 fi
 wait "$HEADLESS_PID"  # disappearing with an error is not a clean Quit
-test ! -e "$APP_STATE_DIR/quit.request"
+assert_no_quit_request
 test -z "$(app_windows)"  # Quit must not map a window
 test ! -S "$XDG_RUNTIME_DIR/pulse/native"  # Quit must not start an engine
 assert_no_instance() {
@@ -297,7 +359,7 @@ assert_no_instance
 echo "audio-wait: desktop Quit stopped the windowless retrying instance cleanly"
 # Quit with no primary: the helper must exit 0 and start nothing.
 timeout 10 "$APPDIR_TEST/AppRun" --quit >"$WORK/quit-no-primary.log" 2>&1
-test ! -e "$APP_STATE_DIR/quit.request"
+assert_no_quit_request
 test -z "$(app_windows)"
 test ! -S "$XDG_RUNTIME_DIR/pulse/native"
 assert_no_instance
@@ -387,6 +449,6 @@ for ((i = 0; i < 50; ++i)); do kill -0 "$APP_PID" 2>/dev/null || break; sleep 0.
 test "$(kill -0 "$APP_PID" 2>/dev/null && echo alive || echo dead)" = dead
 wait "$APP_PID"  # a clean Quit exits 0; disappearing with an error is not enough
 test -z "$(app_windows)"
-test ! -e "$APP_STATE_DIR/quit.request"
+assert_no_quit_request
 assert_no_instance
 echo "audio-wait: the waiting card's Quit button ended the launch before the budget was spent"

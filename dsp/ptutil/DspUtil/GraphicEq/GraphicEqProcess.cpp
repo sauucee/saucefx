@@ -25,6 +25,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "GraphicEq.h"
 #include "u_GraphicEq.h"
 
+int PT_DECLSPEC GraphicEqResetHistory(PT_HANDLE *hp_GraphicEq)
+{
+	auto *eq = (struct GraphicEqHdlType *)hp_GraphicEq;
+	return eq ? sosZeroStateAllSections((PT_HANDLE *)eq->sos_hdl) : NOT_OKAY;
+}
+
 /*
  * FUNCTION: GraphicEqProcess()
  * DESCRIPTION:
@@ -48,6 +54,8 @@ int PT_DECLSPEC GraphicEqProcess(PT_HANDLE *hp_GraphicEq,
 	/* If the sampling frequency has changed recalc all filter coeffs */
 	if( r_samp_freq != cast_handle->sampling_freq )
 	{
+		if (GraphicEqResetHistory(hp_GraphicEq) != OKAY)
+			return(NOT_OKAY);
 		cast_handle->sampling_freq = r_samp_freq;
 		if( GraphicEqReCalcAllBandCoeffs( hp_GraphicEq ) != OKAY )
 			return(NOT_OKAY);

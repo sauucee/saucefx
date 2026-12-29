@@ -94,15 +94,6 @@ DSP_FUNC_DEF int DSPS_MAXI_INIT(float *fp_params, float *fp_memory, long l_memsi
 		s->num_quant_bits = KERNOISE_QUANTIZE_16; /* Hardcoded for 16 bit quantization */
 		s->dither_type = KERNOISE_DITHER_SHAPED;
 
-		s->ramp_count_l = 0;
-		s->ramp_count_r = 0;
-		s->max_abs_l = (realtype)0.0;
-		s->max_abs_r = (realtype)0.0;
-		s->env_l = (realtype)0.0;
-		s->env_r = (realtype)0.0;
-		s->noise1_old = (realtype)0.0;
-		s->noise2_old = (realtype)0.0;
-
 		/* New params and state variables from auto mode */
 		/* target is the targeted output level. Setting this too low results in
 		 * output reduction even with zero boost, while setting it too high
@@ -114,7 +105,6 @@ DSP_FUNC_DEF int DSPS_MAXI_INIT(float *fp_params, float *fp_memory, long l_memsi
 		 * below that is overwritten by DFX.
 		 */
 		s->target_level = (realtype)MAXIMIZE_TARGET_LEVEL_SETTING;
-		s->level = (realtype)0.0;
 
 		{
 			/* Design the single pole level estimation lowpass filter.
@@ -171,6 +161,13 @@ DSP_FUNC_DEF int DSPS_MAXI_INIT(float *fp_params, float *fp_memory, long l_memsi
 	/* Zero internal signal memory spaces to eliminate glitches on restarts */
 	if( (i_init_flag & DSPS_INIT_MEMORY) || (i_init_flag & DSPS_ZERO_MEMORY) )
 	{
+		s->silent_frames = 0;
+		s->level = 0.0;
+		s->ramp_count_l = s->ramp_count_r = 0;
+		s->max_abs_l = s->max_abs_r = 0.0f;
+		s->delta_l = s->delta_r = 0.0f;
+		s->env_l = s->env_r = 0.0f;
+		s->noise1_old = s->noise2_old = 0.0f;
 		for(i=0; i<MAXI_MAX_DELAY_LEN; i++)
 			s->dly_start_l[i] = s->dly_start_r[i] = (realtype)0.0;
 	}
@@ -234,6 +231,13 @@ DSP_FUNC_DEF void DSPS_MAXI_PROCESS(long *lp_data, int l_length,
 	read_in_buf = lp_data;
 	read_out_buf = lp_data;
 
+	// Zero samples contribute no power. Apply the exact single-pole
+	// decay once instead of freezing the level during digital silence.
+	if (s->silent_frames > 0) {
+		s->level *= pow(s->a0, s->silent_frames);
+		s->silent_frames = 0;
+	}
+
 	for(i=0; i<l_length; i++)
 	{
 		float out1, out2;
@@ -255,8 +259,11 @@ DSP_FUNC_DEF void DSPS_MAXI_PROCESS(long *lp_data, int l_length,
 		 
 		dutilGetInputsAndMeter( in1, in2, status);
 
-		/* Use just left input for level estimate */
+		/* Link the channels by mean power. Identical channels retain the
+		 * mono response, and swapping L/R cannot change the gain. */
 		in_sqr = in1 * in1;
+		if (s->stereo_in_flag)
+			in_sqr = 0.5f * (in_sqr + in2 * in2);
 
 		/* This filter type and cutoff frequency are a compromise.
 		 * Currently a single pole lowpass is used, with a cuttoff of
@@ -287,6 +294,8 @@ DSP_FUNC_DEF void DSPS_MAXI_PROCESS(long *lp_data, int l_length,
 				/* 11/4/04 Modifications to help fix volume pumping */
 				if(gain_boost < (float)1.06)
 					gain_boost = (float)1.06;
+				if (gain_boost > s->gain_boost)
+					gain_boost = s->gain_boost;
 				
 			}
 			else
@@ -332,7 +341,13 @@ DSP_FUNC_DEF void DSPS_MAXI_PROCESS(long *lp_data, int l_length,
 			else
 				s->ramp_count_l--;
 
-			s->env_l += s->delta_l;
+			/* Rising peaks can keep extending the same lookahead ramp.
+			 * Stop at its target, but retain a higher delayed peak. */
+			if (s->env_l < s->max_abs_l) {
+				s->env_l += s->delta_l;
+				if (s->env_l > s->max_abs_l)
+					s->env_l = s->max_abs_l;
+			}
 		}
 		else
 		{
@@ -426,7 +441,11 @@ DSP_FUNC_DEF void DSPS_MAXI_PROCESS(long *lp_data, int l_length,
 				else
 					s->ramp_count_r--;
 
-				s->env_r += s->delta_r;
+				if (s->env_r < s->max_abs_r) {
+					s->env_r += s->delta_r;
+					if (s->env_r > s->max_abs_r)
+						s->env_r = s->max_abs_r;
+				}
 			}
 			else
 			{

@@ -90,6 +90,10 @@ const ROLE_LESS: &[(&str, &str, usize)] = &[
     ("app-window.slint", "save-backdrop", 1),
     ("app-window.slint", "hint-decline-ta", 1),
     ("app-window.slint", "hint-accept-ta", 1),
+    // Compact wheel input mirrors the two labeled pan sliders.
+    ("app-window.slint", "wheel-pan", 1),
+    // Keyboard trap for the labeled Retry/Quit pointer controls.
+    ("app-window.slint", "boot-keys", 1),
     // Pointer mirror of the annotated effect-row slider.
     ("effects.slint", "touch", 1),
     // Pointer mirrors of the annotated reset / band FocusScopes.
@@ -242,16 +246,14 @@ fn scan(src: &str) -> Vec<Frame> {
             }
             ';' => {
                 let s = stmt.trim();
-                if !s.is_empty() {
-                    if let Some(top) = frames.last_mut() {
-                        if s.contains("accessible-role") {
-                            top.role = true;
-                        }
-                        if s.contains("accessible-label") {
-                            top.label = true;
-                            let after = s.split(':').nth(1).unwrap_or("").trim();
-                            top.label_nonempty = !after.is_empty() && after != "\"\"";
-                        }
+                if let Some(top) = frames.last_mut() {
+                    if s.contains("accessible-role") {
+                        top.role = true;
+                    }
+                    if s.contains("accessible-label") {
+                        top.label = true;
+                        let after = s.split(':').nth(1).unwrap_or("").trim();
+                        top.label_nonempty = !after.is_empty() && after != "\"\"";
                     }
                 }
                 stmt.clear();
@@ -269,10 +271,10 @@ fn scan(src: &str) -> Vec<Frame> {
                 stmt.clear();
             }
             '}' => {
-                if let Some(f) = frames.pop() {
-                    if !f.typ.is_empty() {
-                        elems.push(f);
-                    }
+                if let Some(f) = frames.pop()
+                    && !f.typ.is_empty()
+                {
+                    elems.push(f);
                 }
                 stmt.clear();
             }

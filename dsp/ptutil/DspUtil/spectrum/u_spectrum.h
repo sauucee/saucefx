@@ -18,6 +18,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #ifndef _U_SPECTRUM_H_
 #define _U_SPECTRUM_H_
 
+#include <atomic>
+#include <memory>
+
 #include "spectrum.h"
 #include "slout.h"
 #include "sos.h"
@@ -36,16 +39,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define SPECTRUM_MIN_BUFFER_SIZE 128
 #define SPECTRUM_MAX_BAND_BUFFER_LEN ( ((SPECTRUM_MAXIMUM_SAMP_FREQ * SPECTRUM_MAX_DELAY_SECS)/SPECTRUM_MIN_BUFFER_SIZE) + 1)
 
-struct spectrumFiltType
+// Contiguous coefficients and state let the compiler vectorize independent bands.
+struct spectrumFilters
 {
-	realtype a1;
-	realtype a2;
-	realtype gain;
-	realtype y1;
-	realtype y2;
-	realtype out;
-	realtype level;
-	realtype squared_filtered;
+	static constexpr int count = SPECTRUM_MAX_NUM_BANDS;
+	realtype a1[count], a2[count], gain[count];
+	realtype y1[count], y2[count], squared_filtered[count];
 };
 
 /* Configuration Handle definition */
@@ -55,12 +54,12 @@ struct spectrumHdlType
    char msg1[1024]; /* String for messages */
 	int trace_mode;
 
-	struct spectrumFiltType sFilt[SPECTRUM_MAX_NUM_BANDS];
+	spectrumFilters filters;
 
 	int num_bands;
 	int num_channels;
 	realtype samp_freq;				// Passed in sampling frequency of audio data
-	realtype internal_samp_freq;	// Actual internal sampling frequency used by DFX and Spectrum
+	realtype internal_samp_freq;	// Spectrum analysis rate, independent of playback
 	realtype internal_samp_period;
 	int internal_rate_ratio;		// Ratio of internal sample freq to actual samp freq.
 
@@ -73,12 +72,17 @@ struct spectrumHdlType
 	int delay_count;
 
 	int buffer_index;
+	int was_processing;
 	realtype refresh_rate_secs;
 	realtype time_since_last_buffer_store;
 
-	realtype band_values[SPECTRUM_MAX_NUM_BANDS];
+	// Each displayed band is independent. The UI samples these while the
+	// audio thread updates or resets them, without blocking the callback.
+	static_assert(std::atomic<realtype>::is_always_lock_free);
+	std::atomic<realtype> band_values[SPECTRUM_MAX_NUM_BANDS];
 
-	realtype band_buf[SPECTRUM_MAX_NUM_BANDS * (int)(SPECTRUM_MAX_BAND_BUFFER_LEN)];
+	int band_buf_size;
+	std::unique_ptr<realtype[]> band_buf;
 
 	// Since filters run in parallel they can share common input vals
 	realtype in_1, in_2;
@@ -88,9 +92,5 @@ struct spectrumHdlType
 	realtype alpha;
 	realtype one_minus_alpha;
 };
-
-// Local functions
-inline void spectrum_UpdateFilter(realtype r_input_sum, struct spectrumFiltType *sFilt, realtype r_alpha, realtype r_one_minus_alpha);
-void spectrum_ResetFilter(struct spectrumFiltType *sFilt);
 
 #endif /* _U_SPECTRUM_H_ */

@@ -49,6 +49,7 @@ bool DfxDsp::isPowerOn()
 
 float DfxDsp::getEffectValue(Effect effect)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getEffectValue(effect);
 }
 
@@ -101,6 +102,7 @@ void DfxDsp::eqOn(bool on)
 
 int DfxDsp::getNumEqBands()
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getNumEqBands();
 }
 
@@ -130,6 +132,21 @@ int DfxDsp::setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits)
 	}
 }
 
+void DfxDsp::resetAudioHistory()
+{
+	data_->resetAudioHistory();
+}
+
+void DfxDsp::advanceSilence(int frames)
+{
+	data_->advanceSilence(frames);
+}
+
+void DfxDsp::setSpectrumEnabled(bool enabled)
+{
+	data_->setSpectrumEnabled(enabled);
+}
+
 int DfxDsp::processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers)
 {
 	if (data_->being_destroyed_)
@@ -144,51 +161,66 @@ int DfxDsp::processAudio(short int *si_input_samples, short int *si_output_sampl
 
 float DfxDsp::getBalance()
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getBalance();
 }
 
 void DfxDsp::setBalance(float gain_db)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
+	data_->update_from_registry_.store(true, std::memory_order_release);
 	data_->setBalance(gain_db);
 }
 
 float DfxDsp::getNormalization()
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getNormalization();
 }
 
 void DfxDsp::setNormalization(float gain_db)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
+	data_->update_from_registry_.store(true, std::memory_order_release);
 	data_->setNormalization(gain_db);
 }
 
 float DfxDsp::getVolumeLeveling()
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getVolumeLeveling();
 }
 
 void DfxDsp::setVolumeLeveling(float gain_db)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
+	data_->update_from_registry_.store(true, std::memory_order_release);
 	data_->setVolumeLeveling(gain_db);
 }
 
 float DfxDsp::getMasterGain()
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getMasterGain();
 }
 
 void DfxDsp::setMasterGain(float gain_db)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
+	data_->update_from_registry_.store(true, std::memory_order_release);
 	data_->setMasterGain(gain_db);
 }
 
 float DfxDsp::getFilterQ()
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getFilterQ();
 }
 
 void DfxDsp::setFilterQ(float q_multiplier)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
+	data_->update_from_registry_.store(true, std::memory_order_release);
 	data_->setFilterQ(q_multiplier);
 }
 
@@ -199,6 +231,7 @@ void DfxDsp::setNumBands(int num_bands)
 
 float DfxDsp::getEqBandFrequency(int band_num)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getEqBandFrequency(band_num);
 }
 
@@ -209,11 +242,13 @@ void DfxDsp::setEqBandFrequency(int band_num, float freq)
 
 void DfxDsp::getEqBandFrequencyRange(int band_num, float* min_freq, float* max_freq)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
     data_->getEqBandFrequencyRange(band_num, min_freq, max_freq);
 }
 
 float DfxDsp::getEqBandBoostCut(int band_num)
 {
+	std::lock_guard<std::mutex> lock(data_->eq_control_mutex_);
 	return data_->getEqBandBoostCut(band_num);
 }
 

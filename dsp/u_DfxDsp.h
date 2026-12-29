@@ -33,9 +33,10 @@ struct DfxPresetSnapshot {
 };
 
 struct dfxg_section_type {
-	realtype value;
+	// A fresh engine may save before a preset has populated its controls.
+	realtype value = 0;
 	int fader_x_center;
-	int bypass;
+	int bypass = IS_TRUE;
 	PT_HANDLE *fader_loc_to_rval_qnt;
 	PT_HANDLE *rval_to_fader_loc_qnt;
 };
@@ -88,6 +89,9 @@ public:
 	~DfxDspPrivate();
 	int processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers);
 	int setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits);
+	void resetAudioHistory();
+	void advanceSilence(int frames);
+	void setSpectrumEnabled(bool enabled);
 	int loadPreset(std::wstring preset_file_full_path);
 	DfxPresetSnapshot *prefetchPreset(const std::wstring &preset_file_full_path);
 	void freePresetSnapshot(DfxPresetSnapshot *snapshot);
@@ -129,8 +133,12 @@ public:
 
 	bool being_destroyed_ = false;
 private:
+	friend class DfxDsp;
+	std::atomic<bool> reset_history_{false};
+	int skipped_frames_ = 0; // owned by the audio thread
+	bool refresh_audio_eq_ = true; // owned by the audio thread
 	void processTimer();
-	int eqUpdateFromRegistry(int *ip_eq_changed);
+	int eqUpdateFromRegistry();
 	int getStateInfoFromVals(PT_HANDLE *hp_vals, bool b_include_eq = true);
 	int getGraphicEqInfoFromVals(PT_HANDLE *hp_vals);
 	int createValsFromStateInfo(wchar_t *preset_name, PT_HANDLE **hpp_vals);
@@ -177,8 +185,10 @@ private:
 	 * a poll cannot observe the in-between state and revert a fresh gain. */
 	std::mutex eq_control_mutex_;
 	std::atomic<bool> update_from_registry_{true};
-	int headphone_on_;
-	int music_mode_;     /* DFXP_MUSIC_MODE_MUSIC1, DFXP_MUSIC_MODE_MUSIC2, DFXP_MUSIC_MODE_SPEECH */
+	std::atomic<bool> update_effects_{false};
+	bool reset_on_power_change_ = false;
+	int headphone_on_ = IS_FALSE;
+	int music_mode_ = 2; /* DFX_UI_MUSIC_MODE_MUSIC2 */
 
 	struct dfxg_vendor_specific_info_type vendor_specific_;
 	struct dfxg_product_specific_info_type product_specific_;

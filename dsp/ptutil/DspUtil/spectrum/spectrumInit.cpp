@@ -19,6 +19,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <memory>
+#include <new>
 
 #include "codedefs.h"
 #include "slout.h"
@@ -32,24 +34,32 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 int PT_DECLSPEC spectrumNew( PT_HANDLE **hpp_spectrum, int i_num_bands, realtype r_delay_secs, realtype r_refresh_rate_secs, CSlout *hp_slout, int i_trace_mode)
 {
-	struct spectrumHdlType *cast_handle;
+	if (!hpp_spectrum || i_num_bands != SPECTRUM_MAX_NUM_BANDS || !(r_refresh_rate_secs > 0))
+		return(NOT_OKAY);
 
-	/* Allocate the handle */
-	cast_handle = (struct spectrumHdlType *)calloc( 1, sizeof(struct spectrumHdlType) );
+	// One row is written per display refresh. Allow the full five-second
+	// delay plus the current row, with no allocation on reset or delay edits.
+	const realtype rows = (realtype)SPECTRUM_MAX_DELAY_SECS / r_refresh_rate_secs + 0.5f;
+	if (!(rows < SPECTRUM_MAX_BAND_BUFFER_LEN))
+		return(NOT_OKAY);
+
+	std::unique_ptr<spectrumHdlType> owner(new (std::nothrow) spectrumHdlType{});
+	auto *cast_handle = owner.get();
 	if( cast_handle == NULL)
 		return(NOT_OKAY);
 
 	/* Store the slout */
 	cast_handle->slout_hdl = hp_slout;
 	cast_handle->trace_mode = i_trace_mode;
-    
- 	if (i_num_bands <= 0)
-		return(NOT_OKAY);
 
 	cast_handle->num_bands = i_num_bands;
 
 	cast_handle->buffer_index = 0;
 	cast_handle->refresh_rate_secs = r_refresh_rate_secs;
+	cast_handle->band_buf_size = (1 + (int)rows) * i_num_bands;
+	cast_handle->band_buf.reset(new (std::nothrow) realtype[cast_handle->band_buf_size]);
+	if (!cast_handle->band_buf)
+		return(NOT_OKAY);
 
 	if( spectrumSetDelay((PT_HANDLE *)cast_handle, r_delay_secs) != OKAY )
 		return(NOT_OKAY);
@@ -62,7 +72,7 @@ int PT_DECLSPEC spectrumNew( PT_HANDLE **hpp_spectrum, int i_num_bands, realtype
 	if( spectrumSetSensitivity((PT_HANDLE *)cast_handle, (realtype)(SPECTRUM_DEFAULT_SENSITIVITY)) != OKAY)
 		return(NOT_OKAY);
 
-   *hpp_spectrum = (PT_HANDLE *)cast_handle;
+	*hpp_spectrum = (PT_HANDLE *)owner.release();
 
 	return(OKAY);
 }
@@ -82,7 +92,7 @@ int PT_DECLSPEC spectrumFreeUp(PT_HANDLE **hpp_spectrum)
 		return(NOT_OKAY);
 
 	/* Now free main handle */
-	free(cast_handle);
+	delete cast_handle;
 
 	*hpp_spectrum = NULL;
 

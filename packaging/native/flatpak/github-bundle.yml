@@ -71,6 +71,8 @@ modules:
           /app/share/icons/hicolor/512x512/apps/io.github.sauucee.SauceFX.png
       - install -Dm0644 LICENSE /app/share/licenses/io.github.sauucee.SauceFX/LICENSE
       - install -Dm0644 assets/Fonts/OFL.txt /app/share/licenses/io.github.sauucee.SauceFX/Figtree-OFL.txt
+      - install -Dm0644 third-party/accesskit_unix/LICENSE-MIT
+          /app/share/licenses/io.github.sauucee.SauceFX/accesskit_unix-MIT.txt
     sources:
       - type: dir
         path: ../../..

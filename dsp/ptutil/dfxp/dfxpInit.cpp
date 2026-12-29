@@ -22,6 +22,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <windows.h>
 #include <stdio.h>
+#include <new>
 
 /* For SHGetSpecialFolderPath */
 #include <shlobj.h>
@@ -56,7 +57,7 @@ int dfxpInit(PT_HANDLE **hpp_dfxp,
 	struct dfxpHdlType *cast_handle;
  
 	/* Allocate the handle */
-	cast_handle = (struct dfxpHdlType *)calloc(1, sizeof(struct dfxpHdlType));
+	cast_handle = new (std::nothrow) dfxpHdlType{};
 	if (cast_handle == NULL)
 		return(NOT_OKAY);
 
@@ -106,24 +107,6 @@ int dfxpInit(PT_HANDLE **hpp_dfxp,
    cast_handle->internal_sampling_freq = cast_handle->sampling_freq;
 	cast_handle->internal_sampling_period = cast_handle->sampling_period;
 	cast_handle->internal_rate_ratio = 1;
-
-	// If the actual signal sampling rate is greater than the max internal rate, the
-	// internal rates will be reduced.
-	if( cast_handle->sampling_freq > DFXP_MAX_INTERNAL_SAMPLING_FREQ )
-	{
-		if(cast_handle->sampling_freq < DFXP_MAX_SAMPLING_FREQ)
-		{
-			cast_handle->internal_sampling_freq = cast_handle->sampling_freq/(realtype)2.0;
-			cast_handle->internal_sampling_period = (realtype)1.0/(cast_handle->internal_sampling_freq);
-			cast_handle->internal_rate_ratio = 2;
-		}
-		else // 192khz case
-		{
-			cast_handle->internal_sampling_freq = cast_handle->sampling_freq/(realtype)4.0;
-			cast_handle->internal_sampling_period = (realtype)1.0/(cast_handle->internal_sampling_freq);
-			cast_handle->internal_rate_ratio = 4;
-		}
-	}
 
    cast_handle->bits_per_sample = DFXP_INIT_BITS_PER_SAMPLE;
    cast_handle->valid_bits = DFXP_INIT_VALID_BITS;
@@ -254,9 +237,12 @@ int dfxp_InitFirstTimeRunFlag(PT_HANDLE *hp_dfxp)
 	if (dfxpGetLastUsedDate(hp_dfxp, &last_run_date, &last_run_date_exists) != OKAY)
 		return(NOT_OKAY);
 
-	/* Record current date as date that dfx was last used */
-   if (dfxp_RecordLastUsedDate(hp_dfxp) != OKAY)
+#ifndef __linux__
+	/* SauceFX has its own first-listen preference. Updating the legacy
+	 * last-used timestamp would rewrite the Linux registry on every launch. */
+	if (dfxp_RecordLastUsedDate(hp_dfxp) != OKAY)
 		return(NOT_OKAY);
+#endif
 
 	/* If either date does not exist, treat it as the first time run */
 	if ((!installation_date_exists) || (!last_run_date_exists))

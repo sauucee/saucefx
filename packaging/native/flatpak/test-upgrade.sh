@@ -13,6 +13,7 @@ REAL_FLATPAK=$(command -v flatpak)
 export REAL_FLATPAK
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-upgrade.XXXXXX")
 trap 'rm -rf -- "$WORK"' EXIT
+export HOME="$WORK/home"
 export XDG_DATA_HOME="$WORK/data"
 export XDG_CONFIG_HOME="$WORK/config"
 export XDG_CACHE_HOME="$WORK/cache"
@@ -20,7 +21,7 @@ export XDG_STATE_HOME="$WORK/state"
 export FLATPAK_USER_DIR="$WORK/user-install"
 export FLATPAK_SYSTEM_DIR="$WORK/system-install"
 export SAUCEFX_TEST_CALLS="$WORK/flatpak-commands"
-mkdir -p "$WORK/bin" "$XDG_CONFIG_HOME"
+mkdir -p "$WORK/bin" "$XDG_CONFIG_HOME" "$HOME"
 
 # Skip runtime downloads and interactive prompts only in this test. All
 # bundle import/deploy and installed-scope queries still use real Flatpak.
@@ -42,8 +43,9 @@ OLD_COMMIT=$(flatpak info --user --show-commit "$APP_ID")
 OLD_REF=$(flatpak info --user --show-ref "$APP_ID")
 # Seed the same XDG settings/session and custom-preset paths used by both
 # application versions, inside this disposable test environment.
-STATE_DIR="$XDG_STATE_HOME/saucefx"
-PRESET_DIR="$XDG_DATA_HOME/saucefx/presets"
+APP_HOME="$HOME/.var/app/$APP_ID"
+STATE_DIR="$APP_HOME/.local/state/saucefx"
+PRESET_DIR="$APP_HOME/data/saucefx/presets"
 mkdir -p "$STATE_DIR" "$PRESET_DIR"
 printf 'theme=light\nautostart=off\noutput=system\n' > "$STATE_DIR/settings.txt"
 printf 'version=1\nfactory-preset=Default.fac\npower=1\n' > "$STATE_DIR/preset-session.txt"

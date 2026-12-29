@@ -47,29 +47,9 @@ int PT_DECLSPEC qntIToBoostCutInit(PT_HANDLE **hpp_qnt, CSlout *hp_slout,
 	realtype boost_factor;
    int i;
 
-	/* Allocate the handle */
-	cast_handle = (struct qntHdlType *)calloc(1,
-						sizeof(struct qntHdlType));
-	if (cast_handle == NULL)
-		return(NOT_OKAY);
-
-	cast_handle->slout_hdl = hp_slout;
-	cast_handle->in_out_mode = QNT_INT_TO_BOOST_CUT; 
-
-   cast_handle->min_int_input = i_input_min;
-   cast_handle->int_array = NULL;
-   cast_handle->real_array = NULL;
-	cast_handle->long_array = NULL;
-    
-   /* Allocate the array of longs */
-	cast_handle->array_size = i_input_max - i_input_min + 1;
-	cast_handle->filt_array =
-		        (struct filt2ndOrderBoostCutShelfFilterType *)calloc(
-				                    cast_handle->array_size,
-				                    sizeof(struct filt2ndOrderBoostCutShelfFilterType));
-
-	if (cast_handle->filt_array == NULL)
-		return(NOT_OKAY);
+	cast_handle = qntPrepare(hpp_qnt, hp_slout, QNT_INT_TO_BOOST_CUT, i_input_min, i_input_max - i_input_min + 1);
+	if (!cast_handle)
+		return NOT_OKAY;
 
 	/* Precalculate boost index factor */
 	boost_factor = (r_boost_max - r_boost_min)/(realtype)(i_input_max - i_input_min);

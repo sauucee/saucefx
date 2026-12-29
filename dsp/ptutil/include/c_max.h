@@ -44,7 +44,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define DSP_MAXIMIZE_MAX_OUTPUT_MIN_VALUE -30.0
 #define DSP_MAXIMIZE_MAX_OUTPUT_MAX_VALUE 0.0
 
-#define MAXI_MAX_DELAY_LEN 96 /* Max amount of space reserved for look ahead */
+#define MAXI_MAX_DELAY_LEN 144 /* 0.75 ms at 192 kHz */
 #define MAXI_ENVELOPE_BIAS 1.0e-24 /* Bias on envelope to avoid under flow */
 #define MAXI_LOOK_AHEAD_DELAY 0.00075 /* Look ahead delay */
 
@@ -75,7 +75,7 @@ struct dspMaxiStructType
 	realtype wet_gain;
 	realtype master_gain;
 	int dsp_dma_in_transfer;
-	int unassigned14;
+	int silent_frames;
 	int unassigned15;
 	int unassigned16;
 	int unassigned17;
@@ -127,6 +127,7 @@ struct dspMaxiStructType
 };
 
 /* Algorithm specific parameters */
+#define MAXIMIZE_SILENT_FRAMES     14L + COMM_MEM_OFFSET
 #define MAXIMIZE_GAIN_BOOST        20L + COMM_MEM_OFFSET
 #define MAXIMIZE_MAX_OUTPUT        21L + COMM_MEM_OFFSET
 #define MAXIMIZE_RELEASE_TIME      22L + COMM_MEM_OFFSET

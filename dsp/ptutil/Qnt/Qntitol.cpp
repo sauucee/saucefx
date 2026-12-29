@@ -45,26 +45,10 @@ int PT_DECLSPEC qntIToLInit(PT_HANDLE **hpp_qnt, CSlout *hp_slout,
    realtype scale;
 	realtype mod_val;
 
-	/* Allocate the handle */
-	cast_handle = (struct qntHdlType *)calloc(1,
-						sizeof(struct qntHdlType));
-	if (cast_handle == NULL)
-		return(NOT_OKAY);
+	cast_handle = qntPrepare(hpp_qnt, hp_slout, QNT_INT_TO_LONG, i_input_min, i_input_max - i_input_min + 1);
+	if (!cast_handle)
+		return NOT_OKAY;
 
-	cast_handle->slout_hdl = hp_slout;
-	cast_handle->in_out_mode = QNT_INT_TO_LONG; 
-
-   cast_handle->min_int_input = i_input_min;
-   cast_handle->int_array = NULL;
-   cast_handle->real_array = NULL;
-    
-   /* Allocate the array of longs */
-	cast_handle->array_size = i_input_max - i_input_min + 1;
-	cast_handle->long_array = (long *)calloc(cast_handle->array_size,
-				               sizeof(long));
-	if (cast_handle->long_array == NULL)
-		return(NOT_OKAY);   
-                   
 	if (i_output_quantized)
 	{
 		mod_val = (realtype)(l_output_max - l_output_min)/(realtype)(i_num_output_levels - 1);

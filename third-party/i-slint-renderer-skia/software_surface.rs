@@ -32,8 +32,28 @@ pub trait RenderBuffer {
 }
 
 #[cfg(feature = "softbuffer")]
+#[derive(Clone, Copy, Default)]
+struct BufferHistory {
+    size: PhysicalWindowSize,
+    frames: u8,
+}
+
+#[cfg(feature = "softbuffer")]
+impl BufferHistory {
+    // SauceFX: softbuffer 0.4.8 keeps the Wayland buffer age across resizes.
+    // The old pixels have a different stride. Each back buffer needs a full
+    // repaint until its last presentation was at the current physical size.
+    fn next_frame(self, size: PhysicalWindowSize, age: u8) -> (Self, u8) {
+        let frames = if self.size == size { self.frames } else { 0 };
+        let age = if age <= frames { age } else { 0 };
+        (Self { size, frames: frames.saturating_add(1) }, age)
+    }
+}
+
+#[cfg(feature = "softbuffer")]
 struct SoftbufferRenderBuffer {
     _context: softbuffer::Context<Arc<dyn raw_window_handle::HasDisplayHandle + Send + Sync>>,
+    history: std::cell::Cell<BufferHistory>,
     surface: RefCell<
         softbuffer::Surface<
             Arc<dyn raw_window_handle::HasDisplayHandle + Send + Sync>,
@@ -75,11 +95,12 @@ impl RenderBuffer for SoftbufferRenderBuffer {
             .buffer_mut()
             .map_err(|e| format!("Error retrieving softbuffer rendering buffer: {e}"))?;
 
+        let (history, age) = self.history.get().next_frame(size, target_buffer.age());
         let dirty_region = render_callback(
             width,
             height,
             skia_safe::ColorType::BGRA8888,
-            target_buffer.age(),
+            age,
             bytemuck::cast_slice_mut(target_buffer.as_mut()),
         )?;
 
@@ -104,6 +125,7 @@ impl RenderBuffer for SoftbufferRenderBuffer {
         }
         .map_err(|e| format!("Error presenting softbuffer buffer after skia rendering: {e}"))?;
 
+        self.history.set(history);
         Ok(())
     }
 }
@@ -131,8 +153,11 @@ impl super::Surface for SoftwareSurface {
                 format!("Error creating softbuffer surface: {softbuffer_error}")
             })?;
 
-        let surface_access =
-            Box::new(SoftbufferRenderBuffer { _context, surface: RefCell::new(surface) });
+        let surface_access = Box::new(SoftbufferRenderBuffer {
+            _context,
+            history: Default::default(),
+            surface: RefCell::new(surface),
+        });
 
         Ok(Self { render_buffer: surface_access })
     }
@@ -257,5 +282,20 @@ impl<T: RenderBuffer + 'static> RenderBuffer for Rc<T> {
         >,
     ) -> Result<(), i_slint_core::platform::PlatformError> {
         self.as_ref().with_buffer(window, size, render_callback)
+    }
+}
+
+#[cfg(all(test, feature = "softbuffer"))]
+#[test]
+fn resized_buffers_need_repainting_before_partial_updates_resume() {
+    let small = PhysicalWindowSize::new(1560, 852);
+    let large = PhysicalWindowSize::new(2080, 1136);
+    let mut history = BufferHistory::default();
+    for size in [small, large, small] {
+        for expected_age in [0, 0, 2] {
+            let (next, age) = history.next_frame(size, 2);
+            assert_eq!(age, expected_age);
+            history = next;
+        }
     }
 }

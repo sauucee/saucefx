@@ -19,6 +19,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 /* Standard includes */
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,14 +169,13 @@ int PT_DECLSPEC comRealWrite(PT_HANDLE *hp_com, long l_mem_offset, realtype r_va
 
 	if( cast_handle->softdsp_mode )
 	{
-	    void *i_val;
-	    i_val = &r_value;
-
-  	    /* To speed up parameter writes with remote operation, use single call.
-	     * This new function will handle COMM_MEM_BASE_ADDR offsetting.
-	     */
-	    if( comSftwrWriteParam(cast_handle->comSftwr_hdl, (long)(l_mem_offset), *(long*)i_val) != OKAY)
-		  return(NOT_OKAY);
+		// DSP slots are 32 bits. Reading a long from a float overreads the
+		// caller's stack on LP64. Pass only the parameter's bit pattern.
+		int32_t word;
+		static_assert(sizeof(word) == sizeof(r_value), "expected a 32-bit DSP value");
+		memcpy(&word, &r_value, sizeof(word));
+		if (comSftwrWriteParam(cast_handle->comSftwr_hdl, l_mem_offset, word) != OKAY)
+			return(NOT_OKAY);
 	}
 
 	/* Print the sent value if in debug mode */

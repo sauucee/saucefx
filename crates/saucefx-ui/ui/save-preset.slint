@@ -81,7 +81,17 @@ export component SavePresetDialog inherits Rectangle {
             : field.has-focus ? "save:input" : "save:none";
     }
 
-    changed visible => { if (self.visible) { root.focus-modal(); } }
+    // Editing a TextInput replaces its initial text binding. Reset the field
+    // when a new suggestion arrives, including after a cancelled edit.
+    changed name => {
+        if (field.text != root.name) { field.text = root.name; }
+    }
+    changed visible => {
+        if (self.visible) {
+            root.focus-modal();
+            field.select-all();
+        }
+    }
 
     width: 424px;
     height: content.preferred-height;

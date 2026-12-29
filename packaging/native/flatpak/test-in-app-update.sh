@@ -94,7 +94,9 @@ activate_runtime() {
 # Include the fixed deployment query and the shared objects it and the probe
 # need. No graphics or audio libraries are required.
 RUNTIME="$WORK/runtime"
-mkdir -p "$RUNTIME/usr/lib/x86_64-linux-gnu" "$RUNTIME/usr/bin" "$RUNTIME/usr/lib64"
+mkdir -p "$RUNTIME/usr/lib/x86_64-linux-gnu" "$RUNTIME/usr/bin"
+# The loader looks in lib64 on Fedora and lib/x86_64-linux-gnu on Ubuntu.
+ln -s lib/x86_64-linux-gnu "$RUNTIME/usr/lib64"
 printf '[Runtime]\nname=%s\n' "$RUNTIME_ID" >"$RUNTIME/metadata"
 cp -L /usr/bin/cat "$RUNTIME/usr/bin/cat"
 cp -L /lib64/ld-linux-x86-64.so.2 "$RUNTIME/usr/lib64/"

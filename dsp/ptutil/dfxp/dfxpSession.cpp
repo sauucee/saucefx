@@ -36,7 +36,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * DESCRIPTION:
  *   Saves the passed integer session value in the registry.
  */
-int dfxp_SessionWriteIntegerValue(PT_HANDLE *hp_dfxp, wchar_t *wcp_key_name, int i_value)
+int dfxp_SessionWriteIntegerValue(PT_HANDLE *hp_dfxp, const wchar_t *wcp_key_name, int i_value)
 {
 	struct dfxpHdlType *cast_handle;
 	wchar_t wcp_key_value[DFXP_REGISTRY_BUFFER_LENGTH];

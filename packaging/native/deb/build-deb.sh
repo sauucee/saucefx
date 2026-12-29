@@ -27,6 +27,8 @@ install -Dm0644 "$ROOT/assets/Images/saucefx-logo-512.png" \
     "$STAGE/usr/share/icons/hicolor/512x512/apps/io.github.sauucee.SauceFX.png"
 install -Dm0644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/saucefx/copyright"
 install -Dm0644 "$ROOT/assets/Fonts/OFL.txt" "$STAGE/usr/share/doc/saucefx/Figtree-OFL.txt"
+install -Dm0644 "$ROOT/third-party/accesskit_unix/LICENSE-MIT" \
+    "$STAGE/usr/share/doc/saucefx/accesskit_unix-MIT.txt"
 
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: saucefx

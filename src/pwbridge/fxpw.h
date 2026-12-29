@@ -76,9 +76,12 @@ int fxpw_preset_name(FXPW *h, const wchar_t *path, char *out, size_t outsz);
 int fxpw_save_preset(FXPW *h, const wchar_t *name, const wchar_t *dir);
 
 /* Route the system default output into the virtual sink (on=1), or restore
- * the selected available physical output (on=0). Returns 0 ok. */
+ * the selected available physical output (on=0). Requests are asynchronous.
+ * A disconnected server returns -1 and the preference is retried. */
 int fxpw_route_default(FXPW *h, int on);
 int fxpw_is_routed_default(FXPW *h);
+/* Nonzero while awaiting the selected port/default or a routed render connection. */
+int fxpw_output_pending(FXPW *h);
 
 /* 1 while the capture stream is attached to the virtual sink. Drops to 0
  * while the worker reconnects after an audio-server restart. */
@@ -103,6 +106,11 @@ typedef struct {
 	int routed;
 } FXPWOutputState;
 
+/* Single GUI consumer. Returns 1 once at startup and after device or
+ * preference changes. Call before reading outputs so a concurrent change
+ * during the read leaves another refresh pending. */
+int fxpw_take_outputs_changed(FXPW *h);
+
 /* Returns total entry count; copies at most capacity entries to outputs. */
 size_t fxpw_get_outputs(FXPW *h, FXPWOutput *outputs, size_t capacity);
 void fxpw_get_output_state(FXPW *h, FXPWOutputState *state);
@@ -110,8 +118,13 @@ void fxpw_get_output_state(FXPW *h, FXPWOutputState *state);
  * remembered while another connected device is used until it returns. */
 int fxpw_set_output(FXPW *h, const char *name, const char *port);
 
+/* Cheap playback check for an idle view. Does not start the analyzer. */
+int fxpw_spectrum_active(FXPW *h);
+
 /* Spectrum analyzer values from the engine (per band), like the GUI
- * visualizer on Windows. bands gets 'count' floats (linear magnitude). */
+ * visualizer on Windows. bands gets 'count' floats (linear magnitude).
+ * Repeated reads keep the analyzer running. The first read after a long
+ * pause can return silence until new samples arrive. */
 void fxpw_get_spectrum(FXPW *h, float *bands, int count);
 
 /* Pipeline counters for status displays. */

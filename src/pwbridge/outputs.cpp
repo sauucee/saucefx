@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <tuple>
@@ -26,30 +27,42 @@ bool OutputDevice::operator==(const OutputDevice &other) const
 			other.ports, other.priority, other.external);
 }
 
-bool OutputDevice::available(const std::string &port) const
+bool OutputDevice::available(std::string_view port) const
 {
 	/* A remembered jack only applies to a device that has ports: a portless
 	 * sink (USB/Bluetooth, or a device whose ports vanished) stays usable
 	 * even when the old port name is stale. */
 	if (!port.empty() && !ports.empty())
-		return std::any_of(ports.begin(), ports.end(), [&](const auto &p) {
-			return p.name == port && p.available;
-		});
+		return hasAvailablePort(port);
 	return ports.empty() ||
 	       std::any_of(ports.begin(), ports.end(), [](const auto &p) {
 		       return p.available;
 	       });
 }
 
+bool OutputDevice::hasAvailablePort(std::string_view port) const
+{
+	return !port.empty() && std::any_of(ports.begin(), ports.end(), [&](const auto &p) {
+		return p.name == port && p.available;
+	});
+}
+
+bool isFallbackSink(const std::string &name)
+{
+	return name == "auto_null" || name.find("auto_null.") == 0;
+}
+
 const OutputDevice *chooseOutput(const OutputSnapshot &snapshot,
-				const std::string &preferred,
-				const std::string &port)
+				std::string_view preferred,
+				std::string_view port)
 {
 	if (!snapshot.connected)
 		return nullptr;
 	const OutputDevice *best = nullptr;
 	const OutputDevice *automatic = nullptr;
 	for (const auto &device : snapshot.devices) {
+		if (isFallbackSink(device.name))
+			continue;
 		if (!preferred.empty() && device.name == preferred &&
 		    device.available(port))
 			return &device;
@@ -72,19 +85,52 @@ struct OutputMonitor::Impl {
 	pa_mainloop_api *api = nullptr;
 	/* Pending "replace the context" timer after a server restart. */
 	pa_time_event *reconnectEvent = nullptr;
+	/* Retry quickly once, then back off during a sustained outage. */
+	pa_usec_t reconnectDelay = PA_USEC_PER_SEC;
 	bool running = false;
 	bool listing = false;
 	bool refreshPending = false;
 	bool gotDevices = false;
 	bool gotServer = false;
 	bool failed = false;
+	pa_usec_t shutdownDeadline = 0; // protected by the Pulse mainloop lock
+	std::string requestedDefault;
+	pa_usec_t recheckAfter = 0;
+	uint64_t generation = 0;
 	std::string virtualSink;
 	std::vector<OutputDevice> pendingDevices;
+	bool pendingVirtualSink = false;
 	mutable std::mutex mutex;
 	std::condition_variable ready;
 	OutputSnapshot data;
+	std::shared_ptr<const OutputSnapshot> published;
 
-	explicit Impl(std::string name) : virtualSink(std::move(name)) {}
+	std::function<void()> changed;
+	Impl(std::string name, std::function<void()> notify)
+		: virtualSink(std::move(name)), changed(std::move(notify)) {}
+
+	void invalidate()
+	{
+		// A pending notification already covers any further changes up to
+		// the next snapshot. Avoid waking the bridge for duplicate replies.
+		if (published) {
+			published.reset();
+			if (changed)
+				changed();
+		}
+	}
+
+	void releaseContext()
+	{
+		if (context == nullptr)
+			return;
+		/* Disconnecting a live context must not schedule a new retry. */
+		pa_context_set_state_callback(context, nullptr, nullptr);
+		pa_context_set_subscribe_callback(context, nullptr, nullptr);
+		pa_context_disconnect(context);
+		pa_context_unref(context);
+		context = nullptr;
+	}
 
 	~Impl()
 	{
@@ -96,10 +142,7 @@ struct OutputMonitor::Impl {
 			api->time_free(reconnectEvent);
 			reconnectEvent = nullptr;
 		}
-		if (context != nullptr) {
-			pa_context_disconnect(context);
-			pa_context_unref(context);
-		}
+		releaseContext();
 		if (loop != nullptr)
 			pa_threaded_mainloop_free(loop);
 		if (props != nullptr)
@@ -121,14 +164,21 @@ struct OutputMonitor::Impl {
 			std::lock_guard<std::mutex> lock(self.mutex);
 			std::string name = info->default_sink_name != nullptr
 					   ? info->default_sink_name : "";
+			if (name != self.data.defaultSink || self.data.connected != self.gotDevices)
+				self.invalidate();
 			/* Repeated info replies while SauceFX takes over must not
 			 * overwrite the last physical default or a newly plugged device. */
 			if (name != self.data.defaultSink && !name.empty() &&
 			    name != self.virtualSink && name != "SauceFX" &&
-			    name != "auto_null")
+			    !isFallbackSink(name))
 				self.data.automaticSink = name;
 			self.data.defaultSink = std::move(name);
+			if (!self.data.pendingDefaults && self.data.defaultSink == self.requestedDefault)
+				self.requestedDefault.clear();
 			self.gotServer = true;
+			self.data.connected = self.gotDevices;
+			if (self.gotDevices)
+				self.reconnectDelay = PA_USEC_PER_SEC;
 		}
 		self.ready.notify_all();
 	}
@@ -159,10 +209,18 @@ struct OutputMonitor::Impl {
 							plugged = &device;
 					}
 				}
+				if (plugged || self.data.devices != self.pendingDevices ||
+				    self.data.virtualSinkPresent != self.pendingVirtualSink ||
+				    self.data.connected != self.gotServer)
+					self.invalidate();
 				if (plugged != nullptr)
 					self.data.automaticSink = plugged->name;
 				self.data.devices = std::move(self.pendingDevices);
+				self.data.virtualSinkPresent = self.pendingVirtualSink;
 				self.gotDevices = true;
+				self.data.connected = self.gotServer;
+				if (self.gotServer)
+					self.reconnectDelay = PA_USEC_PER_SEC;
 			}
 			self.listing = false;
 			self.ready.notify_all();
@@ -175,7 +233,12 @@ struct OutputMonitor::Impl {
 		if (info == nullptr || info->name == nullptr)
 			return;
 		std::string name = info->name;
-		if (name == self.virtualSink || name == "SauceFX" || name == "auto_null" ||
+		if (name == self.virtualSink) {
+			self.pendingVirtualSink = true;
+			return;
+		}
+		if (name == "SauceFX" || isFallbackSink(name) ||
+		    property(info->proplist, "object.path").find("saucefx/fxpw-") == 0 ||
 		    property(info->proplist, "device.description").find("(fxpw-") != std::string::npos)
 			return;
 		OutputDevice device;
@@ -198,7 +261,7 @@ struct OutputMonitor::Impl {
 
 	void refresh()
 	{
-		if (pa_context_get_state(context) != PA_CONTEXT_READY)
+		if (context == nullptr || pa_context_get_state(context) != PA_CONTEXT_READY)
 			return;
 		if (listing) {
 			refreshPending = true;
@@ -206,6 +269,7 @@ struct OutputMonitor::Impl {
 		}
 		listing = true;
 		pendingDevices.clear();
+		pendingVirtualSink = false;
 		if (auto *op = pa_context_get_sink_info_list(context, sinkInfo, this))
 			pa_operation_unref(op);
 		else
@@ -226,10 +290,23 @@ struct OutputMonitor::Impl {
 		auto state = pa_context_get_state(context);
 		{
 			std::lock_guard<std::mutex> lock(self.mutex);
-			self.data.connected = state == PA_CONTEXT_READY;
 			self.failed = state == PA_CONTEXT_FAILED || state == PA_CONTEXT_TERMINATED;
+			/* A new context isn't usable until both enumeration callbacks
+			 * have published fresh data from that server. */
+			if (self.failed) {
+				self.invalidate();
+				self.data.connected = false;
+				self.data.devices.clear();
+				self.data.defaultSink.clear();
+				self.data.virtualSinkPresent = false;
+				self.data.pendingDefaults = 0;
+				self.requestedDefault.clear();
+				self.gotDevices = self.gotServer = false;
+				self.listing = self.refreshPending = false;
+			}
 		}
 		if (state == PA_CONTEXT_READY) {
+			++self.generation;
 			pa_context_set_subscribe_callback(context, subscription, &self);
 			if (auto *op = pa_context_subscribe(context,
 				    static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_SINK |
@@ -251,25 +328,13 @@ struct OutputMonitor::Impl {
 	/* Replace the dead context with a fresh one. Runs from a mainloop time
 	 * event (mainloop lock held), never from inside stateChanged for the
 	 * same context, so the old one is never freed under its own callback. */
-	static void reconnectNow(pa_mainloop_api *, pa_time_event *,
+	static void reconnectNow(pa_mainloop_api *api, pa_time_event *event,
 				 const struct timeval *, void *userdata)
 	{
 		auto &self = *static_cast<Impl *>(userdata);
 		self.reconnectEvent = nullptr;
-		{
-			std::lock_guard<std::mutex> lock(self.mutex);
-			self.data.connected = false;
-			self.gotDevices = false;
-			self.gotServer = false;
-			self.listing = false;
-			self.refreshPending = false;
-		}
-		if (self.context != nullptr) {
-			pa_context_set_state_callback(self.context, nullptr, nullptr);
-			pa_context_disconnect(self.context);
-			pa_context_unref(self.context);
-			self.context = nullptr;
-		}
+		api->time_free(event);
+		self.releaseContext();
 		self.context = pa_context_new_with_proplist(self.api,
 			"SauceFX outputs", self.props);
 		if (self.context == nullptr) {
@@ -282,22 +347,46 @@ struct OutputMonitor::Impl {
 			self.scheduleReconnect();
 	}
 
-	/* One retry per second, coalesced: a burst of failure callbacks must
-	 * not queue a pile of contexts. */
+	/* Retry quickly, then back off to four seconds during a sustained outage.
+	 * A burst of failure callbacks must not queue a pile of contexts. */
 	void scheduleReconnect()
 	{
-		if (reconnectEvent != nullptr || api == nullptr)
+		if (reconnectEvent != nullptr || api == nullptr || shutdownDeadline)
 			return;
+		/* time_new takes a wall-clock deadline. A monotonic timestamp
+		 * here is already in the past and causes a busy reconnect loop. */
 		struct timeval tv;
-		pa_timeval_store(&tv, pa_rtclock_now() + PA_USEC_PER_SEC);
+		pa_gettimeofday(&tv);
+		pa_timeval_add(&tv, reconnectDelay);
 		reconnectEvent = api->time_new(api, &tv, reconnectNow, this);
+		reconnectDelay = std::min<pa_usec_t>(reconnectDelay * 2, 4 * PA_USEC_PER_SEC);
 	}
 
 	struct Command {
 		Impl *owner;
 		bool done = false;
 		bool success = false;
+		std::vector<SinkModule> *modules = nullptr;
 	};
+
+	static void moduleInfo(pa_context *, const pa_module_info *info, int eol,
+			       void *userdata)
+	{
+		auto &command = *static_cast<Command *>(userdata);
+		if (eol) {
+			command.success = eol > 0;
+			command.done = true;
+			pa_threaded_mainloop_signal(command.owner->loop, 0);
+		} else if (info && info->name && info->argument &&
+			   !strcmp(info->name, "module-null-sink")) {
+			command.modules->push_back({info->index, command.owner->generation, info->argument});
+		}
+	}
+
+	static void moduleLoaded(pa_context *context, uint32_t index, void *userdata)
+	{
+		commandDone(context, index != PA_INVALID_INDEX, userdata);
+	}
 
 	static void commandDone(pa_context *, int success, void *userdata)
 	{
@@ -308,33 +397,51 @@ struct OutputMonitor::Impl {
 		pa_threaded_mainloop_signal(command.owner->loop, 0);
 	}
 
-	static void commandTimeout(pa_mainloop_api *, pa_time_event *,
-				   const timeval *, void *userdata)
+	static void wakeCommand(pa_mainloop_api *, pa_time_event *,
+				const timeval *, void *userdata)
 	{
 		auto &command = *static_cast<Command *>(userdata);
-		command.done = true;
 		pa_threaded_mainloop_signal(command.owner->loop, 0);
 	}
 
-	bool execute(const std::function<pa_operation *(Command *)> &operation)
+	bool execute(StartupCancellation *cancel,
+		     const std::function<pa_operation *(Command *)> &operation)
 	{
+		if (cancel && cancel->requested())
+			return false;
 		pa_threaded_mainloop_lock(loop);
 		Command command{this};
 		pa_operation *op = nullptr;
+		auto start = pa_rtclock_now();
+		const auto shutdown = shutdownDeadline;
+		const auto deadline = shutdown ? shutdown : start + 3 * PA_USEC_PER_SEC;
 		/* context is null for a moment while a reconnect builds a new one. */
-		if (context != nullptr &&
+		if (start < deadline && context != nullptr &&
 		    pa_context_get_state(context) == PA_CONTEXT_READY)
 			op = operation(&command);
 		if (op != nullptr) {
-			auto *timer = pa_context_rttime_new(context,
-				pa_rtclock_now() + 3 * PA_USEC_PER_SEC, commandTimeout, &command);
-			while (timer != nullptr && !command.done &&
-			       pa_context_get_state(context) == PA_CONTEXT_READY)
+			auto *original = pa_context_ref(context);
+			pa_time_event *timer = nullptr;
+			while (!command.done && shutdownDeadline == shutdown && context == original &&
+			       pa_context_get_state(original) == PA_CONTEXT_READY) {
+				const auto now = pa_rtclock_now();
+				if (now >= deadline || (cancel && cancel->requested()))
+					break;
+				// Poll only the caller's startup hook. Reconnect and shutdown
+				// still sleep until a reply or their original absolute deadline.
+				const auto wake = cancel && cancel->poll ? std::min<pa_usec_t>(deadline,
+					now + 100 * PA_USEC_PER_MSEC) : deadline;
+				if (timer)
+					pa_context_rttime_restart(original, timer, wake);
+				else if (!(timer = pa_context_rttime_new(original, wake, wakeCommand, &command)))
+					break;
 				pa_threaded_mainloop_wait(loop);
+			}
 			if (timer != nullptr)
 				pa_threaded_mainloop_get_api(loop)->time_free(timer);
 			pa_operation_cancel(op);
 			pa_operation_unref(op);
+			pa_context_unref(original);
 		}
 		pa_threaded_mainloop_unlock(loop);
 		return command.success;
@@ -344,14 +451,99 @@ struct OutputMonitor::Impl {
 	{
 		static_cast<Impl *>(userdata)->refresh();
 	}
+
+	static void currentDefault(pa_context *context, const pa_server_info *info, void *userdata)
+	{
+		auto &command = *static_cast<Command *>(userdata);
+		serverInfo(context, info, command.owner);
+		command.success = info != nullptr;
+		command.done = true;
+		pa_threaded_mainloop_signal(command.owner->loop, 0);
+	}
+
+	static void defaultConfirmed(pa_context *context, const pa_server_info *info, void *userdata)
+	{
+		serverInfo(context, info, userdata);
+		auto &self = *static_cast<Impl *>(userdata);
+		std::lock_guard<std::mutex> lock(self.mutex);
+		self.invalidate();
+		if (self.data.pendingDefaults)
+			--self.data.pendingDefaults;
+		if (!self.data.pendingDefaults && self.data.defaultSink == self.requestedDefault)
+			self.requestedDefault.clear();
+	}
+
+	static void defaultDone(pa_context *context, int success, void *userdata)
+	{
+		auto &self = *static_cast<Impl *>(userdata);
+		self.recheckAfter = success ? pa_rtclock_now() + 500 * PA_USEC_PER_MSEC : 0;
+		// A subscription snapshot can predate the switch. Confirm each
+		// request with a server-info read issued after its reply.
+		if (success) {
+			if (auto *op = pa_context_get_server_info(context, defaultConfirmed, userdata)) {
+				pa_operation_unref(op);
+				return;
+			}
+		}
+		defaultConfirmed(context, nullptr, userdata);
+	}
+
+	void markDefaultPending(const std::string &name)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		invalidate();
+		requestedDefault = name;
+		recheckAfter = 0;
+		++data.pendingDefaults;
+	}
+
+	// A rapid switch back can leave a single pipewire-pulse client reporting
+	// the old default indefinitely, even on new server-info queries. Give the
+	// subscription time to catch up. Only renew after an acknowledged write
+	// that still disagrees, never for a rejected or in-flight operation.
+	bool recheckDefault(const std::string &name)
+	{
+		if (requestedDefault != name || !recheckAfter || pa_rtclock_now() < recheckAfter ||
+		    data.pendingDefaults)
+			return false;
+		auto *fresh = pa_context_new_with_proplist(api, "SauceFX outputs", props);
+		if (!fresh)
+			return false;
+		if (pa_context_connect(fresh, nullptr, PA_CONTEXT_NOAUTOSPAWN, nullptr) < 0) {
+			pa_context_unref(fresh);
+			return false;
+		}
+		// Keep the render target and device list while the new context
+		// enumerates. No operation from the old listing can finish now.
+		releaseContext();
+		listing = refreshPending = false;
+		requestedDefault.clear();
+		context = fresh;
+		pa_context_set_state_callback(context, stateChanged, this);
+		pa_threaded_mainloop_signal(loop, 0);
+		return true;
+	}
+
+	static void startupDefaultDone(pa_context *context, int success, void *userdata)
+	{
+		auto &command = *static_cast<Command *>(userdata);
+		command.success = success != 0;
+		command.done = true;
+		defaultDone(context, success, command.owner);
+		pa_threaded_mainloop_signal(command.owner->loop, 0);
+	}
 };
 
-OutputMonitor::OutputMonitor(const std::string &virtualSink)
-	: impl(std::make_unique<Impl>(virtualSink)) {}
+OutputMonitor::OutputMonitor(const std::string &virtualSink, std::function<void()> changed)
+	: impl(std::make_unique<Impl>(virtualSink, std::move(changed))) {}
 OutputMonitor::~OutputMonitor() = default;
 
-bool OutputMonitor::start(std::string &error)
+bool OutputMonitor::start(std::string &error, StartupCancellation *cancel)
 {
+	if (cancel && cancel->requested()) {
+		error = "startup cancelled";
+		return false;
+	}
 	auto &s = *impl;
 	s.loop = pa_threaded_mainloop_new();
 	if (s.loop == nullptr) {
@@ -385,58 +577,134 @@ bool OutputMonitor::start(std::string &error)
 		return false;
 	}
 	s.running = true;
-	std::unique_lock<std::mutex> lock(s.mutex);
-	if (!s.ready.wait_for(lock, std::chrono::seconds(5), [&] {
-		    return s.failed || (s.gotDevices && s.gotServer);
-	    }) || s.failed) {
-		error = "cannot enumerate audio outputs (is pipewire-pulse running?)";
-		return false;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	for (;;) {
+		if (cancel && cancel->requested()) {
+			error = "startup cancelled";
+			return false;
+		}
+		std::unique_lock<std::mutex> lock(s.mutex);
+		s.ready.wait_for(lock, std::chrono::milliseconds(100), [&] {
+			return s.failed || s.data.connected;
+		});
+		if (s.data.connected)
+			return true;
+		if (s.failed || std::chrono::steady_clock::now() >= deadline) {
+			error = "cannot enumerate audio outputs (is pipewire-pulse running?)";
+			return false;
+		}
 	}
-	return true;
 }
 
-OutputSnapshot OutputMonitor::snapshot() const
+std::shared_ptr<const OutputSnapshot> OutputMonitor::snapshot() const
 {
 	std::lock_guard<std::mutex> lock(impl->mutex);
-	return impl->data;
+	if (!impl->published)
+		impl->published = std::make_shared<const OutputSnapshot>(impl->data);
+	return impl->published;
 }
 
-bool OutputMonitor::setDefault(const std::string &name)
+bool OutputMonitor::listNullSinks(std::vector<SinkModule> &modules, StartupCancellation *cancel)
 {
-	return impl->execute([&](auto *command) {
-		return pa_context_set_default_sink(impl->context, name.c_str(),
-			Impl::commandDone, command);
+	modules.clear();
+	return impl->execute(cancel, [&](auto *command) {
+		command->modules = &modules;
+		return pa_context_get_module_info_list(impl->context, Impl::moduleInfo, command);
 	});
 }
 
-bool OutputMonitor::setPort(const std::string &name, const std::string &port)
+bool OutputMonitor::loadNullSink(const std::string &arguments, StartupCancellation *cancel)
 {
-	return impl->execute([&](auto *command) {
-		return pa_context_set_sink_port_by_name(impl->context, name.c_str(),
-			port.c_str(), Impl::commandDone, command);
+	return impl->execute(cancel, [&](auto *command) -> pa_operation * {
+		// A worker can finish the module scan just as Quit interrupts
+		// reconnect. Check under the same mainloop lock as beginShutdown.
+		if (impl->shutdownDeadline)
+			return nullptr;
+		return pa_context_load_module(impl->context, "module-null-sink", arguments.c_str(),
+			Impl::moduleLoaded, command);
 	});
 }
 
-void OutputMonitor::requestDefault(const std::string &name)
+bool OutputMonitor::unloadNullSink(const SinkModule &module, StartupCancellation *cancel)
+{
+	return impl->execute(cancel, [&](auto *command) -> pa_operation * {
+		if (module.generation != impl->generation)
+			return nullptr;
+		return pa_context_unload_module(impl->context, module.index, Impl::commandDone, command);
+	});
+}
+
+bool OutputMonitor::setDefault(const std::string &name, StartupCancellation *cancel)
+{
+	return impl->execute(cancel, [&](auto *command) {
+		// Cancelling a submitted operation only suppresses its callback.
+		// Keep a startup switch pending until we see a post-reply snapshot,
+		// so Quit can restore the previous default even if the reply is lost.
+		auto *op = pa_context_set_default_sink(impl->context, name.c_str(),
+			impl->shutdownDeadline ? Impl::commandDone : Impl::startupDefaultDone, command);
+		if (op && !impl->shutdownDeadline)
+			impl->markDefaultPending(name);
+		return op;
+	});
+}
+
+bool OutputMonitor::restoreDefault(const std::string &name)
+{
+	// A stalled Pulse server may resume during Quit. Check for a newer
+	// system choice before queueing a write from our last subscription.
+	// An unconfirmed switch of our own still needs its matching restore.
+	if (!snapshot()->pendingDefaults) {
+		if (!impl->execute(nullptr, [&](auto *command) {
+			return pa_context_get_server_info(impl->context, Impl::currentDefault, command);
+		}))
+			return false;
+		auto current = snapshot();
+		if (current->defaultSink != impl->virtualSink && !isFallbackSink(current->defaultSink))
+			return current->connected;
+	}
+	return setDefault(name);
+}
+
+void OutputMonitor::beginShutdown()
 {
 	pa_threaded_mainloop_lock(impl->loop);
-	if (impl->context != nullptr &&
-	    pa_context_get_state(impl->context) == PA_CONTEXT_READY)
-		if (auto *op = pa_context_set_default_sink(impl->context, name.c_str(),
-				Impl::requestDone, impl.get()))
-			pa_operation_unref(op);
+	impl->shutdownDeadline = pa_rtclock_now() + 500 * PA_USEC_PER_MSEC;
+	if (impl->reconnectEvent) {
+		impl->api->time_free(impl->reconnectEvent);
+		impl->reconnectEvent = nullptr;
+	}
+	pa_threaded_mainloop_signal(impl->loop, 0);
 	pa_threaded_mainloop_unlock(impl->loop);
 }
 
-void OutputMonitor::requestPort(const std::string &name, const std::string &port)
+bool OutputMonitor::requestDefault(const std::string &name, bool retry)
 {
 	pa_threaded_mainloop_lock(impl->loop);
-	if (impl->context != nullptr &&
-	    pa_context_get_state(impl->context) == PA_CONTEXT_READY)
-		if (auto *op = pa_context_set_sink_port_by_name(impl->context, name.c_str(),
-				port.c_str(), Impl::requestDone, impl.get()))
-			pa_operation_unref(op);
+	pa_operation *op = nullptr;
+	if (!impl->shutdownDeadline && impl->context && pa_context_get_state(impl->context) == PA_CONTEXT_READY &&
+	    !(retry && impl->recheckDefault(name)))
+		op = pa_context_set_default_sink(impl->context, name.c_str(), Impl::defaultDone, impl.get());
+	const bool sent = op != nullptr;
+	if (op) {
+		pa_operation_unref(op);
+		impl->markDefaultPending(name);
+	}
 	pa_threaded_mainloop_unlock(impl->loop);
+	return sent;
+}
+
+bool OutputMonitor::requestPort(const std::string &name, const std::string &port)
+{
+	pa_threaded_mainloop_lock(impl->loop);
+	pa_operation *op = nullptr;
+	if (!impl->shutdownDeadline && impl->context && pa_context_get_state(impl->context) == PA_CONTEXT_READY)
+		op = pa_context_set_sink_port_by_name(impl->context, name.c_str(), port.c_str(),
+			Impl::requestDone, impl.get());
+	const bool sent = op != nullptr;
+	if (op)
+		pa_operation_unref(op);
+	pa_threaded_mainloop_unlock(impl->loop);
+	return sent;
 }
 
 } // namespace saucefx

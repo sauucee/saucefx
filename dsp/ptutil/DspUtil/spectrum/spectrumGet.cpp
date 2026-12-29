@@ -48,7 +48,7 @@ int PT_DECLSPEC spectrumGetBandValues(PT_HANDLE *hp_spectrum,
 
 	for (band_index = 0; band_index < cast_handle->num_bands; band_index++)
 	{
-		rp_band_values[band_index] = cast_handle->band_values[band_index];
+		rp_band_values[band_index] = cast_handle->band_values[band_index].load(std::memory_order_relaxed);
 	}
 
 	return(OKAY);

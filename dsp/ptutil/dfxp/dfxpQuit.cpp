@@ -54,7 +54,7 @@ int dfxpQuit(PT_HANDLE **hpp_dfxp)
 	if (dfxp_FreeAll(*hpp_dfxp) != OKAY)
 		return(NOT_OKAY);
 
-	free(cast_handle);
+	delete cast_handle;
 
 	*hpp_dfxp = NULL;
 

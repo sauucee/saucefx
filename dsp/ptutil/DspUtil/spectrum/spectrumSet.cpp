@@ -95,8 +95,8 @@ int PT_DECLSPEC spectrumSetDelay(PT_HANDLE *hp_spectrum, realtype r_delay_secs)
 	if (cast_handle == NULL)
 		return(NOT_OKAY);
 
-	if( (r_delay_secs > (realtype)SPECTRUM_MAX_DELAY_SECS)
-		  || (r_delay_secs < (realtype)SPECTRUM_MIN_DELAY_SECS) )
+	if (!(r_delay_secs >= (realtype)SPECTRUM_MIN_DELAY_SECS &&
+	      r_delay_secs <= (realtype)SPECTRUM_MAX_DELAY_SECS))
 			return(NOT_OKAY);
 
 	cast_handle->delay_secs = r_delay_secs;

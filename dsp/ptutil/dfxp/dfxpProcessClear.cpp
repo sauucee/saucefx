@@ -28,6 +28,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "u_dfxp.h" /* Must go before codedefs.h due to mmgr */
 
 #include "dfxp.h"
+#include "GraphicEq.h"
 #include "mth.h"
 #include "realSample.h"
 #include "spectrum.h"
@@ -78,13 +79,6 @@ int dfxp_ClearBuffersIfSongStart(PT_HANDLE *hp_dfxp)
 		/* Clear previously buffered audio */
 		if (dfxpClearPreviousBufferedAudio(hp_dfxp) != OKAY)
 			return(NOT_OKAY);
-
-		/* Clear the spectrum */
-		if (cast_handle->spectrum.spectrum_hdl != NULL)
-		{
-			if (spectrumReset(cast_handle->spectrum.spectrum_hdl) != OKAY)
-				return(NOT_OKAY);
-		}
 	}
 
 	return(OKAY);
@@ -106,12 +100,20 @@ int dfxpClearPreviousBufferedAudio(PT_HANDLE *hp_dfxp)
 	if (cast_handle == NULL)
 		return(OKAY);
 
-	/* 
-	 * Clear the DFX buffered data (reverb tails) 
-	 * NOTE: For now we are calling BeginProcess() but we should call a simpler com function
-	 *       to clear the buffers.
-	 */
-	if (dfxpBeginProcess(hp_dfxp, cast_handle->bits_per_sample, cast_handle->num_channels_out, (int)cast_handle->sampling_freq) != OKAY)
+	// The audio thread owns history. Keep the active coefficients and
+	// preallocated buffers instead of rebuilding the graph on a reset.
+	if (cast_handle->spectrum.spectrum_hdl && spectrumReset(cast_handle->spectrum.spectrum_hdl) != OKAY)
+		return(NOT_OKAY);
+	if (GraphicEqResetHistory(cast_handle->eq.processingHandle()) != OKAY)
+		return(NOT_OKAY);
+	cast_handle->eq.was_processing = IS_FALSE;
+	cast_handle->surround_active = {};
+	const int channels = cast_handle->num_channels_out;
+	if (comSoftDspZeroMemory(cast_handle->com_hdl_front) != OKAY ||
+		(channels >= 4 && comSoftDspZeroMemory(cast_handle->com_hdl_rear) != OKAY) ||
+		(channels >= 6 && comSoftDspZeroMemory(cast_handle->com_hdl_center) != OKAY) ||
+		(channels >= 6 && comSoftDspZeroMemory(cast_handle->com_hdl_subwoofer) != OKAY) ||
+		(channels == 8 && comSoftDspZeroMemory(cast_handle->com_hdl_side) != OKAY))
 		return(NOT_OKAY);
 
 	return(OKAY);

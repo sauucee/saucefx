@@ -15,6 +15,7 @@ export component SelectorField inherits Rectangle {
     in property <string> value: "Default";
     in property <string> detail: "";
     in property <bool> enabled: true;
+    in property <bool> keyboard-enabled: true;
     in property <bool> badge: false;
     in property <bool> open: false;
     callback clicked();
@@ -81,7 +82,7 @@ export component SelectorField inherits Rectangle {
                 accessible-label: root.heading;
                 accessible-value: root.value;
                 accessible-action-default => { if (self.enabled) { root.clicked(); } }
-                enabled: root.enabled;
+                enabled: root.enabled && root.keyboard-enabled;
                 width: parent.width;
                 height: parent.height;
                 key-pressed(event) => {
@@ -169,13 +170,17 @@ export component MenuPopup inherits Rectangle {
     in property <int> initial-highlight: -1;
     callback activated(int);
     callback dismissed();
-    private property <int> highlight: -1;
+    in property <int> pan-refocus;
+    changed pan-refocus => { keyboard.focus(); }
+    in-out property <int> highlight: -1;
+    changed highlight => { root.reveal-row(root.highlight); }
 
+    in property <length> available-height: Layout.menu-max-height + 10px;
     width: 292px;
     // Hug the list, but cap at the reference popup max-height (320px) so a
     // long list scrolls inside the flick instead of clipping at the window
     // edge.
-    height: min(list.preferred-height, Layout.menu-max-height) + 10px;
+    height: min(list.preferred-height + 10px, Layout.menu-max-height + 10px, max(11px, root.available-height));
     border-radius: 10px;
     background: Palette.surface;
     border-width: 1px;
@@ -200,7 +205,7 @@ export component MenuPopup inherits Rectangle {
                 let index = root.next-enabled(root.highlight, event.text == Key.DownArrow ? 1 : -1);
                 if (index >= 0) {
                     root.highlight = index;
-                    root.ensure-visible(index);
+                    root.reveal-row(index);
                     return accept;
                 }
                 reject
@@ -208,7 +213,7 @@ export component MenuPopup inherits Rectangle {
                 let index = event.text == Key.Home ? root.first-enabled : root.last-enabled;
                 if (index >= 0) {
                     root.highlight = index;
-                    root.ensure-visible(index);
+                    root.reveal-row(index);
                     return accept;
                 }
                 reject
@@ -219,7 +224,7 @@ export component MenuPopup inherits Rectangle {
                     }
                 }
                 return accept;
-            } else if (event.text == Key.Escape) {
+            } else if (event.text == Key.Escape || event.text == Key.Tab || event.text == "\u{0019}") {
                 root.dismissed();
                 return accept;
             } else {
@@ -234,6 +239,9 @@ export component MenuPopup inherits Rectangle {
             height: min(parent.height - 10px, Layout.menu-max-height);
             content-width: self.width;
             content-height: list.preferred-height;
+            // The repeater can finish measuring after popup initialization.
+            changed content-height => { root.reveal-row(root.highlight); }
+            changed height => { root.reveal-row(root.highlight); }
             interactive: list.preferred-height > self.height;
 
             list := VerticalLayout {
@@ -355,19 +363,19 @@ export component MenuPopup inherits Rectangle {
     }
 
     // Keep the highlighted row inside the flick view, like the reference
-    // select scrolling the active option into view. `content-y` is the
-    // distance scrolled from the top (0..content-height - height).
-    function ensure-visible(index: int) {
+    // select scrolling the active option into view. Slint content-y is the
+    // signed offset of the content, negative when scrolled down.
+    function reveal-row(index: int) {
         if (index < 0 || index >= root.entries.length || index >= root.entry-offsets.length) {
             return;
         }
         let top = root.entry-offsets[index] * 1px;
         let bottom = top + (root.entries[index].is-group ? 22px : 32px);
-        let lowest = flick.content-height - flick.height;
-        if (top < flick.content-y) {
-            flick.content-y = clamp(top, 0, lowest);
-        } else if (bottom > flick.content-y + flick.height) {
-            flick.content-y = clamp(bottom - flick.height, 0, lowest);
+        let lowest = max(0px, flick.content-height - flick.height);
+        if (top < -flick.content-y) {
+            flick.content-y = -clamp(top, 0, lowest);
+        } else if (bottom > -flick.content-y + flick.height) {
+            flick.content-y = -clamp(bottom - flick.height, 0, lowest);
         }
     }
 
@@ -375,7 +383,7 @@ export component MenuPopup inherits Rectangle {
         keyboard.focus();
         if (root.initial-highlight >= 0) {
             root.highlight = root.initial-highlight;
-            root.ensure-visible(root.initial-highlight);
+            root.reveal-row(root.initial-highlight);
         }
     }
 }

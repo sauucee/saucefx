@@ -6,7 +6,6 @@ import { Layout, Palette, Typography } from "palette.slint";
 export component EqualizerPanel inherits Rectangle {
     in property <[float]> gains;
     in property <string> curve-commands;
-    in property <string> fill-commands;
     in property <[string]> labels;
     // Full frequency captions (20 Hz .. 20 kHz) for each band's accessible
     // name, mirroring Equalizer.tsx `aria-label={`${formatFrequency(...)} band`}`.
@@ -231,9 +230,9 @@ export component EqualizerPanel inherits Rectangle {
             // the curve, the thumbs and the hit cells agree.
             //
             // Power does not hide the trace, and it changes nothing else in
-            // the plot either. Equalizer.tsx renders the fill and `.eq-curve`
-            // unconditionally (styles.css: `stroke: var(--accent)`, fill
-            // gradient with no disabled variant); the `.slider[data-disabled]`
+            // the plot either. Equalizer.tsx renders `.eq-curve`
+            // unconditionally (styles.css: `stroke: var(--accent)` with no
+            // disabled variant); the `.slider[data-disabled]`
             // opacity rule only matches the EffectRack sliders (className
             // `slider`), never these bands, so the thumbs keep their accent
             // disks at full opacity when disabled; and the reference pair has
@@ -241,21 +240,6 @@ export component EqualizerPanel inherits Rectangle {
             // power-off delta is the head dimming above; disabling still
             // leaves the bands inert through the FocusScope/TouchArea guards
             // below. There is no "Paused" overlay in the reference.
-            Path {
-                x: 0px - Layout.eq-curve-stroke / 2;
-                y: 0px - Layout.eq-curve-stroke / 2;
-                width: parent.width + Layout.eq-curve-stroke;
-                height: parent.height + Layout.eq-curve-stroke;
-                commands: root.fill-commands;
-                viewbox-width: 1000;
-                viewbox-height: 200;
-                fit: fill;
-                anti-alias: true;
-                fill: Palette.accent.with-alpha(0.10);
-                stroke: transparent;
-                stroke-width: Layout.eq-curve-stroke;
-            }
-
             Path {
                 x: 0px - Layout.eq-curve-stroke / 2;
                 y: 0px - Layout.eq-curve-stroke / 2;
@@ -480,7 +464,7 @@ export component EqualizerPanel inherits Rectangle {
                         if (root.enabled && root.keyboard-enabled) { root.band-reset(i); }
                     }
                     pointer-event(event) => {
-                        if (event.kind == PointerEventKind.move) {
+                        if (event.kind == PointerEventKind.move && root.enabled && root.keyboard-enabled) {
                             root.active-band = i;
                             root.band-hovered(i);
                         }

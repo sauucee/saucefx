@@ -25,6 +25,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <windows.h>
 #include <stdio.h>
+#include <cmath>
 
 #include "u_dfxp.h" /* Must go before codedefs.h due to mmgr */
 
@@ -365,7 +366,10 @@ int dfxpEqGetBandBoostCut_FromRegistry(PT_HANDLE *hp_dfxp, int i_band_num, realt
 	if (wcslen(wcp_key_value) <= 0)
 		return(OKAY);
 
-	swscanf(wcp_key_value, L"%g\n", rp_boost_cut);
+	if (swscanf(wcp_key_value, L"%g\n", rp_boost_cut) != 1 || !std::isfinite(*rp_boost_cut)) {
+		*rp_boost_cut = 0;
+		return OKAY;
+	}
 
 	/* Make sure value is in proper range */
 	if (*rp_boost_cut < DFXP_GRAPHIC_EQ_MIN_BOOST_OR_CUT_DB) 

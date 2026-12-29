@@ -4,17 +4,11 @@
 //! These checks dispatch real Slint window events and read the same properties
 //! the window paints, so a source-substring change cannot satisfy them.
 //!
-//! EXPECTED BASELINE FAILURE: the application Slint repairs are owned by
-//! free-pi (`app-window.slint`, `settings.slint`, `save-preset.slint`,
-//! `header.slint`) and Freebuff (`equalizer.slint`). Until those patches are
-//! integrated this test is expected to stay red for the genuine outside-owner
-//! defects. Every assertion below is the protected React reference behaviour;
-//! none is weakened to manufacture green. The harness records every failing
-//! scenario and reports them together, so the exact failing branch/sequence is
-//! visible instead of stopping at the first.
-//!
-//! The winit backend allows one event loop per process, so all view-level
-//! checks share a single window in one test.
+//! The winit backend allows one event loop per process. The scenarios share a
+//! single window and report all failures together. The same assertions run
+//! offscreen on a headless Linux host.
+
+mod support;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1170,7 +1164,7 @@ fn scenario_update_settings(
     sync(window, binding);
     checks.is(
         "up-to-date result has no false success label",
-        window.get_update_action_label().to_string() != "Updated",
+        window.get_update_action_label() != "Updated",
         "up-to-date is incorrectly presented as installed",
     );
     checks.is(
@@ -2106,6 +2100,7 @@ fn scenario_toast_live_region(
 
 #[test]
 fn bound_view_modal_and_eq_regressions() {
+    support::use_offscreen_if_headless();
     let window = AppWindow::new().expect("create the Slint window");
     let binding = UiBinding::install(&window);
     window.show().expect("show the window");

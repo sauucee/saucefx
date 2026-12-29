@@ -221,6 +221,8 @@ DSP_FUNC_DEF int DSPS_PLAY_INIT(float *fp_params, float *fp_memory, long l_memsi
 			}
 		}
 		s->delay_line_index = 0;
+		s->activator_was_on = 0;
+		s->ambience_was_on = 0;
 
 		/* Zero internal filter states */
 		s->in1_w1 = 0.0;
@@ -643,12 +645,19 @@ DSP_FUNC_DEF void DSPS_PLAY_PROCESS(long *lp_data, int l_length,
 
 		if( s->activator_on )
 		{
+			s->activator_was_on = 1;
 			#if defined(DSPSOFT_32_BIT)
 			dspsAuralProcess32(lp_data, l_length, params, memory, state, &dummy_meters, DSP_data_type);
 
 			#else
 			dspsAuralProcess(lp_data, l_length, params, memory, state, &dummy_meters, DSP_data_type);
 			#endif
+		}
+		else if (s->activator_was_on)
+		{
+			dspsAuralInit(params, memory, DSPS_SOFT_MEM_AURAL_ENHANCER_LENGTH,
+			              state, DSPS_ZERO_MEMORY, s->dsp_sampling_freq);
+			s->activator_was_on = 0;
 		}
 
 		params += 2 * DSPS_MAX_NUM_PARAMS;
@@ -662,16 +671,21 @@ DSP_FUNC_DEF void DSPS_PLAY_PROCESS(long *lp_data, int l_length,
 
 #if !defined( PT_DMX_BUILD )
 		if( s->ambience_on )
-		/* Turn off Lex ambience if in headphone mode (NOT CURRENTLY) */
-		/* if( s->ambience_on && !(s->headphone_on ) ) */
-
 		{
+			s->ambience_was_on = 1;
 			#if defined(DSPSOFT_32_BIT)
 			dspsLexReverbProcess32(lp_data, l_length, params, memory, state, &dummy_meters, DSP_data_type);
 
 			#else
 			dspsLexReverbProcess(lp_data, l_length, params, memory, state, &dummy_meters, DSP_data_type);
 			#endif
+		}
+		else if (s->ambience_was_on)
+		{
+			// Clear the delay line once, on the first bypassed block.
+			dspsLexReverbInit(params, memory, DSPS_SOFT_MEM_LEX_LENGTH,
+			                  state, DSPS_ZERO_MEMORY, s->dsp_sampling_freq);
+			s->ambience_was_on = 0;
 		}
 #endif /* !defined PT_DMX_BUILD */
 
@@ -763,6 +777,11 @@ DSP_FUNC_DEF void DSPS_PLAY_PROCESS(long *lp_data, int l_length,
 
 				dutilPutOutputsAndMeter(out1, out2, status);
 			}
+		}
+		else
+		{
+			s->in1_w1 = s->in1_w2 = 0.0f;
+			s->in2_w1 = s->in2_w2 = 0.0f;
 		}
 
 #if !defined( PT_DMX_BUILD )

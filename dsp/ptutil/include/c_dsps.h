@@ -66,7 +66,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 /* Definitions related to software versions of DSP effects */
 /* Software DSP processor memory size in longs */
-#define DSPS_SOFT_MAX_SAMP_FREQ 96000.00
+#define DSPS_SOFT_MAX_SAMP_FREQ 192000.00
 #define DSPS_SOFT_MEM_DELAY_LENGTH (131072 * 2) /* 128k, same as new card */
 #define DSPS_SOFT_MEM_SMALL_LENGTH (32768 * 2)
 #define DSPS_SOFT_MEM_REVERB_LENGTH (32768 * 2)

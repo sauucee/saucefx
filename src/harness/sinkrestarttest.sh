@@ -24,6 +24,7 @@ SINK="SauceFXRestartTest-$$"
 LOG1=$(mktemp)
 LOG2=$(mktemp)
 ENGINE_PID=
+PEER_PID=
 
 sink_rows()
 {
@@ -39,6 +40,10 @@ count_sinks()
 
 cleanup()
 {
+    if [ -n "$PEER_PID" ]; then
+        kill -KILL "$PEER_PID" 2>/dev/null || true
+        wait "$PEER_PID" 2>/dev/null || true
+    fi
     if [ -n "${ENGINE_PID:-}" ]; then
         kill -KILL "$ENGINE_PID" 2>/dev/null || true
         wait "$ENGINE_PID" 2>/dev/null || true
@@ -155,5 +160,19 @@ if [ -z "$new_rows" ]; then
     exit 1
 fi
 
-stop_engine
 echo "PASS: restart reaped the stale sink and left exactly one $SINK sink"
+
+# A sibling in another PID namespace can have our PID but a different
+# start time. Its module must not be treated as a previous incarnation.
+PEER_PID=$ENGINE_PID
+ENGINE_PID=
+: > "$LOG1"
+start_engine "$LOG1"
+wait_ready "$ENGINE_PID" "$LOG1"
+if ! sink_rows | grep -Fqx -- "$new_rows" || [ "$(count_sinks)" -ne 2 ]; then
+    echo "FAIL: a live sibling in another PID namespace lost its sink" >&2
+    sink_rows >&2
+    exit 1
+fi
+stop_engine
+echo "PASS: a live sibling in another PID namespace kept its sink"
