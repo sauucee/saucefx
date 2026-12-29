@@ -122,7 +122,10 @@ export component SelectorField inherits Rectangle {
             ta := TouchArea {
                 enabled: root.enabled;
                 mouse-cursor: root.enabled ? pointer : default;
-                clicked => { trigger-focus.focus(); root.clicked(); }
+                // A mouse open has no keyboard direction: clear any parked
+                // override first, so a stale -2 from an Up-arrow whose
+                // popup never got created cannot leak into this open.
+                clicked => { MenuKeyboard.open-highlight = -1; trigger-focus.focus(); root.clicked(); }
             }
             HorizontalLayout {
                 padding-left: 13px;

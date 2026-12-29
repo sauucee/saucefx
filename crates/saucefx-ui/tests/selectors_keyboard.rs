@@ -94,6 +94,22 @@ impl View {
     fn highlight(&self) -> i32 {
         self.window.get_output_highlight()
     }
+
+    /// Click the output selector's trigger box. Its centre, from the shell
+    /// layout constants: x = pad 18 + preset 494.5 + gap 13 + half of
+    /// 494.5; y = shell 1 + header 52 + pad-top 14 + heading 14 + gap 6 +
+    /// half of the 42px select box.
+    fn click_output_trigger(&self) {
+        let position = slint::LogicalPosition::new(772.75, 108.0);
+        let button = slint::platform::PointerEventButton::Left;
+        self.window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        self.window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle();
+    }
 }
 
 fn settle() {
@@ -404,6 +420,36 @@ fn typeahead_prefix_resets_after_the_idle_interval() {
         view.highlight(),
         5,
         "'d' after the idle interval starts a fresh prefix and lands on Delta"
+    );
+}
+
+/// A mouse open after an Up-arrow open lands on the selected row, not the
+/// last one: the mouse path clears the open-direction global just like the
+/// keyboard open paths do, so no stale -2 can leak into a mouse open.
+#[test]
+fn mouse_open_after_up_arrow_lands_on_the_selected_row() {
+    let view = View::new();
+    view.install_output_catalog(1);
+    view.open_output_menu();
+    view.key(KEY_ESCAPE);
+    settle();
+    assert!(
+        view.window.get_output_selector_focused(),
+        "Escape should return focus to the output trigger"
+    );
+    view.key(KEY_UP); // opens from the bottom
+    assert_eq!(view.highlight(), 8, "Up-arrow opens on the last row");
+    view.key(KEY_ESCAPE);
+    settle();
+    view.click_output_trigger();
+    assert!(
+        view.binding.borrow().output_menu_open(),
+        "mouse click should open the menu"
+    );
+    assert_eq!(
+        view.highlight(),
+        1,
+        "mouse open lands on the selected row, not the last"
     );
 }
 
