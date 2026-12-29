@@ -127,7 +127,32 @@ impl<T: PartialEq> StateFile<T> {
         if self.value.as_ref() != Some(&current) {
             let Ok(text) = encode(&current) else {
                 self.value = None;
-                return None;
+                // A value that cannot be encoded (e.g. a device name with a
+                // line break) would otherwise fail silently forever. Route
+                // it through the same backoff machinery as write failures so
+                // retries keep running and the error gets logged once per
+                // failure kind; the last successfully encoded text stays
+                // pending, as with write failures.
+                let now = match mode {
+                    SaveMode::Immediate => Instant::now(),
+                    SaveMode::Periodic(now) => now,
+                };
+                let delay = match &self.failure {
+                    Some(previous) => (previous.delay * 2).min(MAX_RETRY),
+                    _ => crate::SAVE_INTERVAL,
+                };
+                let kind = io::ErrorKind::InvalidData;
+                let previous = self.failure.replace(WriteFailure {
+                    kind,
+                    retry_at: now + delay,
+                    delay,
+                });
+                if previous.is_some_and(|old| old.kind == kind) {
+                    return None;
+                }
+                return Some(format!(
+                    "could not encode {filename}: the value is not representable"
+                ));
             };
             changed = *previous != text;
             if changed {
