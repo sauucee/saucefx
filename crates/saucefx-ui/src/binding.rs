@@ -149,11 +149,11 @@ pub const SPECTRUM_ACTIVE_MS: u64 = 1200;
 pub const TOAST_DURATION_MS: u64 = 2800;
 
 /// The Rose accent App.tsx falls back to when custom accents are off/invalid.
-pub const ACCENT_ROSE: u32 = 0xffff_2e57;
+pub const ACCENT_ROSE: u32 = 0xfff2_486f;
 
 /// The six accents shipped by `frontend/src/data.ts`.
 pub const ACCENTS: [(u32, &str); 6] = [
-    (ACCENT_ROSE, "Red"),
+    (ACCENT_ROSE, "Rose"),
     (0xff3b_82f6, "Blue"),
     (0xff2f_a572, "Green"),
     (0xff12_a8a0, "Teal"),

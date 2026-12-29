@@ -130,7 +130,7 @@ fn accent_display_forces_rose_unless_a_valid_custom_hex_is_enabled() {
         ROSE,
         "App.tsx uses ACCENTS[0] when customAccent is false, even for a known hex"
     );
-    assert_eq!(binding.accent_name(), "Red");
+    assert_eq!(binding.accent_name(), "Rose");
 
     binding.set_custom_accent(true);
     assert_eq!(binding.display_accent(), BLUE);
@@ -160,7 +160,7 @@ fn stale_accent_hex_is_not_trusted_when_the_custom_flag_is_off() {
     assert_eq!(binding.display_accent(), 0xff12a8a0);
     binding.set_custom_accent(false);
     assert_eq!(binding.display_accent(), ROSE);
-    assert_eq!(binding.accent_name(), "Red");
+    assert_eq!(binding.accent_name(), "Rose");
 }
 
 #[test]
@@ -278,9 +278,9 @@ fn resumed_spectrum_starts_with_only_the_new_sample() {
 fn spectrum_colours_follow_the_source_gradient_maths() {
     let binding = UiBinding::default();
     let (edge, centre) = binding.spectrum_colours();
-    // Pulse red #ff2e57: edge = channel * 0.82, centre = channel + (255-channel) * 0.16.
-    assert_eq!(edge, 0xffd12547);
-    assert_eq!(centre, 0xffff4f72);
+    // Pulse rose #f2486f: edge = channel * 0.82, centre = channel + (255-channel) * 0.16.
+    assert_eq!(edge, 0xffc63b5b);
+    assert_eq!(centre, 0xfff46586);
 
     let mut binding = binding;
     binding.set_custom_accent(true);
@@ -865,7 +865,7 @@ fn settings_actions_explain_themselves_without_touching_files() {
 fn accent_swatches_select_shipped_colours_and_custom_mode_is_separate() {
     let mut binding = UiBinding::default();
     assert_eq!(binding.accent_index(), 0, "Rose is selected by default");
-    assert_eq!(binding.accent_label(), "Red");
+    assert_eq!(binding.accent_label(), "Rose");
     binding.choose_accent(3);
     assert_eq!(binding.accent_label(), "Teal");
     assert_eq!(binding.accent_index(), 3);
