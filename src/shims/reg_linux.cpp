@@ -719,6 +719,28 @@ bool anyDeferredDirty()
 	return false;
 }
 
+/* Test-only publish hold: when armed, deferRawWrite parks between the
+ * FILLING claim and the READY publish so a test can observe a slot held
+ * in FILLING while a drain retires lower slots. Inert (one atomic load)
+ * unless a test arms it via regShimTestSetDeferHold; never armed in
+ * production, so production behaviour is unchanged. */
+std::atomic<bool> g_test_defer_hold{false};
+std::atomic<int> g_test_defer_held{0};
+std::mutex g_test_defer_mtx;
+std::condition_variable g_test_defer_cv;
+
+void deferPublishHold()
+{
+	if (!g_test_defer_hold.load(std::memory_order_acquire))
+		return;
+	g_test_defer_held.fetch_add(1, std::memory_order_acq_rel);
+	std::unique_lock<std::mutex> lk(g_test_defer_mtx);
+	g_test_defer_cv.wait(lk, [] {
+		return !g_test_defer_hold.load(std::memory_order_acquire);
+	});
+	g_test_defer_held.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 bool deferRawWrite(int root, const wchar_t *key, const wchar_t *value)
 {
 	if (key == NULL || value == NULL ||
@@ -749,6 +771,7 @@ bool deferRawWrite(int root, const wchar_t *key, const wchar_t *value)
 		slot.key[sizeof(slot.key) / sizeof(wchar_t) - 1] = 0;
 		wcsncpy(slot.value, value, sizeof(slot.value) / sizeof(wchar_t) - 1);
 		slot.value[sizeof(slot.value) / sizeof(wchar_t) - 1] = 0;
+		deferPublishHold();
 		slot.state.store(2, std::memory_order_release);
 		g_flush_signal.post();
 		return true;
@@ -1224,6 +1247,30 @@ extern "C" void regShimFlush(void)
 extern "C" void regShimFlushAndJoin(void)
 {
 	flushAndJoinFlusher();
+}
+
+/* Test-only deferred-queue controls. Inert unless a test arms the hold;
+ * never called from production code. */
+extern "C" void regShimTestSetDeferHold(int on)
+{
+	g_test_defer_hold.store(on != 0, std::memory_order_release);
+	if (!on) {
+		std::lock_guard<std::mutex> lk(g_test_defer_mtx);
+		g_test_defer_cv.notify_all();
+	}
+}
+
+extern "C" int regShimTestDeferHeldCount(void)
+{
+	return g_test_defer_held.load(std::memory_order_acquire);
+}
+
+/* Synchronous drain without (re)starting the background flusher, so a
+ * test can drain at a controlled point with no concurrent background
+ * drain racing slot assignment. */
+extern "C" void regShimTestDrain(void)
+{
+	drainDeferredWrites();
 }
 
 extern "C" int regShimHotKeyCount(void)

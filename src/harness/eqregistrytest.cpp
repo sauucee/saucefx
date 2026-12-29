@@ -42,6 +42,15 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
+/* Test-only deferred-queue controls from reg_linux.cpp, declared here
+ * (not in reg_linux.h) so production callers never see them: park a
+ * claimed slot in FILLING before its READY publish, count parked
+ * producers, and drain synchronously without starting the background
+ * flusher. */
+extern "C" void regShimTestSetDeferHold(int on);
+extern "C" int regShimTestDeferHeldCount(void);
+extern "C" void regShimTestDrain(void);
+
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
@@ -1959,6 +1968,82 @@ int main(int argc, char **argv)
 			} else {
 				std::printf("PASS rt non-hot drain order: "
 					    "later value '333' won\n");
+			}
+		}
+
+		/* (d) Sequence order must win over slot order: an older-seq
+		 * write parked in a HIGHER slot than a newer-seq write.
+		 * Test (c) cannot distinguish the two drains -- its writes
+		 * claim slots 0, 1, 2 in arrival order, so a slot-order
+		 * drain also ends on '333'. Here two filler writes claim
+		 * slots 0 and 1, then a held write claims slot 2 with an
+		 * older sequence and parks in FILLING. A synchronous drain
+		 * (background flusher stopped) retires only the fillers,
+		 * freeing slots 0 and 1. Releasing the hold publishes the
+		 * older write in slot 2, and a newer write then reuses
+		 * slot 0. A sequence-ordered drain applies slot 2 ('111')
+		 * before slot 0 ('333') and the last write wins; a
+		 * slot-ordered drain applies slot 0 first and the older
+		 * '111' would overwrite it. */
+		if (result == 0) {
+			const std::wstring seq_key = fullKey(L"deferSeqOrder");
+			const std::wstring filler_a = fullKey(L"deferSeqFillerA");
+			const std::wstring filler_b = fullKey(L"deferSeqFillerB");
+			bool ok = true;
+			regShimFlushAndJoin();
+			regShimResetRtLockCount();
+			ok = writeOnRtThread(filler_a, L"fa") == 0 &&
+			     writeOnRtThread(filler_b, L"fb") == 0;
+			/* Hold the older write in FILLING: it claims slot 2
+			 * (slots 0 and 1 are occupied by the fillers) and
+			 * takes its sequence number before parking. */
+			regShimTestSetDeferHold(1);
+			int held_rc = -1;
+			std::thread held([&]() {
+				RtThreadMarker marker;
+				std::wstring copy = seq_key;
+				held_rc = regCreateKey_Wide(REG_CURRENT_USER,
+							    copy.data(), L"111");
+			});
+			bool parked = false;
+			for (int i = 0; i < 10000000; ++i) {
+				if (regShimTestDeferHeldCount() >= 1) {
+					parked = true;
+					break;
+				}
+				std::this_thread::yield();
+			}
+			ok = ok && parked;
+			/* The drain spins on the FILLING slot, exhausts its
+			 * wait, and applies/retires only the READY fillers,
+			 * freeing slots 0 and 1 while the older write stays
+			 * claimed in slot 2. */
+			regShimTestDrain();
+			regShimTestSetDeferHold(0);
+			held.join();
+			ok = ok && held_rc == 0;
+			/* Newer write reuses freed slot 0 with a higher
+			 * sequence number than the held write in slot 2. */
+			ok = ok && writeOnRtThread(seq_key, L"333") == 0;
+			regShimTestDrain();
+			ok = ok && regShimRtLockCount() == 0 &&
+			     storedValue("deferSeqFillerA") == "fa" &&
+			     storedValue("deferSeqFillerB") == "fb" &&
+			     storedValue("deferSeqOrder") == "333";
+			regShimFlushAndJoin();
+			if (!ok) {
+				std::fprintf(stderr,
+					     "FAIL rt non-hot seq-over-slot "
+					     "drain: stored='%s' expected "
+					     "'333' (ok=%d held_rc=%d)\n",
+					     storedValue("deferSeqOrder")
+					       .c_str(),
+					     (int)ok, held_rc);
+				result = 1;
+			} else {
+				std::printf("PASS rt non-hot seq-over-slot "
+					    "drain: older '111' in higher "
+					    "slot, newer '333' won\n");
 			}
 		}
 	}
