@@ -1106,7 +1106,9 @@ impl UiBinding {
             return;
         }
         for index in 0..EFFECT_COUNT {
+            // An effect already at the baseline needs no engine re-write.
             if let Some(value) = self.state.applied_effect(index)
+                && self.state.effect(index) != Some(value)
                 && self.state.set_effect(index, value).is_ok()
             {
                 self.forward_effect(index);
@@ -1122,7 +1124,9 @@ impl UiBinding {
             return;
         }
         for index in 0..BAND_COUNT {
+            // A band already at the baseline needs no engine re-write.
             if let Some(gain) = self.state.applied_eq_gain(index)
+                && self.state.eq_gain(index) != Some(gain)
                 && self.state.set_eq_gain(index, gain).is_ok()
             {
                 self.forward_eq_gain(index);
@@ -1157,6 +1161,10 @@ impl UiBinding {
         let Some(value) = self.state.applied_effect(index) else {
             return EditOutcome::OutOfRange;
         };
+        // Already at the baseline: a no-op reset must not re-write the engine.
+        if self.state.effect(index) == Some(value) {
+            return EditOutcome::Applied;
+        }
         match self.state.set_effect(index, value) {
             Ok(()) => {
                 self.forward_effect(index);
@@ -1176,6 +1184,10 @@ impl UiBinding {
         };
         // The baseline may hold a fractional preset/session gain; restore it
         // exactly rather than snapping it to the manual slider's 1 dB step.
+        // Already at the baseline: a no-op reset must not re-write the engine.
+        if self.state.eq_gain(index) == Some(gain) {
+            return EditOutcome::Applied;
+        }
         match self.state.set_eq_gain(index, gain) {
             Ok(()) => {
                 self.forward_eq_gain(index);
