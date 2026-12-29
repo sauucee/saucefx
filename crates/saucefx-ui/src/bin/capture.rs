@@ -138,22 +138,62 @@ fn render_frame(window: &Rc<MinimalSoftwareWindow>, buffer: &mut [PremultipliedR
     });
 }
 
+/// Print `message` and exit with `code` instead of panicking. Used for
+/// the failure paths that used to `expect()`: a missing display or an
+/// unwritable output must fail cleanly, not unwind.
+fn fail(code: i32, message: impl std::fmt::Display) -> ! {
+    eprintln!("capture: {message}");
+    std::process::exit(code);
+}
+
+/// Parse `capture [scene] [output.png]` arguments. No arguments renders
+/// the default scene to `default.png`; extra arguments are an error
+/// (exit code 2) rather than silently ignored, and an empty scene or
+/// output is rejected the same way.
+fn parse_args(args: &[String]) -> Result<(String, String), String> {
+    if args.len() > 2 {
+        return Err(format!(
+            "usage: capture [scene] [output.png] (got {} arguments)",
+            args.len()
+        ));
+    }
+    let scene = args.first().cloned().unwrap_or_else(|| "default".into());
+    if scene.is_empty() {
+        return Err("scene must not be empty".into());
+    }
+    let output = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| format!("{scene}.png"));
+    if output.is_empty() {
+        return Err("output path must not be empty".into());
+    }
+    Ok((scene, output))
+}
+
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let scene = args.next().unwrap_or_else(|| "default".into());
-    let output = args.next().unwrap_or_else(|| format!("{scene}.png"));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (scene, output) = match parse_args(&args) {
+        Ok(parsed) => parsed,
+        Err(message) => fail(2, message),
+    };
 
     slint::platform::set_platform(Box::new(CapturePlatform)).ok();
     let window = window();
     window.set_size(PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
 
-    let app = AppWindow::new().expect("create the SauceFX window");
+    let app = match AppWindow::new() {
+        Ok(app) => app,
+        Err(error) => fail(1, format!("create the SauceFX window: {error}")),
+    };
     // Show the window before the scene so dialog-open focus (the Save dialog
     // autofocuses its name field) lands like it does in the shown real app;
     // the reference captures render the focused state. MinimalSoftwareWindow
     // never reports activation by itself, so mirror the winit "window gained
     // focus" event or Slint refuses programmatic focus on the inactive window.
-    app.show().expect("show the capture window");
+    if let Err(error) = app.show() {
+        fail(1, format!("show the capture window: {error}"));
+    }
     app.window()
         .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(true));
     let binding = UiBinding::install(&app);
@@ -263,13 +303,59 @@ fn main() {
         rgba.push(unpremultiply(pixel.blue));
         rgba.push(pixel.alpha);
     }
-    image::save_buffer(
+    if let Err(error) = image::save_buffer(
         &output,
         &rgba,
         WIDTH as u32,
         HEIGHT as u32,
         image::ColorType::Rgba8,
-    )
-    .expect("write the capture PNG");
+    ) {
+        fail(1, format!("write the capture PNG: {error}"));
+    }
     println!("wrote {output} ({scene})");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn no_args_defaults_to_default_scene_and_png() {
+        assert_eq!(
+            parse_args(&[]),
+            Ok(("default".to_string(), "default.png".to_string()))
+        );
+    }
+
+    #[test]
+    fn scene_only_derives_output_from_scene() {
+        assert_eq!(
+            parse_args(&args(&["eq"])),
+            Ok(("eq".to_string(), "eq.png".to_string()))
+        );
+    }
+
+    #[test]
+    fn scene_and_output_are_used_verbatim() {
+        assert_eq!(
+            parse_args(&args(&["menu", "/tmp/out/menu.png"])),
+            Ok(("menu".to_string(), "/tmp/out/menu.png".to_string()))
+        );
+    }
+
+    #[test]
+    fn extra_args_are_an_error_with_usage() {
+        let error = parse_args(&args(&["eq", "out.png", "extra"])).unwrap_err();
+        assert!(error.contains("usage: capture"), "{error}");
+    }
+
+    #[test]
+    fn empty_scene_or_output_is_an_error_not_a_default() {
+        assert!(parse_args(&args(&[""])).is_err());
+        assert!(parse_args(&args(&["eq", ""])).is_err());
+    }
 }
