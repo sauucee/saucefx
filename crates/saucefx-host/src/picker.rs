@@ -331,6 +331,9 @@ impl SaveTarget {
                 .persist_noclobber(&target)
                 .map_err(|e| fail(e.error))?;
         }
+        // The rename must be durable too: fsync the directory, matching
+        // saved_state.rs's pattern.
+        crate::saved_state::fsync_parent_dir(&target).map_err(fail)?;
         Ok(target)
     }
 }

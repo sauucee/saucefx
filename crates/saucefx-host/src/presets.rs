@@ -372,7 +372,12 @@ pub fn import_preset_files(
             staged.as_file().sync_all()?;
             loop {
                 match staged.persist_noclobber(&target) {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        // The rename must be durable too: fsync the
+                        // directory, matching saved_state.rs's pattern.
+                        crate::saved_state::fsync_parent_dir(&target)?;
+                        return Ok(());
+                    }
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         staged = error.file;
                         let next = name_with_suffix(&safe_name, &format!(" {n}"));
