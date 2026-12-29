@@ -322,7 +322,7 @@ float DfxDspPrivate::getEffectValue(DfxDsp::Effect effect)
 	return -1.0f;
 }
 
-void DfxDspPrivate::setEffectValueUnlocked(DfxDsp::Effect effect, float value)
+int DfxDspPrivate::setEffectValueUnlocked(DfxDsp::Effect effect, float value)
 {
 	const wchar_t *button;
 	const wchar_t *knob;
@@ -361,7 +361,7 @@ void DfxDspPrivate::setEffectValueUnlocked(DfxDsp::Effect effect, float value)
 		break;
 
 	default:
-		return;
+		return(NOT_OKAY);
 	}
 
 	// Stage both registry values together. Legacy dfxpSet* calls also write
@@ -370,12 +370,16 @@ void DfxDspPrivate::setEffectValueUnlocked(DfxDsp::Effect effect, float value)
 	auto *handle = (dfxpHdlType *)dfxp_handle_;
 	if (!handle || !(value >= 0 && value <= 10) ||
 	    qntRToICalc(handle->real_to_midi_qnt_hdl, value / 10.0f, &midi) != OKAY)
-		return;
+		return(NOT_OKAY);
 	section->value = value / 10.0f;
 	section->bypass = value == 0;
-	dfxp_SessionWriteIntegerValue(dfxp_handle_, button, section->bypass);
-	dfxp_SessionWriteIntegerValue(dfxp_handle_, knob, midi);
+	if (dfxp_SessionWriteIntegerValue(dfxp_handle_, button, section->bypass) != OKAY ||
+	    dfxp_SessionWriteIntegerValue(dfxp_handle_, knob, midi) != OKAY)
+		return(NOT_OKAY);
+	// Defer communication with the engine until the audio thread
+	// can apply the changes without blocking.
 	update_effects_.store(true, std::memory_order_release);
+	return(OKAY);
 }
 
 void DfxDspPrivate::setEffectValue(DfxDsp::Effect effect, float value)

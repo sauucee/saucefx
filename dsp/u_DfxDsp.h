@@ -155,11 +155,11 @@ private:
 	 * never take the lock themselves, so the real-time audio callback
 	 * can apply a whole preset without any nested acquisition. */
 	void powerOnUnlocked(bool on);
-	void setEffectValueUnlocked(DfxDsp::Effect effect, float value);
+	int setEffectValueUnlocked(DfxDsp::Effect effect, float value);
 	int getStateInfoFromValsUnlocked(PT_HANDLE *hp_vals, bool b_include_eq = true);
 	int applyPresetLocked(DfxPresetSnapshot *snapshot);
-	void setEqBandFrequencyUnlocked(int band_num, float freq);
-	void setEqBandBoostCutUnlocked(int band_num, float boost);
+	int setEqBandFrequencyUnlocked(int band_num, float freq);
+	int setEqBandBoostCutUnlocked(int band_num, float boost);
 
 	// DfxDspPrivate.cpp
 	int dfxpFreeAll();

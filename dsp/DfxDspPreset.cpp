@@ -161,18 +161,22 @@ int DfxDspPrivate::applyPresetLocked(DfxPresetSnapshot *snapshot)
 	/* Propagate the loaded state exactly like fxpw.cpp's push_preset()
 	 * does after loadPreset(): rescale each effect, then re-assert every
 	 * EQ band. The lock is already held, so these run through the
-	 * *_Unlocked bodies. */
+	 * *_Unlocked bodies. A failed propagation is reported, not hidden:
+	 * the snapshot's state was loaded, but the running engine was not
+	 * fully re-asserted. */
 	for (effect = 0; effect < DfxDsp::Effect::NumEffects; effect++)
 	{
 		value = getEffectValue(static_cast<DfxDsp::Effect>(effect));
-		setEffectValueUnlocked(static_cast<DfxDsp::Effect>(effect), value * 10);
+		if (setEffectValueUnlocked(static_cast<DfxDsp::Effect>(effect), value * 10) != OKAY)
+			return(-1);
 	}
 
 	num_eq_bands = getNumEqBands();
 	for (band = 0; band < num_eq_bands; band++)
 	{
-		setEqBandFrequencyUnlocked(band, getEqBandFrequency(band));
-		setEqBandBoostCutUnlocked(band, getEqBandBoostCut(band));
+		if (setEqBandFrequencyUnlocked(band, getEqBandFrequency(band)) != OKAY ||
+		    setEqBandBoostCutUnlocked(band, getEqBandBoostCut(band)) != OKAY)
+			return(-1);
 	}
 
 	return(OKAY);
