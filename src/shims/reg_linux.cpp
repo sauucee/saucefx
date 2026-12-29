@@ -9,6 +9,13 @@
  * Storage: $FXSOUND_REG_FILE, else $XDG_STATE_HOME, else $HOME in
  * ".local/state/saucefx/registry.txt". One "root\\key\t value" line per
  * entry, UTF-8 encoded. Survives restarts; behaves like HKCU.
+ *
+ * Trust boundary: FXSOUND_REG_FILE is a developer/test override only.
+ * The harness tests set it to arbitrary temporary paths, so it is
+ * intentionally NOT confined to install or state roots. It must only
+ * ever be set by the launcher or test harness to a path the caller
+ * controls; never trust it from untrusted input (it selects the file
+ * that holds every persisted setting).
  */
 
 #include "reg.h"

@@ -12,6 +12,11 @@ finish-args:
   - --socket=pulseaudio
   - --device=dri
   - --filesystem=xdg-run/pipewire-0
+  # Preset import/export: zenity (primary chooser) and the portal fallback
+  # both return plain paths/URIs, then the app opens the file directly, so
+  # Downloads needs read for import and write for export. Keep this grant
+  # only if the chooser stays path-based; a fd-returning portal flow could
+  # drop it.
   - --filesystem=xdg-download
   - --filesystem=xdg-config/autostart:create
 

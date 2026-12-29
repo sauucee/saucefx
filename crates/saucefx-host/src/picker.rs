@@ -9,13 +9,53 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// Keep only system library directories from the host's LD_LIBRARY_PATH.
+/// The AppImage wrapper forwards it so zenity uses host GTK libraries, but
+/// an attacker-controlled entry (e.g. a writable directory) would let a
+/// chosen shared object load into the dialog process, so non-system
+/// entries are dropped rather than forwarded verbatim. `..` and `.`
+/// components are lexical traversal and are rejected first, as
+/// confined_restart_path does, so `/usr/lib/../../tmp/evil` cannot pass
+/// the starts_with prefix test.
+fn sanitized_host_ld_library_path(host: &OsStr) -> Option<OsString> {
+    let bytes = host.as_bytes();
+    let mut kept: Vec<&[u8]> = Vec::new();
+    for entry in bytes.split(|&b| b == b':') {
+        if entry.is_empty() {
+            continue;
+        }
+        let path = Path::new(OsStr::from_bytes(entry));
+        if path.is_absolute()
+            && !path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+            && ["/usr/lib", "/usr/local/lib", "/lib", "/usr/lib64", "/lib64"]
+                .iter()
+                .any(|base| path.starts_with(base))
+        {
+            kept.push(entry);
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(OsString::from_vec(kept.join(&b':').to_vec()))
+    }
+}
+
 fn zenity() -> Command {
     let mut cmd = Command::new("zenity");
-    if let Some(host) = std::env::var_os("SAUCEFX_HOST_LD_LIBRARY_PATH") {
-        if host.is_empty() {
+    match std::env::var_os("SAUCEFX_HOST_LD_LIBRARY_PATH")
+        .and_then(|host| sanitized_host_ld_library_path(&host))
+    {
+        Some(safe) => {
+            cmd.env("LD_LIBRARY_PATH", safe);
+        }
+        None => {
             cmd.env_remove("LD_LIBRARY_PATH");
-        } else {
-            cmd.env("LD_LIBRARY_PATH", host);
         }
     }
     cmd
@@ -343,6 +383,46 @@ impl SaveTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn host_ld_library_path_keeps_only_system_dirs() {
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new(
+                "/usr/lib/x86_64-linux-gnu:/home/user/evil:/tmp/evil:lib"
+            )),
+            Some(OsString::from("/usr/lib/x86_64-linux-gnu"))
+        );
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new("/tmp/evil")),
+            None
+        );
+        assert_eq!(sanitized_host_ld_library_path(OsStr::new("")), None);
+    }
+
+    #[test]
+    fn host_ld_library_path_rejects_lexical_traversal_entries() {
+        // `/usr/lib/../../tmp/evil` lexically starts with /usr/lib but
+        // resolves outside the system roots; the dot components reject it.
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new("/usr/lib/../../tmp/evil")),
+            None
+        );
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new("/usr/lib/./evil")),
+            None
+        );
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new(
+                "/usr/lib/../../tmp/evil:/usr/lib/x86_64-linux-gnu"
+            )),
+            Some(OsString::from("/usr/lib/x86_64-linux-gnu"))
+        );
+        assert_eq!(
+            sanitized_host_ld_library_path(OsStr::new("/usr/lib/x86_64-linux-gnu")),
+            Some(OsString::from("/usr/lib/x86_64-linux-gnu"))
+        );
+    }
 
     fn run(cmd: &mut Command) -> std::io::Result<Option<Vec<u8>>> {
         super::run(cmd, &AtomicBool::new(false))
