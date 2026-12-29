@@ -195,12 +195,18 @@ fn write_regular(path: &Path, mut source: impl Read + Seek) -> io::Result<()> {
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     io::copy(&mut source, tmp.as_file_mut())?;
+    // Sync the staged bytes, then fsync the directory after the rename so
+    // the login entry and icon survive a power loss, matching the backup
+    // writer's pattern in saved_state.rs.
+    tmp.as_file().sync_all()?;
     let result = if regular_destination(path)?.is_some() {
         tmp.persist(path)
     } else {
         tmp.persist_noclobber(path)
     };
-    result.map(|_| ()).map_err(|e| e.error)
+    result.map(|_| ()).map_err(|e| e.error)?;
+    crate::saved_state::fsync_parent_dir(path)?;
+    Ok(())
 }
 
 fn save_icon(source: &Path, destination: &Path) -> io::Result<()> {
