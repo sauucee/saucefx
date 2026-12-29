@@ -575,7 +575,18 @@ mod tests {
             let data = valid_fac()
                 .replace("1: On/Off Flag", &format!("{flag}: On/Off Flag"))
                 .replace("0: Main 3", "127: Main 3");
-            assert!(validate_fac_structure(&data).is_ok());
+            // The boundary values must actually be present: a drifted
+            // replace target would leave `data` equal to the unmodified
+            // fixture and pass without exercising either boundary.
+            assert!(
+                data.contains(&format!("{flag}: On/Off Flag")),
+                "On/Off Flag boundary value {flag} is in the preset"
+            );
+            assert!(
+                data.contains("127: Main 3"),
+                "the maximum Main 3 value is in the preset"
+            );
+            assert_eq!(validate_fac_structure(&data), Ok(()));
         }
     }
 

@@ -613,7 +613,7 @@ mod tests {
     fn until(mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !ready() {
-            assert!(Instant::now() < deadline, "launcher did not respond");
+            assert_eq!(Instant::now() < deadline, true, "launcher did not respond");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -654,23 +654,23 @@ mod tests {
             until(|| first.consume_show());
             first.first_window_result(false);
             until(|| first.handoff_requested() || peer.is_finished());
-            assert!(first.handoff_requested(), "desktop missed the failed login");
-            assert!(!peer.is_finished());
-            assert!(start(desktop.as_deref()).is_none());
+            assert_eq!(first.handoff_requested(), true, "desktop missed the failed login");
+            assert_eq!(peer.is_finished(), false);
+            assert_eq!(start(desktop.as_deref()).is_none(), true);
             first.release();
             // A launch using the old environment must not win the unlock gap.
-            assert!(start(login.as_deref()).is_none());
+            assert_eq!(start(login.as_deref()).is_none(), true);
             let owner = peer.join().unwrap().unwrap().expect("desktop owns audio");
-            assert!(!owner.consume_show());
-            assert!(!owner.consume_quit());
+            assert_eq!(owner.consume_show(), false);
+            assert_eq!(owner.consume_quit(), false);
             for runtime in [login.as_deref(), desktop.as_deref(), None] {
-                assert!(start(runtime).is_none());
+                assert_eq!(start(runtime).is_none(), true);
                 assert!(
                     Instance::claim(&state, runtime, Request::Show, Duration::ZERO)
                         .unwrap()
                         .is_none()
                 );
-                assert!(owner.consume_show());
+                assert_eq!(owner.consume_show(), true);
             }
         }
     }
@@ -695,25 +695,25 @@ mod tests {
             until(|| first.handoff_requested());
             let duplicate = open(if cross_runtime_first { &login } else { &other });
             until(|| duplicate.is_finished());
-            assert!(duplicate.join().unwrap().unwrap().is_none());
-            assert!(!peer.is_finished());
+            assert_eq!(duplicate.join().unwrap().unwrap().is_none(), true);
+            assert_eq!(peer.is_finished(), false);
             first.release();
             let owner = peer
                 .join()
                 .unwrap()
                 .unwrap()
                 .expect("first reservation wins");
-            assert!(!show_request_file(&first.requests).exists());
-            assert!(!show_request_file(&state).exists());
+            assert_eq!(show_request_file(&first.requests).exists(), false);
+            assert_eq!(show_request_file(&state).exists(), false);
 
             // The retired handle may outlive another owner of its directory.
             drop(owner);
             let launch =
                 || Instance::claim(&state, Some(&login), Request::Show, Duration::ZERO).unwrap();
             let next = launch().unwrap();
-            assert!(launch().is_none());
+            assert_eq!(launch().is_none(), true);
             drop(first);
-            assert!(next.consume_show());
+            assert_eq!(next.consume_show(), true);
         }
     }
 
@@ -727,15 +727,15 @@ mod tests {
             |request| Instance::claim(&state, Some(&login), request, Duration::ZERO).unwrap();
         let first = launch(Request::Autostart).unwrap();
         first.first_window_result(false);
-        assert!(launch(Request::Show).is_none());
+        assert_eq!(launch(Request::Show).is_none(), true);
         let failed = Instance::open(&state, Some(&desktop), || {
             Err(io::Error::other("invalid display"))
         });
-        assert!(failed.is_err());
-        assert!(!first.handoff_requested());
-        assert!(show_request_file(&first.requests).exists());
+        assert_eq!(failed.is_err(), true);
+        assert_eq!(first.handoff_requested(), false);
+        assert_eq!(show_request_file(&first.requests).exists(), true);
         first.release();
-        assert!(show_request_file(&first.requests).exists());
+        assert_eq!(show_request_file(&first.requests).exists(), true);
     }
 
     #[test]
@@ -762,17 +762,17 @@ mod tests {
         let path = state.clone();
         let peer = std::thread::spawn(move || Instance::open(&path, Some(&desktop), || Ok(())));
         until(|| first.handoff_requested() || peer.is_finished());
-        assert!(first.handoff_requested());
-        assert!(start(Request::Quit).is_none());
+        assert_eq!(first.handoff_requested(), true);
+        assert_eq!(start(Request::Quit).is_none(), true);
         if consume {
-            assert!(first.consume_quit());
+            assert_eq!(first.consume_quit(), true);
             first.cancel_restart();
         }
         drop(first);
-        assert!(peer.join().unwrap().unwrap().is_none());
-        assert!(!quit_request_file(&state).exists());
-        assert!(!quit_request_file(&requests).exists());
-        assert!(start(Request::Autostart).is_some());
+        assert_eq!(peer.join().unwrap().unwrap().is_none(), true);
+        assert_eq!(quit_request_file(&state).exists(), false);
+        assert_eq!(quit_request_file(&requests).exists(), false);
+        assert_eq!(start(Request::Autostart).is_some(), true);
     }
 
     #[test]
@@ -785,11 +785,11 @@ mod tests {
         let peer = open_with_display(root, || panic!("healthy login owns the display"));
         until(|| first.consume_show());
         first.first_window_result(true);
-        assert!(peer.join().unwrap().unwrap().is_none());
+        assert_eq!(peer.join().unwrap().unwrap().is_none(), true);
         let peer = open_with_display(root, || panic!("already has a window"));
-        assert!(peer.join().unwrap().unwrap().is_none());
-        assert!(first.consume_show());
-        assert!(!first.handoff_requested());
+        assert_eq!(peer.join().unwrap().unwrap().is_none(), true);
+        assert_eq!(first.consume_show(), true);
+        assert_eq!(first.handoff_requested(), false);
     }
 
     #[test]
@@ -801,15 +801,15 @@ mod tests {
         let peer = open_with_display(root, || Err(io::Error::other("invalid display")));
         until(|| first.consume_show());
         first.first_window_result(false);
-        assert!(peer.join().unwrap().is_err());
-        assert!(!first.handoff_requested());
-        assert!(!show_request_file(&first.requests).exists());
-        assert!(launch(Request::Show).is_none());
-        assert!(!first.handoff_requested());
+        assert_eq!(peer.join().unwrap().is_err(), true);
+        assert_eq!(first.handoff_requested(), false);
+        assert_eq!(show_request_file(&first.requests).exists(), false);
+        assert_eq!(launch(Request::Show).is_none(), true);
+        assert_eq!(first.handoff_requested(), false);
         let peer = open_with_display(root, || Ok(()));
         until(|| first.handoff_requested());
-        assert!(launch(Request::Autostart).is_none());
-        assert!(launch(Request::Restart(None)).is_none());
+        assert_eq!(launch(Request::Autostart).is_none(), true);
+        assert_eq!(launch(Request::Restart(None)).is_none(), true);
         assert!(
             open_with_display(root, || panic!("reserved"))
                 .join()
@@ -819,9 +819,9 @@ mod tests {
         );
         first.release();
         let owner = peer.join().unwrap().unwrap().expect("new owner");
-        assert!(!owner.consume_show());
-        assert!(!owner.consume_quit());
-        assert!(!owner.handoff_requested());
+        assert_eq!(owner.consume_show(), false);
+        assert_eq!(owner.consume_quit(), false);
+        assert_eq!(owner.handoff_requested(), false);
         assert!(
             open_with_display(root, || panic!("stale failure"))
                 .join()
@@ -829,7 +829,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(owner.consume_show());
+        assert_eq!(owner.consume_show(), true);
     }
 
     #[test]
@@ -846,10 +846,10 @@ mod tests {
         // The login can already be asleep on its directory watch here.
         let show = show_request_file(&first.requests);
         until(|| show.is_file());
-        assert!(first.handoff_requested());
+        assert_eq!(first.handoff_requested(), true);
         first.release();
         let _owner = peer.join().unwrap().unwrap().expect("new owner");
-        assert!(!show.exists());
+        assert_eq!(show.exists(), false);
     }
 
     #[test]
@@ -868,19 +868,19 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(!first.handoff_requested());
+        assert_eq!(first.handoff_requested(), false);
         fs::remove_file(ready).unwrap();
-        assert!(update.join().unwrap().is_none());
+        assert_eq!(update.join().unwrap().is_none(), true);
         let peer = open_with_display(root, || Ok(()));
         until(|| first.handoff_requested());
-        assert!(launch(Request::Quit).is_none());
-        assert!(first.consume_quit());
+        assert_eq!(launch(Request::Quit).is_none(), true);
+        assert_eq!(first.consume_quit(), true);
         first.cancel_restart();
         first.release();
-        assert!(peer.join().unwrap().unwrap().is_none());
-        assert!(!show_request_file(&first.requests).exists());
-        assert!(!quit_request_file(&first.requests).exists());
-        assert!(launch(Request::Autostart).is_some());
+        assert_eq!(peer.join().unwrap().unwrap().is_none(), true);
+        assert_eq!(show_request_file(&first.requests).exists(), false);
+        assert_eq!(quit_request_file(&first.requests).exists(), false);
+        assert_eq!(launch(Request::Autostart).is_some(), true);
     }
 
     #[test]
@@ -898,14 +898,14 @@ mod tests {
             Ok(())
         });
         received.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(launch(Request::Quit).is_none());
-        assert!(first.consume_quit());
+        assert_eq!(launch(Request::Quit).is_none(), true);
+        assert_eq!(first.consume_quit(), true);
         first.cancel_restart();
         resume.send(()).unwrap();
-        assert!(peer.join().unwrap().unwrap().is_none());
-        assert!(!first.handoff_requested());
-        assert!(!show_request_file(&first.requests).exists());
-        assert!(!quit_request_file(&first.requests).exists());
+        assert_eq!(peer.join().unwrap().unwrap().is_none(), true);
+        assert_eq!(first.handoff_requested(), false);
+        assert_eq!(show_request_file(&first.requests).exists(), false);
+        assert_eq!(quit_request_file(&first.requests).exists(), false);
     }
 
     #[test]
@@ -918,8 +918,8 @@ mod tests {
         login.first_window_result(false);
         let peer = root.join("other");
         fs::create_dir_all(lock_file(&peer)).unwrap();
-        assert!(Instance::open(&peer, Some(root), || Ok(())).is_err());
-        assert!(!login.handoff_requested());
+        assert_eq!(Instance::open(&peer, Some(root), || Ok(())).is_err(), true);
+        assert_eq!(login.handoff_requested(), false);
     }
 
     #[test]
@@ -938,8 +938,8 @@ mod tests {
         until(|| login.handoff_requested());
         login.release();
         let owner = ready.join().unwrap().unwrap().expect("new owner");
-        assert!(!owner.consume_quit());
-        assert!(!owner.consume_show());
+        assert_eq!(owner.consume_quit(), false);
+        assert_eq!(owner.consume_show(), false);
     }
 
     #[test]
@@ -955,16 +955,16 @@ mod tests {
             .unwrap()
         };
         let first = launch("flatpak", Request::Autostart).unwrap();
-        assert!(launch("native", Request::Autostart).is_none());
-        assert!(!first.consume_show());
-        assert!(launch("native", Request::Show).is_none());
-        assert!(first.consume_show());
+        assert_eq!(launch("native", Request::Autostart).is_none(), true);
+        assert_eq!(first.consume_show(), false);
+        assert_eq!(launch("native", Request::Show).is_none(), true);
+        assert_eq!(first.consume_show(), true);
         first.release();
         let next = launch("native", Request::Show).unwrap();
-        assert!(launch("flatpak", Request::Quit).is_none());
-        assert!(!first.consume_quit());
-        assert!(next.consume_quit());
-        assert!(!next.consume_quit());
+        assert_eq!(launch("flatpak", Request::Quit).is_none(), true);
+        assert_eq!(first.consume_quit(), false);
+        assert_eq!(next.consume_quit(), true);
+        assert_eq!(next.consume_quit(), false);
     }
 
     #[test]
@@ -988,7 +988,7 @@ mod tests {
             replacement.is_none(),
             "Quit must win over a pending replacement"
         );
-        assert!(!quit_request_file(state).exists());
+        assert_eq!(quit_request_file(state).exists(), false);
     }
 
     fn waiting_replacement(
@@ -1027,19 +1027,19 @@ mod tests {
         let ready = state.join("mapped.ready");
         let child = waiting_replacement(state, &ready);
         let duplicate = state.join("duplicate.ready");
-        assert!(launch(Request::Restart(Some(&duplicate))).is_none());
-        assert!(!duplicate.exists());
+        assert_eq!(launch(Request::Restart(Some(&duplicate))).is_none(), true);
+        assert_eq!(duplicate.exists(), false);
         old.release();
-        assert!(launch(Request::Autostart).is_none());
-        assert!(launch(Request::Show).is_none());
+        assert_eq!(launch(Request::Autostart).is_none(), true);
+        assert_eq!(launch(Request::Show).is_none(), true);
         let new = child.join().unwrap().expect("reserved replacement");
         old.cancel_restart();
-        assert!(!old.consume_quit());
+        assert_eq!(old.consume_quit(), false);
         assert!(
             new.consume_quit(),
             "Quit on the retiring window must reach the new one"
         );
-        assert!(!new.consume_quit());
+        assert_eq!(new.consume_quit(), false);
     }
 
     #[test]
@@ -1056,9 +1056,9 @@ mod tests {
         old.release();
         let login = Instance::claim(state, None, Request::Autostart, Duration::ZERO).unwrap();
         drop(gate);
-        assert!(login.is_none(), "autostart displaced the replacement");
+        assert_eq!(login.is_none(), true, "autostart displaced the replacement");
         let owner = child.join().unwrap().expect("reserved replacement");
-        assert!(!owner.consume_show());
+        assert_eq!(owner.consume_show(), false);
     }
 
     #[test]
@@ -1077,8 +1077,8 @@ mod tests {
                 .is_none()
         );
         drop(gate);
-        assert!(child.join().unwrap().is_none(), "replacement missed Quit");
-        assert!(!quit_request_file(state).exists());
+        assert_eq!(child.join().unwrap().is_none(), true, "replacement missed Quit");
+        assert_eq!(quit_request_file(state).exists(), false);
     }
 
     #[test]
@@ -1096,12 +1096,12 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(old.consume_quit());
-            assert!(old.cancel_restart());
+            assert_eq!(old.consume_quit(), true);
+            assert_eq!(old.cancel_restart(), true);
             old.release();
-            assert!(child.join().unwrap().is_none(), "replacement missed Quit");
-            assert!(!quit_request_file(state).exists());
-            assert!(!quit_request_file(&old.requests).exists());
+            assert_eq!(child.join().unwrap().is_none(), true, "replacement missed Quit");
+            assert_eq!(quit_request_file(state).exists(), false);
+            assert_eq!(quit_request_file(&old.requests).exists(), false);
         }
     }
 
@@ -1120,9 +1120,9 @@ mod tests {
                 .is_none()
         );
         old.release();
-        assert!(child.join().unwrap().is_none(), "replacement missed Quit");
-        assert!(!quit_request_file(state).exists());
-        assert!(!quit_request_file(&old.requests).exists());
+        assert_eq!(child.join().unwrap().is_none(), true, "replacement missed Quit");
+        assert_eq!(quit_request_file(state).exists(), false);
+        assert_eq!(quit_request_file(&old.requests).exists(), false);
     }
 
     #[test]
@@ -1136,12 +1136,12 @@ mod tests {
         let child = waiting_replacement(state, &state.join("mapped.ready"));
         old.release();
         let new = child.join().unwrap().expect("reserved replacement");
-        assert!(old.cancel_restart());
+        assert_eq!(old.cancel_restart(), true);
         assert!(
             new.consume_quit(),
             "replacement missed retiring window Quit"
         );
-        assert!(!quit_request_file(&old.requests).exists());
+        assert_eq!(quit_request_file(&old.requests).exists(), false);
     }
 
     #[test]
@@ -1152,9 +1152,9 @@ mod tests {
             |request| Instance::claim(state, Some(state), request, Duration::ZERO).unwrap();
         let old = launch(Request::Show).unwrap();
         let child = waiting_replacement(state, &state.join("mapped.ready"));
-        assert!(launch(Request::Quit).is_none());
-        assert!(old.consume_quit());
-        assert!(old.cancel_restart());
+        assert_eq!(launch(Request::Quit).is_none(), true);
+        assert_eq!(old.consume_quit(), true);
+        assert_eq!(old.cancel_restart(), true);
         // Publishing the forwarded Quit wakes the old owner's directory
         // watch before the event loop has necessarily returned. It must
         // leave that marker for the reserved peer and keep the lock until
@@ -1163,14 +1163,14 @@ mod tests {
             !old.consume_quit(),
             "retiring owner stole the forwarded Quit"
         );
-        assert!(!old.cancel_restart());
-        assert!(quit_request_file(&old.requests).exists());
-        assert!(old.active());
-        assert!(!child.is_finished());
+        assert_eq!(old.cancel_restart(), false);
+        assert_eq!(quit_request_file(&old.requests).exists(), true);
+        assert_eq!(old.active(), true);
+        assert_eq!(child.is_finished(), false);
         old.release();
-        assert!(child.join().unwrap().is_none());
-        assert!(!quit_request_file(&old.requests).exists());
-        assert!(launch(Request::Show).is_some());
+        assert_eq!(child.join().unwrap().is_none(), true);
+        assert_eq!(quit_request_file(&old.requests).exists(), false);
+        assert_eq!(launch(Request::Show).is_some(), true);
     }
 
     #[test]
@@ -1184,7 +1184,7 @@ mod tests {
         let ready = ack.path().join("mapped.ready");
         let child = waiting_replacement(state, &ready);
         drop(ack);
-        assert!(child.join().unwrap().is_none());
+        assert_eq!(child.join().unwrap().is_none(), true);
         old.release();
         assert!(
             Instance::claim(
@@ -1217,20 +1217,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(!ready.exists());
+        assert_eq!(ready.exists(), false);
         old.cancel_restart();
-        assert!(!old.consume_quit());
+        assert_eq!(old.consume_quit(), false);
         let broken = state.join("broken");
         fs::create_dir_all(lock_file(&broken)).unwrap();
-        assert!(Instance::claim(&broken, Some(state), request, Duration::ZERO).is_err());
-        assert!(!ready.exists());
+        assert_eq!(Instance::claim(&broken, Some(state), request, Duration::ZERO).is_err(), true);
+        assert_eq!(ready.exists(), false);
     }
 
     #[test]
     fn delegates_to_an_older_instance_during_upgrade() {
         let tmp = tempfile::tempdir().unwrap();
         let old = open_lock(tmp.path()).unwrap();
-        assert!(acquire(&old, Duration::ZERO).unwrap());
+        assert_eq!(acquire(&old, Duration::ZERO).unwrap(), true);
         assert!(
             Instance::open(tmp.path(), Some(tmp.path()), || {
                 panic!("an older owner has not reported a display failure")
@@ -1238,13 +1238,13 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        assert!(show_request_file(tmp.path()).is_file());
+        assert_eq!(show_request_file(tmp.path()).is_file(), true);
         assert!(
             Instance::claim(tmp.path(), Some(tmp.path()), Request::Quit, Duration::ZERO)
                 .unwrap()
                 .is_none()
         );
-        assert!(consume_quit_request(tmp.path()));
+        assert_eq!(consume_quit_request(tmp.path()), true);
     }
 
     #[test]
@@ -1279,17 +1279,17 @@ mod tests {
             .unwrap()
             .unwrap();
         for _ in 0..2 {
-            assert!(!owner.consume_show());
-            assert!(!owner.consume_quit());
+            assert_eq!(owner.consume_show(), false);
+            assert_eq!(owner.consume_quit(), false);
             for dir in [state, owner.requests.as_path()] {
                 write_show_request(dir).unwrap();
                 write_quit_request(dir).unwrap();
             }
-            assert!(owner.consume_show());
-            assert!(owner.consume_quit());
+            assert_eq!(owner.consume_show(), true);
+            assert_eq!(owner.consume_quit(), true);
             for dir in [state, owner.requests.as_path()] {
-                assert!(!show_request_file(dir).exists());
-                assert!(!quit_request_file(dir).exists());
+                assert_eq!(show_request_file(dir).exists(), false);
+                assert_eq!(quit_request_file(dir).exists(), false);
             }
         }
     }
