@@ -133,13 +133,10 @@ int PT_DECLSPEC sosSetSectionUnityGain(PT_HANDLE *hp_sos, int i_section_num, int
                       &filt, SOS_GENERIC) != OKAY )
 		return(NOT_OKAY);
 
-	/* This is the single place the unity path clears the stored response
-	 * and the section-on flag. sosSetSection already records boost 0 and
-	 * section_on_flag = IS_FALSE, but write them explicitly here so a
-	 * sample-rate re-derivation (GraphicEqReCalcAllBandCoeffs) can never
+	/* sosSetSection already records boost 0 (sos_center_freq_response)
+	 * and section_on_flag = IS_FALSE from the filt above, so a
+	 * sample-rate re-derivation (GraphicEqReCalcAllBandCoeffs) cannot
 	 * resurrect a stale non-zero boost for a band that has gone unity. */
-	cast_handle->sos_center_freq_response[i_section_num] = (realtype)0.0;
-	cast_handle->sections[i_section_num].section_on_flag = IS_FALSE;
 
 	return(OKAY);
 }
