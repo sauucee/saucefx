@@ -2588,11 +2588,15 @@ fn eq_path(gains: &[f32; BAND_COUNT], width: f32) -> String {
 }
 
 /// Build the EQ trace as the source's cubic path in its 1000x200 virtual space.
+/// `_height` is unused on purpose: Slint's `fit: fill` stretches this fixed
+/// 1000x200 viewBox to the chart box, so the trace scales with the panel
+/// height without regenerating points (see equalizer.slint curve Paths).
 pub fn eq_curve_commands(gains: &[f32; BAND_COUNT], width: f32, _height: f32) -> String {
     eq_path(gains, width)
 }
 
-/// The same trace closed down to the plot bottom at both plot edges.
+/// The same trace closed down to the plot bottom at both plot edges. Shares
+/// `eq_curve_commands`' fixed-viewBox geometry, so `_height` is unused too.
 pub fn eq_curve_fill_commands(gains: &[f32; BAND_COUNT], width: f32, _height: f32) -> String {
     close_eq_path(eq_path(gains, width), width)
 }
