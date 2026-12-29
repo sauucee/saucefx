@@ -83,6 +83,31 @@ mod tests {
     }
 
     #[test]
+    fn relative_xdg_state_data_and_config_fall_back_to_home_defaults() {
+        // A relative XDG_*_HOME must never be honoured: the profile would
+        // land in the caller's working directory. Each variable maps to its
+        // own ~/.local/... (or ~/.config) fallback, as in main.rs.
+        let home = Path::new("/home/u");
+        for relative in ["relative", "../state", "state/saucefx"] {
+            assert_eq!(
+                app_dir(home, Some(relative.as_ref()), ".local/state"),
+                PathBuf::from("/home/u/.local/state/saucefx"),
+                "XDG_STATE_HOME={relative:?}"
+            );
+            assert_eq!(
+                app_dir(home, Some(relative.as_ref()), ".local/share"),
+                PathBuf::from("/home/u/.local/share/saucefx"),
+                "XDG_DATA_HOME={relative:?}"
+            );
+            assert_eq!(
+                config_dir(home, Some(relative.as_ref()), None, false),
+                PathBuf::from("/home/u/.config"),
+                "XDG_CONFIG_HOME={relative:?}"
+            );
+        }
+    }
+
+    #[test]
     fn flatpak_autostart_uses_the_host_config_path() {
         let home = Path::new("/home/u");
         let private = Some(OsStr::new("/private/config"));
