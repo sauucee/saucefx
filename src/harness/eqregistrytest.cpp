@@ -1818,6 +1818,150 @@ int main(int argc, char **argv)
 		}
 	}
 
+
+	/* RT non-hot deferred writes (the fixed-size queue the hot fast path
+	 * misses). The RT thread must defer instead of taking the store
+	 * lock, a full 8-slot queue must reject with NOT_OKAY rather than
+	 * block, and the drain must apply writes in arrival order so the
+	 * later value for a key wins. */
+	if (result == 0) {
+		const std::wstring prefix =
+			L"SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
+		auto fullKey = [&](const std::wstring &suffix) {
+			return prefix + suffix;
+		};
+		/* Run one registry write on a marked RT thread; returns the
+		 * regCreateKey_Wide result code. */
+		auto writeOnRtThread = [&](const std::wstring &key,
+					   const wchar_t *value) {
+			int rc = -1;
+			std::thread rt([&]() {
+				RtThreadMarker marker;
+				std::wstring copy = key;
+				rc = regCreateKey_Wide(REG_CURRENT_USER,
+						       copy.data(), value);
+			});
+			rt.join();
+			return rc;
+		};
+		auto storedValue = [&](const std::string &suffix) {
+			auto store = readRegistryStore(registry);
+			auto it = store.find(suffix);
+			return it == store.end() ? std::string() : it->second;
+		};
+		regShimFlush();
+		regShimResetRtLockCount();
+
+		/* (a) RT non-hot write, then flush: value persists, 0 locks. */
+		const std::wstring non_hot = fullKey(L"longest_buffer_msecs");
+		if (writeOnRtThread(non_hot, L"42") != 0 ||
+		    regShimRtLockCount() != 0) {
+			std::fprintf(stderr,
+				"FAIL rt non-hot write: rc or rt lock count "
+				"nonzero\n");
+			result = 1;
+		} else {
+			regShimFlush();
+			if (storedValue("longest_buffer_msecs") != "42") {
+				std::fprintf(stderr,
+					"FAIL rt non-hot write-then-flush: "
+					"stored='%s' expected '42'\n",
+					storedValue("longest_buffer_msecs")
+						.c_str());
+				result = 1;
+			} else {
+				std::printf("PASS rt non-hot write-then-flush "
+					    "persisted\n");
+			}
+		}
+
+		/* (b) Queue full: join the flusher so no background drain can
+		 * free a slot mid-burst, fill all 8 slots, and require the
+		 * 9th write to be rejected with NOT_OKAY. */
+		if (result == 0) {
+			regShimFlushAndJoin();
+			regShimResetRtLockCount();
+			int rcs[9];
+			std::thread rt([&]() {
+				RtThreadMarker marker;
+				for (int i = 0; i < 9; ++i) {
+					std::wstring key =
+						fullKey(L"NonHotFull" +
+							std::to_wstring(i));
+					rcs[i] = regCreateKey_Wide(
+						REG_CURRENT_USER, key.data(),
+						(L"v" + std::to_wstring(i))
+							.c_str());
+				}
+			});
+			rt.join();
+			bool full_ok = true;
+			for (int i = 0; i < 8; ++i)
+				full_ok = full_ok && rcs[i] == 0;
+			full_ok = full_ok && rcs[8] != 0 &&
+				  regShimRtLockCount() == 0;
+			if (!full_ok) {
+				std::fprintf(stderr,
+					"FAIL rt non-hot queue-full: "
+					"rcs=%d,%d,%d,%d,%d,%d,%d,%d,%d "
+					"rt_locks=%llu\n",
+					rcs[0], rcs[1], rcs[2], rcs[3],
+					rcs[4], rcs[5], rcs[6], rcs[7],
+					rcs[8], regShimRtLockCount());
+				result = 1;
+			} else {
+				regShimFlush();
+				bool persisted = true;
+				for (int i = 0; i < 8; ++i) {
+					if (storedValue("NonHotFull" +
+							std::to_string(i)) !=
+					    "v" + std::to_string(i))
+						persisted = false;
+				}
+				if (!persisted ||
+				    !storedValue("NonHotFull8").empty()) {
+					std::fprintf(stderr,
+						"FAIL rt non-hot queue-full "
+						"flush: persisted=%d "
+						"rejected_present=%d\n",
+						(int)persisted,
+						(int)!storedValue("NonHotFull8")
+						      .empty());
+					result = 1;
+				} else {
+					std::printf("PASS rt non-hot queue-full: "
+						    "9th write NOT_OKAY, "
+						    "8 queued persisted\n");
+				}
+			}
+		}
+
+		/* (c) Drain order: three writes to the same non-hot key from
+		 * the RT thread; the later value must win after flush, not
+		 * the first queued one. */
+		if (result == 0) {
+			regShimFlush();
+			regShimResetRtLockCount();
+			bool ok = writeOnRtThread(non_hot, L"111") == 0 &&
+				  writeOnRtThread(non_hot, L"222") == 0 &&
+				  writeOnRtThread(non_hot, L"333") == 0 &&
+				  regShimRtLockCount() == 0;
+			regShimFlush();
+			if (!ok ||
+			    storedValue("longest_buffer_msecs") != "333") {
+				std::fprintf(stderr,
+					"FAIL rt non-hot drain order: ok=%d "
+					"stored='%s' expected '333'\n",
+					(int)ok,
+					storedValue("longest_buffer_msecs")
+						.c_str());
+				result = 1;
+			} else {
+				std::printf("PASS rt non-hot drain order: "
+					    "later value '333' won\n");
+			}
+		}
+	}
 	{
 		unsigned long long rt_locks = regShimRtLockCount();
 		if (rt_locks != 0) {
