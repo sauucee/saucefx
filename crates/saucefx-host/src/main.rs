@@ -216,6 +216,39 @@ fn user_preset_dir() -> PathBuf {
     data_dir().join("presets")
 }
 
+/// Catalog index of the first-launch preset for a fresh install: the first
+/// scanned fixture whose display label matches `label` exactly (the label
+/// the preset menu shows), tried in order, then mapped to the catalog row
+/// via its .fac path. Falls back to `fallback_basenames` matched by filename
+/// when no label resolves, so a renamed or relocated library can never break
+/// the first launch. Returns None when nothing resolves, so the caller can
+/// fall back to loading whatever the catalog picked.
+fn find_first_launch_preset(
+    binding: &Rc<RefCell<UiBinding>>,
+    fixtures: &[saucefx_ui::binding::PresetFixture],
+    label: &str,
+    fallback_labels: &[&str],
+    fallback_basenames: &[&str],
+) -> Option<usize> {
+    let mut candidates: Vec<&str> = vec![label];
+    candidates.extend(fallback_labels);
+    for candidate in candidates {
+        if let Some(fixture) = fixtures.iter().find(|fixture| fixture.label == candidate) {
+            let index = binding.borrow().find_preset_by_path(&fixture.path);
+            if index.is_some() {
+                return index;
+            }
+        }
+    }
+    for basename in fallback_basenames {
+        let index = binding.borrow().find_preset_by_basename(basename);
+        if index.is_some() {
+            return index;
+        }
+    }
+    None
+}
+
 /// The Flatpak login entry lives in the host's XDG config directory.
 fn config_dir() -> PathBuf {
     paths::config_dir(
@@ -829,6 +862,12 @@ fn run_ui(
     let settings = loaded_settings.unwrap_or_default();
     let session = profile.session();
     let headless = window.is_none();
+    let fixtures = if headless {
+        let selected = session.as_ref().map(|s| Path::new(&s.preset_path));
+        presets::scan_for_login(&factory_dir, &user_preset_dir(), selected)
+    } else {
+        presets::scan(&factory_dir, &user_preset_dir())
+    };
 
     {
         let mut binding = binding.borrow_mut();
@@ -848,29 +887,26 @@ fn run_ui(
         }
         binding.set_autostart(settings.autostart);
         binding.set_first_listen_hinted(settings.first_listen_hinted);
-        let fixtures = if headless {
-            let selected = session.as_ref().map(|s| Path::new(&s.preset_path));
-            presets::scan_for_login(&factory_dir, &user_preset_dir(), selected)
-        } else {
-            presets::scan(&factory_dir, &user_preset_dir())
-        };
         // The scan keeps the factory flag per file; the catalog groups by it,
         // so user presets land under CUSTOM instead of FACTORY.
         // The output preference is independent of the menu. A login may
         // run headless for hours before it needs a device list.
-        binding.install_catalog(fixtures, Vec::new(), Vec::new(), 0);
+        binding.install_catalog(fixtures.clone(), Vec::new(), Vec::new(), 0);
     }
-    // First launch (no usable session): new users start on the Default
-    // preset like the reference, located by name — the scanned library's
-    // row order is not fixed, so the catalog's default row index is not
-    // reliably Default. Loading it here also keeps the engine from running
-    // preset-less until the user picks one.
+    // First launch (no usable session): new users start on the Music preset
+    // like the reference (App.tsx selects `music` as DEFAULT_PRESET). The
+    // factory library's file order is not fixed and the library can be
+    // relocated, so locate the preset by its display label — the same label
+    // the preset menu shows — rather than by a hardcoded filename. The
+    // Default preset stays as the fallback when no Music row exists, so a
+    // missing file can never break the first launch.
     if !session.is_some_and(|session| {
         fxpw::with_control_batch(|| binding.borrow_mut().restore_session(&session))
     }) {
         profile.reject_session();
-        let default = binding.borrow().find_preset_by_basename("Default.fac");
-        match default {
+        let first =
+            find_first_launch_preset(&binding, &fixtures, "Music", &["Default"], &["Default.fac"]);
+        match first {
             Some(index) => {
                 binding.borrow_mut().choose_preset(index);
             }
