@@ -43,6 +43,8 @@ jobs:
           sha256sum "$RUNNER_TEMP/control/src/build/bin/saucefxrt" src/build/bin/saucefxrt
       - name: Run headless EQ registry and RT preset regression
         run: make -C src -j2 test-eq-registry
+      - name: Run headless pwbridge behavioural tests
+        run: make -C src -j2 test-pwbridge
       - name: Run valsRead(.fac) hardening regression
         run: make -C src test-vals-read
       - name: Check DSP signals and audio callback latency
