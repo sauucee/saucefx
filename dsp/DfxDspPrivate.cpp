@@ -393,18 +393,22 @@ int DfxDspPrivate::setEffectValueUnlocked(DfxDsp::Effect effect, float value)
 		return(NOT_OKAY);
 	}
 
-	// Stage both registry values together. Legacy dfxpSet* calls also write
-	// directly into running effects, which is unsafe from the UI thread.
+	// Write both registry values first, then stage the in-memory section:
+	// if the second write fails, the section still matches what the audio
+	// thread last saw instead of holding half-staged values. Legacy dfxpSet*
+	// calls also write directly into running effects, unsafe from the UI
+	// thread.
 	int midi;
+	int bypass = value == 0;
 	auto *handle = (dfxpHdlType *)dfxp_handle_;
 	if (!handle || !(value >= 0 && value <= 10) ||
 	    qntRToICalc(handle->real_to_midi_qnt_hdl, value / 10.0f, &midi) != OKAY)
 		return(NOT_OKAY);
-	section->value = value / 10.0f;
-	section->bypass = value == 0;
-	if (dfxp_SessionWriteIntegerValue(dfxp_handle_, button, section->bypass) != OKAY ||
+	if (dfxp_SessionWriteIntegerValue(dfxp_handle_, button, bypass) != OKAY ||
 	    dfxp_SessionWriteIntegerValue(dfxp_handle_, knob, midi) != OKAY)
 		return(NOT_OKAY);
+	section->value = value / 10.0f;
+	section->bypass = bypass;
 	// Defer communication with the engine until the audio thread
 	// can apply the changes without blocking.
 	update_effects_.store(true, std::memory_order_release);
@@ -418,15 +422,15 @@ void DfxDspPrivate::setEffectValue(DfxDsp::Effect effect, float value)
 }
 
 /* Real-time-safe effect setter. Returns false and leaves the engine
- * untouched when eq_control_mutex_ is busy, so the caller can defer and
- * retry on the next audio buffer (the processTimer contract). */
+ * untouched when eq_control_mutex_ is busy OR the underlying registry
+ * write fails, so the caller can defer and retry on the next audio buffer
+ * (the processTimer contract). */
 bool DfxDspPrivate::trySetEffectValue(DfxDsp::Effect effect, float value)
 {
 	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
 	if (!lock.owns_lock())
 		return false;
-	setEffectValueUnlocked(effect, value);
-	return true;
+	return setEffectValueUnlocked(effect, value) == OKAY;
 }
 
 unsigned long DfxDspPrivate::getTotalAudioProcessedTime()
