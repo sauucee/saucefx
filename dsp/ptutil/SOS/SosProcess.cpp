@@ -49,7 +49,10 @@ namespace
             return x + difference;
         }
         const realtype y = first + s.b0 * x + (realtype)SOS_FLOAT_BIAS;
-        first = (x - y) * s.b1 + second;
+        /* DF-II transposed: s1 <- b1*x - a1*y + s2. Using b1 for both
+         * coefficients is only correct when a1 == b1 (peaking); shelf
+         * sections have a1 != b1. */
+        first = s.b1 * x - s.a1 * y + second;
         second = s.b2 * x - s.a2 * y;
         return y;
     }

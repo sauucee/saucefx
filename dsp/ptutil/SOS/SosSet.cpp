@@ -132,7 +132,12 @@ int PT_DECLSPEC sosSetSectionUnityGain(PT_HANDLE *hp_sos, int i_section_num, int
    if( sosSetSection(hp_sos, i_section_num, i_init_freq,
                       &filt, SOS_GENERIC) != OKAY )
 		return(NOT_OKAY);
-		
+
+	/* sosSetSection already records boost 0 (sos_center_freq_response)
+	 * and section_on_flag = IS_FALSE from the filt above, so a
+	 * sample-rate re-derivation (GraphicEqReCalcAllBandCoeffs) cannot
+	 * resurrect a stale non-zero boost for a band that has gone unity. */
+
 	return(OKAY);
 }
 
