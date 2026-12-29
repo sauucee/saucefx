@@ -53,7 +53,11 @@ impl Default for GuiSettings {
         Self {
             theme: ThemeMode::Dark,
             custom_accent: false,
-            accent: 0xffe6_3462,
+            // Rose — the same value as the binding's ACCENT_ROSE and the
+            // first shipped swatch. This default is a sentinel: the host
+            // only applies `accent` to the binding when custom_accent is
+            // set, so a fresh profile draws the swatch, not this hex.
+            accent: 0xfff2_486f,
             selected_accent: None,
             autostart: true,
             output_routed: false,

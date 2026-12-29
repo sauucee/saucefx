@@ -5,7 +5,7 @@ fn blank_input_yields_the_startup_defaults() {
     let expected = GuiSettings {
         theme: saucefx_core::settings::ThemeMode::Dark,
         custom_accent: false,
-        accent: 0xffe6_3462,
+        accent: 0xfff2_486f,
         // Start at login is ON by default (owner decision 2026-11-19);
         // the JUCE source defaulted it off.
         autostart: true,
@@ -96,7 +96,7 @@ fn invalid_values_fall_back_and_names_keep_their_identity() {
         !invalid.custom_accent,
         "a five-digit accent is ignored rather than reinterpreted"
     );
-    assert_eq!(invalid.accent, 0xffe6_3462);
+    assert_eq!(invalid.accent, 0xfff2_486f);
 
     let case_insensitive = saucefx_core::settings::parse_settings(
         "theme=LIGHT\nautostart=OFF\noutput=SAUCEFX\naccent=#Zz0011\n",
