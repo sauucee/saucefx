@@ -131,7 +131,12 @@ public:
 	void resetTotalAudioProcessedTime();
     void getSpectrumBandValues(float* rp_band_values, int i_array_size);
 
-	bool being_destroyed_ = false;
+	/* Written once by ~DfxDspPrivate() (release) and read on the audio
+	 * thread by DfxDsp::processAudio()/setSignalFormat() (acquire), so the
+	 * flag is never a data race and a true read synchronises-with the
+	 * teardown store. This orders visibility only; the caller must still
+	 * not run the audio callback concurrently with destruction. */
+	std::atomic<bool> being_destroyed_{false};
 private:
 	friend class DfxDsp;
 	std::atomic<bool> reset_history_{false};

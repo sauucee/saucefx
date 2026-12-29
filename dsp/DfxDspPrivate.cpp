@@ -130,7 +130,7 @@ DfxDspPrivate::DfxDspPrivate()
 DfxDspPrivate::~DfxDspPrivate()
 {
 	// So the thread/timer will not attempt to use this object while it's being destroyed.
-	being_destroyed_ = true;
+	being_destroyed_.store(true, std::memory_order_release);
 	
 	// Free the prelst
 	if (preset_list_handle_ != NULL)
