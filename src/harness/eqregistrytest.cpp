@@ -25,9 +25,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -1284,6 +1287,318 @@ bool runShimChecks(const fs::path &registry)
 	return ok;
 }
 
+/* Concurrency stress for the 7064796 registry split (lock-free hot-key
+ * mirror, deferred flusher, StoreLock fall-through). Writer threads mark
+ * themselves RT so canonical hot-key writes take the deferred mirror path
+ * and non-hot writes take the locked fall-through; reader threads on a
+ * separate pool read the mirror. Every written value carries its writer
+ * id, a sequence and a checksum digit, so a half-updated (torn) row --
+ * e.g. a sequence from one write paired with a checksum from another --
+ * is detectable on read. Writers 0 and 1 additionally contend on the SAME
+ * hot keys (byFidelity and EQ\Band1) with distinguishable per-writer
+ * encodings, exercising same-slot mirror contention that the distinct-key
+ * writes never reach. A hang is bounded by the runStoreCase alarm; after
+ * the writers stop, regShimFlush() must leave the file holding exactly
+ * the last value written to each key. */
+bool runRegistryConcurrencyStress(const fs::path &dir)
+{
+	const std::wstring prefix = L"SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
+	const std::array<const wchar_t *, 4> int_suffixes = {
+		L"byFidelity", L"byAmbience", L"bySurround", L"byBassBoost"};
+	return runStoreCase(dir, "concurrency-stress", [&](const fs::path &file) {
+		regShimPrimeHotMirror();
+		regShimResetRtLockCount();
+		constexpr int kWriters = 4;
+		constexpr int kIters = 200;
+		std::atomic<bool> writers_done{false};
+		std::atomic<unsigned long> violations{0};
+		std::atomic<unsigned long> write_failures{0};
+		std::array<std::atomic<long long>, kWriters> last_int{};
+		std::array<std::atomic<long long>, kWriters> last_band{};
+		for (auto &v : last_int)
+			v.store(-1);
+		for (auto &v : last_band)
+			v.store(-1);
+		/* Same-key contention: writers 0 and 1 both write the shared hot
+		 * keys byFidelity and EQ\Band1, so track the last value written to
+		 * each shared key per writer. Record values only after writes complete
+		 * to avoid the race where a writer's last write lands after another's. */
+		std::atomic<long long> last_shared_int[2] = {{-1, -1}};
+		std::atomic<long long> last_shared_band[2] = {{-1, -1}};
+		std::mutex nonhot_mtx;
+		std::set<std::string> nonhot_seen;
+
+		auto band_value = [](long long hundredths) {
+			return std::to_string(hundredths / 100) + "." +
+			       (hundredths % 100 < 10 ? "0" : "") +
+			       std::to_string(hundredths % 100);
+		};
+		auto wide_of = [](const std::string &s) {
+			return std::wstring(s.begin(), s.end());
+		};
+
+		auto writer = [&](int w) {
+			for (int seq = 1; seq <= kIters; ++seq) {
+				/* owner | sequence | checksum(seq % 89) */
+				const long long enc =
+					static_cast<long long>(w) * 1000000 + seq * 100 + (seq % 89);
+				last_int[w].store(enc);
+				{
+					RtThreadMarker marker;
+					if (!writeKey(prefix + int_suffixes[w],
+						      std::to_wstring(enc)))
+						++write_failures;
+				}
+				/* Same-key contention: writers 0 and 1 both write
+				 * the shared hot key byFidelity with their own
+				 * owner-distinguishable encoding, so two threads
+				 * race on the same mirror slot. */
+				if (w < 2) {
+					const long long shared_enc =
+						10000000 + w * 1000000 +
+						seq * 100 + (seq % 89);
+					{
+						RtThreadMarker marker;
+						if (!writeKey(prefix + L"byFidelity",
+						      std::to_wstring(shared_enc)))
+							++write_failures;
+					}
+					last_shared_int[w].store(shared_enc);
+				}
+				/* sequence | checksum(seq % 97) in hundredths */
+				const long long hundredths = seq * 100 + (seq % 97);
+				last_band[w].store(hundredths);
+				{
+					RtThreadMarker marker;
+					if (!writeKey(prefix + L"EQ\\Band" +
+							      std::to_wstring(w + 1),
+						      wide_of(band_value(hundredths))))
+						++write_failures;
+				}
+				/* Same-key contention: writers 0 and 1 both
+				 * write the shared hot key EQ\Band1 with
+				 * owner-distinguishable hundredths. */
+				if (w < 2) {
+					const long long shared_hundredths =
+						1000000 + w * 1000000 +
+						seq * 100 + (seq % 97);
+					{
+						RtThreadMarker marker;
+						if (!writeKey(prefix + L"EQ\\Band1",
+						      wide_of(band_value(shared_hundredths))))
+							++write_failures;
+					}
+					last_shared_band[w].store(shared_hundredths);
+				}
+				/* Non-hot key: no mirror slot, so this takes the
+				 * synchronous StoreLock fall-through. Record the
+				 * value before writing so a reader can never see
+				 * a value the set does not know about. */
+				const std::string nonhot = std::to_string(w) + "-" +
+				                           std::to_string(seq);
+				{
+					std::lock_guard<std::mutex> lk(nonhot_mtx);
+					nonhot_seen.insert(nonhot);
+				}
+				if (!writeKey(prefix + L"stressNonHot", wide_of(nonhot)))
+					++write_failures;
+			}
+		};
+
+		auto read_raw = [](const std::wstring &key, int *exists,
+				   wchar_t *buf, unsigned long len) {
+			return regReadKey_Wide(REG_CURRENT_USER, const_cast<wchar_t *>(key.c_str()),
+					       exists, buf, len);
+		};
+
+		auto rt_reader = [&]() {
+			RtThreadMarker marker;
+			wchar_t buf[64];
+			while (!writers_done.load(std::memory_order_acquire)) {
+				for (int w = 0; w < kWriters; ++w) {
+					int exists = 0;
+					if (read_raw(prefix + int_suffixes[w], &exists, buf,
+						     sizeof(buf) / sizeof(buf[0])) != 0) {
+						++violations;
+					} else if (exists) {
+						const long long enc = std::wcstoll(buf, nullptr, 10);
+						const long long seq = (enc % 1000000) / 100;
+						if (enc / 1000000 != w || seq < 1 || seq > kIters ||
+						    enc % 100 != seq % 89)
+							++violations;
+					}
+					/* Absent is legitimate before the first write. */
+					exists = 0;
+					if (read_raw(prefix + L"EQ\\Band" + std::to_wstring(w + 1),
+						     &exists, buf,
+						     sizeof(buf) / sizeof(buf[0])) != 0) {
+						++violations;
+					} else if (exists) {
+						const long long hundredths =
+							std::llround(std::wcstod(buf, nullptr) * 100.0);
+						const long long seq = hundredths / 100;
+						if (seq < 1 || seq > kIters ||
+						    hundredths % 100 != seq % 97)
+							++violations;
+					}
+				}
+				/* Same-key contention reads: byFidelity and
+				 * EQ\Band1 are written by writers 0 and 1 with
+				 * owner-distinguishable encodings, so a torn or
+				 * mixed read (an owner digit from one writer
+				 * paired with the other's sequence/checksum)
+				 * fails the owner-range or checksum test. */
+				{
+					int exists = 0;
+					if (read_raw(prefix + L"byFidelity", &exists, buf,
+						     sizeof(buf) / sizeof(buf[0])) != 0) {
+						++violations;
+					} else if (exists) {
+						const long long enc = std::wcstoll(buf, nullptr, 10);
+						const long long owner = (enc - 10000000) / 1000000;
+						const long long seq = (enc % 1000000) / 100;
+						if (owner < 0 || owner > 1 ||
+						    seq < 1 || seq > kIters ||
+						    enc % 100 != seq % 89)
+							++violations;
+					}
+					exists = 0;
+					if (read_raw(prefix + L"EQ\\Band1", &exists, buf,
+						     sizeof(buf) / sizeof(buf[0])) != 0) {
+						++violations;
+					} else if (exists) {
+						const long long hundredths =
+							std::llround(std::wcstod(buf, nullptr) * 100.0);
+						const long long owner = (hundredths - 1000000) / 1000000;
+						const long long seq = (hundredths % 1000000) / 100;
+						if (owner < 0 || owner > 1 ||
+						    seq < 1 || seq > kIters ||
+						    hundredths % 100 != seq % 97)
+							++violations;
+					}
+				}
+			}
+		};
+
+		auto nonhot_reader = [&]() {
+			wchar_t buf[64];
+			while (!writers_done.load(std::memory_order_acquire)) {
+				int exists = 0;
+				if (read_raw(prefix + L"stressNonHot", &exists, buf,
+					     sizeof(buf) / sizeof(buf[0])) != 0)
+					++violations;
+				if (exists) {
+					const std::string seen(buf, buf + std::wcslen(buf));
+					std::lock_guard<std::mutex> lk(nonhot_mtx);
+					if (!nonhot_seen.count(seen))
+						++violations;
+				}
+			}
+		};
+
+		const auto started = std::chrono::steady_clock::now();
+		std::vector<std::thread> readers;
+		for (int i = 0; i < 3; ++i)
+			readers.emplace_back(rt_reader);
+		readers.emplace_back(nonhot_reader);
+		std::vector<std::thread> writers;
+		for (int w = 0; w < kWriters; ++w)
+			writers.emplace_back(writer, w);
+		for (auto &t : writers)
+			t.join();
+		writers_done.store(true, std::memory_order_release);
+		for (auto &t : readers)
+			t.join();
+		const auto elapsed = std::chrono::steady_clock::now() - started;
+		if (write_failures.load() != 0 || violations.load() != 0 ||
+		    elapsed > 8s) {
+			std::fprintf(stderr,
+				     "FAIL concurrency-stress: write_failures=%lu "
+				     "violations=%lu elapsed=%lld ms\n",
+				     write_failures.load(), violations.load(),
+				     static_cast<long long>(
+					     std::chrono::duration_cast<std::chrono::milliseconds>(
+						     elapsed)
+					     .count()));
+			return false;
+		}
+
+		/* The deferred mirror writes must all land once the flusher
+		 * drains, and the RT threads must never have taken StoreLock.
+		 * byFidelity and EQ\Band1 are shared by writers 0 and 1, so the
+		 * file holds whichever of the two wrote last: accept either
+		 * writer's last value, but only for writer 0, whose own keys
+		 * are exactly those shared keys. Writers >= 1 own distinct
+		 * keys (byAmbience.., EQ\Band2..) and must match their exact
+		 * last write. Per-writer last values are recorded only after
+		 * writes complete to avoid the race. */
+		regShimFlush();
+		const auto store = readRegistryStore(file);
+		for (int w = 0; w < kWriters; ++w) {
+			const bool shared_owner = (w == 0);
+			const std::string got_int =
+				store.at(asciiFromWide(std::wstring(int_suffixes[w])));
+			const std::string got_band =
+				store.at("EQ\\Band" + std::to_string(w + 1));
+			if (shared_owner) {
+				/* Accept if the file matches either writer's last value. */
+				const std::string int0 = std::to_string(last_shared_int[0].load());
+				const std::string int1 = std::to_string(last_shared_int[1].load());
+				const std::string band0 = band_value(last_shared_band[0].load());
+				const std::string band1 = band_value(last_shared_band[1].load());
+				if (got_int != int0 && got_int != int1) {
+					std::fprintf(stderr,
+						     "FAIL concurrency-stress: final file value "
+						     "for shared int key does not match either "
+						     "writer's last write\n");
+					return false;
+				}
+				if (got_band != band0 && got_band != band1) {
+					std::fprintf(stderr,
+						     "FAIL concurrency-stress: final file value "
+						     "for shared band key does not match either "
+						     "writer's last write\n");
+					return false;
+				}
+			} else {
+				const std::string expect_int = std::to_string(last_int[w].load());
+				const std::string expect_band = band_value(last_band[w].load());
+				if (got_int != expect_int || got_band != expect_band) {
+					std::fprintf(stderr,
+						     "FAIL concurrency-stress: final file value "
+						     "for writer %d does not match its last write\n",
+						     w);
+					return false;
+				}
+			}
+		}
+		{
+			std::lock_guard<std::mutex> lk(nonhot_mtx);
+			if (!nonhot_seen.count(store.at("stressNonHot"))) {
+				std::fprintf(stderr,
+					     "FAIL concurrency-stress: final non-hot "
+					     "value was never written\n");
+				return false;
+			}
+		}
+		if (regShimRtLockCount() != 0) {
+			std::fprintf(stderr,
+				     "FAIL concurrency-stress: RT thread took StoreLock "
+				     "%llu times\n",
+				     regShimRtLockCount());
+			return false;
+		}
+		std::printf("PASS registry concurrency-stress: %d writers x %d iters, "
+			    "%lld ms\n",
+			    kWriters, kIters,
+			    static_cast<long long>(
+				    std::chrono::duration_cast<std::chrono::milliseconds>(
+					    elapsed)
+				    .count()));
+		return true;
+	});
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1307,7 +1622,8 @@ int main(int argc, char **argv)
 	}
 
 	int result = 0;
-	if (!runStoreFailureChecks(work_dir) || !runShimChecks(registry)) {
+	if (!runStoreFailureChecks(work_dir) || !runShimChecks(registry) ||
+	    !runRegistryConcurrencyStress(work_dir)) {
 		fs::remove_all(work_dir);
 		return 1;
 	}
