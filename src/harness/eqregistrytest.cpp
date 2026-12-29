@@ -1526,13 +1526,16 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 		/* The deferred mirror writes must all land once the flusher
 		 * drains, and the RT threads must never have taken StoreLock.
 		 * byFidelity and EQ\Band1 are shared by writers 0 and 1, so the
-		 * file holds whichever of the two wrote last. Accept either writer's
-		 * last value for those keys; per-writer last values are recorded only
-		 * after writes complete to avoid the race. */
+		 * file holds whichever of the two wrote last: accept either
+		 * writer's last value, but only for writer 0, whose own keys
+		 * are exactly those shared keys. Writers >= 1 own distinct
+		 * keys (byAmbience.., EQ\Band2..) and must match their exact
+		 * last write. Per-writer last values are recorded only after
+		 * writes complete to avoid the race. */
 		regShimFlush();
 		const auto store = readRegistryStore(file);
 		for (int w = 0; w < kWriters; ++w) {
-			const bool shared_owner = w < 2;
+			const bool shared_owner = (w == 0);
 			const std::string got_int =
 				store.at(asciiFromWide(std::wstring(int_suffixes[w])));
 			const std::string got_band =
