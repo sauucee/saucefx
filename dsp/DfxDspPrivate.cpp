@@ -172,28 +172,57 @@ void DfxDspPrivate::processTimer()
 	    !update_effects_.load(std::memory_order_acquire))
 		return;
 
+	// A persistently failing step (corrupt engine state, dead registry
+	// mirror) would otherwise be retried on every audio buffer. The
+	// try-lock only bounds contention, not persistent failure. Back off
+	// exponentially -- 1, 2, 4, ... up to 64 buffers -- and reset on any
+	// pass that clears its flags. Still a skip, never a wait: a pending
+	// request waits at most the capped window, never loses its flag.
+	if (timer_defer_ > 0) {
+		--timer_defer_;
+		return;
+	}
+
 	// Never wait for UI controls, and never switch to dry audio on contention.
 	// The live filters and effect parameters are owned by this thread only.
 	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
 	if (!lock.owns_lock())
 		return;
 	auto *handle = (dfxpHdlType *)dfxp_handle_;
-	if (update_from_registry_.load(std::memory_order_relaxed) && eqUpdateFromRegistry() == OKAY) {
-		refresh_audio_eq_ = true;
-		update_from_registry_.store(false, std::memory_order_release);
-	}
-	if (refresh_audio_eq_ &&
-	    GraphicEqCopySettings(handle->eq.graphicEq_hdl, handle->eq.audio_eq, handle->sampling_freq) == OKAY)
-		refresh_audio_eq_ = false;
-	if (update_effects_.load(std::memory_order_relaxed) &&
-	    dfxpCommunicateAllNonFixed(dfxp_handle_, IS_FALSE) == OKAY) {
-		// A callback may have consumed the graph reset while the controller
-		// was still busy. Flush once more when the power edit takes effect.
-		if (reset_on_power_change_) {
-			resetAudioHistory();
-			reset_on_power_change_ = false;
+	bool failed = false;
+	if (update_from_registry_.load(std::memory_order_relaxed)) {
+		if (eqUpdateFromRegistry() == OKAY) {
+			refresh_audio_eq_ = true;
+			update_from_registry_.store(false, std::memory_order_release);
+		} else {
+			failed = true;
 		}
-		update_effects_.store(false, std::memory_order_release);
+	}
+	if (refresh_audio_eq_) {
+		if (GraphicEqCopySettings(handle->eq.graphicEq_hdl, handle->eq.audio_eq, handle->sampling_freq) == OKAY)
+			refresh_audio_eq_ = false;
+		else
+			failed = true;
+	}
+	if (update_effects_.load(std::memory_order_relaxed)) {
+		if (dfxpCommunicateAllNonFixed(dfxp_handle_, IS_FALSE) == OKAY) {
+			// A callback may have consumed the graph reset while the controller
+			// was still busy. Flush once more when the power edit takes effect.
+			if (reset_on_power_change_) {
+				resetAudioHistory();
+				reset_on_power_change_ = false;
+			}
+			update_effects_.store(false, std::memory_order_release);
+		} else {
+			failed = true;
+		}
+	}
+	if (failed) {
+		if (timer_fail_streak_ < 7)
+			++timer_fail_streak_;
+		timer_defer_ = 1 << (timer_fail_streak_ - 1); // 1, 2, 4, ..., 64 buffers
+	} else {
+		timer_fail_streak_ = 0;
 	}
 }
 

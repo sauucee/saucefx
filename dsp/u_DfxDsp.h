@@ -143,6 +143,8 @@ private:
 	std::atomic<bool> reset_history_{false};
 	int skipped_frames_ = 0; // owned by the audio thread
 	bool refresh_audio_eq_ = true; // owned by the audio thread
+	int timer_fail_streak_ = 0; // owned by the audio thread
+	int timer_defer_ = 0; // owned by the audio thread: buffers to skip retries
 	void processTimer();
 	int eqUpdateFromRegistry();
 	int getStateInfoFromVals(PT_HANDLE *hp_vals, bool b_include_eq = true);
