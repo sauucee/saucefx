@@ -97,7 +97,14 @@ fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(|| {
+            // HOME is unset (service units, stripped sandboxes): fall back to
+            // a per-user directory under /tmp so two local users never share
+            // one state path by accident. The sticky bit on /tmp keeps other
+            // users from removing it; a determined pre-creator who knows the
+            // uid is out of scope for this fallback.
+            PathBuf::from(format!("/tmp/saucefx-{}", unsafe { libc::getuid() }))
+        })
 }
 
 fn state_dir() -> PathBuf {
@@ -207,9 +214,13 @@ fn save_state(
     let gui = GuiSettings {
         theme: binding.theme(),
         custom_accent: binding.custom_accent(),
-        accent: binding.display_accent(),
-        // The swatch belongs to the default accent: in custom mode the hex
-        // is the whole story and the key is left out (settings.rs).
+        // Persist the model's raw hex, never the drawn fallback: in custom
+        // mode the hex is the whole story (settings.rs), and writing
+        // display_accent() here would silently replace an unset or invalid
+        // custom colour with the swatch colour the UI happens to draw.
+        accent: binding.accent(),
+        // The swatch belongs to the default accent: in custom mode the key
+        // is left out entirely (settings.rs).
         selected_accent: if binding.custom_accent() {
             None
         } else {

@@ -401,8 +401,12 @@ impl FxpwEngine {
             return Vec::new();
         }
         let capacity = unsafe { fxpw_get_outputs(self.handle, std::ptr::null_mut(), 0) };
+        // The count crosses the C boundary; clamp it so a corrupt or
+        // pathological snapshot cannot drive an unbounded allocation. A real
+        // system exposes at most a few dozen ports.
+        const MAX_OUTPUTS: usize = 512;
         let mut buffer: Vec<FxpwOutputRaw> = Vec::new();
-        buffer.resize_with(capacity, || unsafe { std::mem::zeroed() });
+        buffer.resize_with(capacity.min(MAX_OUTPUTS), || unsafe { std::mem::zeroed() });
         let count = unsafe { fxpw_get_outputs(self.handle, buffer.as_mut_ptr(), buffer.len()) };
         buffer
             .into_iter()
