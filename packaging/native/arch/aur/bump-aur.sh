@@ -47,6 +47,7 @@ SHA256=$(sha256sum "$TARBALL" | awk '{print $1}')
 sed -i -e "s/^pkgver=.*/pkgver=$PKGVER/" \
        -e "s/^pkgrel=.*/pkgrel=1/" \
        -e "s/^sha256sums=.*/sha256sums=('$SHA256')/" \
+       -e "s|^source=.*|source=(\"https://github.com/sauucee/saucefx/archive/refs/tags/v$VERSION.tar.gz\")|" \
        -e "s/^# Source build of the native Rust\/Slint UI, pinned to the v[^ ]* release/# Source build of the native Rust\/Slint UI, pinned to the v$VERSION release/" \
     "$SCRIPT_DIR/PKGBUILD"
 sed -i -e "s/^\tpkgver = .*/\tpkgver = $PKGVER/" \
