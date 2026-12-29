@@ -1119,9 +1119,14 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 
 	/* RT confinement for non-hot keys: once the mirror is primed, the
 	 * audio thread never takes StoreLock for a key outside the hot
-	 * table. Such reads report absent and session readers fall back to
-	 * their defaults. Non-canonical hot values keep the locked exact-
-	 * string fallback below. */
+	 * table. Such reads return OKAY with the value marked absent
+	 * WITHOUT looking the key up, so an absent return does not mean
+	 * "key never set" — it means "not mirrored for the RT path".
+	 * Session readers that miss fall back to their defaults, as they
+	 * did when the key was absent. (The only RT-reachable non-hot
+	 * key, byBand gains, is statically dead, so this path is a
+	 * safety net, not a data source.) Non-canonical hot values keep
+	 * the locked exact-string fallback below. */
 	if (g_rt_thread && idx < 0 &&
 	    g_mirror_primed.load(std::memory_order_acquire))
 		return OKAY;
