@@ -695,14 +695,106 @@ void deferHotWrite(int idx, int64_t raw)
 	g_flush_signal.post();
 }
 
+/* Generic RT deferral for writes that miss the hot fast path: non-hot keys
+ * (e.g. longest_buffer_msecs) and non-canonical hot values. The audio thread
+ * must never take StoreLock or touch the file, so the entry is copied into a
+ * fixed-size slot and the flusher applies it off the RT thread. Slots are
+ * claimed with a CAS from EMPTY to FILLING, so producers never race the
+ * consumer, which only retires READY slots. A full queue or an oversized
+ * key/value reports NOT_OKAY instead of blocking.
+ *
+ * Slot index is not arrival order: a stale entry can sit in a high slot
+ * (e.g. a previous drain failed or was deferred) while a newer write takes
+ * a low slot. Each claim therefore takes the next value from the global
+ * sequence counter, and the drain applies READY slots lowest-sequence-first
+ * so the last write to a key always wins. */
+struct DeferredRawWrite {
+	std::atomic<int> state{0}; /* 0 empty, 1 filling, 2 ready */
+	uint64_t seq = 0; /* arrival order; written before the READY release store */
+	int root = 0;
+	wchar_t key[256] = {};
+	wchar_t value[64] = {};
+};
+DeferredRawWrite g_deferred_raw[8];
+std::atomic<uint64_t> g_deferred_seq{0};
+
+bool anyDeferredDirty()
+{
+	for (const auto &slot : g_deferred_raw)
+		if (slot.state.load(std::memory_order_acquire) == 2)
+			return true;
+	return false;
+}
+
+/* Test-only publish hold: when armed, deferRawWrite parks between the
+ * FILLING claim and the READY publish so a test can observe a slot held
+ * in FILLING while a drain retires lower slots. Inert (one atomic load)
+ * unless a test arms it via regShimTestSetDeferHold; never armed in
+ * production, so production behaviour is unchanged. */
+std::atomic<bool> g_test_defer_hold{false};
+std::atomic<int> g_test_defer_held{0};
+std::mutex g_test_defer_mtx;
+std::condition_variable g_test_defer_cv;
+
+void deferPublishHold()
+{
+	if (!g_test_defer_hold.load(std::memory_order_acquire))
+		return;
+	g_test_defer_held.fetch_add(1, std::memory_order_acq_rel);
+	std::unique_lock<std::mutex> lk(g_test_defer_mtx);
+	g_test_defer_cv.wait(lk, [] {
+		return !g_test_defer_hold.load(std::memory_order_acquire);
+	});
+	g_test_defer_held.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool deferRawWrite(int root, const wchar_t *key, const wchar_t *value)
+{
+	if (key == NULL || value == NULL ||
+	    wcsnlen(key, sizeof(g_deferred_raw[0].key) / sizeof(wchar_t)) ==
+		    sizeof(g_deferred_raw[0].key) / sizeof(wchar_t) ||
+	    wcsnlen(value, sizeof(g_deferred_raw[0].value) / sizeof(wchar_t)) ==
+		    sizeof(g_deferred_raw[0].value) / sizeof(wchar_t))
+		return false;
+	/* Mirror upsertOne's row-safety checks so a deferred entry can never
+	 * corrupt the text store when the flusher applies it. */
+	for (const wchar_t *p = key; *p; ++p)
+		if (*p == L'\n' || *p == L'	')
+			return false;
+	for (const wchar_t *p = value; *p; ++p)
+		if (*p == L'\n')
+			return false;
+	for (auto &slot : g_deferred_raw) {
+		int expected = 0;
+		if (!slot.state.compare_exchange_strong(expected, 1,
+						std::memory_order_acq_rel))
+			continue;
+		/* Stamp arrival order at claim time, before the fill: a claim
+		 * that loses the race to publish READY still keeps its place
+		 * behind earlier claims. */
+		slot.seq = g_deferred_seq.fetch_add(1, std::memory_order_acq_rel);
+		slot.root = root;
+		wcsncpy(slot.key, key, sizeof(slot.key) / sizeof(wchar_t) - 1);
+		slot.key[sizeof(slot.key) / sizeof(wchar_t) - 1] = 0;
+		wcsncpy(slot.value, value, sizeof(slot.value) / sizeof(wchar_t) - 1);
+		slot.value[sizeof(slot.value) / sizeof(wchar_t) - 1] = 0;
+		deferPublishHold();
+		slot.state.store(2, std::memory_order_release);
+		g_flush_signal.post();
+		return true;
+	}
+	return false;
+}
+
 bool drainDeferredWrites(bool background = false)
 {
-	if (!anyHotDirty())
+	if (!anyHotDirty() && !anyDeferredDirty())
 		return true;
 	/* Serialize the snapshot with GUI writes and other drains. RT writers
 	 * can keep replacing a pending value throughout the disk operation. */
 	StoreLock lock;
-	if ((background && g_open_batches) || !anyHotDirty())
+	if ((background && g_open_batches) ||
+	    (!anyHotDirty() && !anyDeferredDirty()))
 		return true;
 	// Mark failures before releasing StoreLock so a successful GUI save
 	// cannot race past the worker's transition into its retry wait.
@@ -726,8 +818,55 @@ bool drainDeferredWrites(bool background = false)
 		formatHotValue(pending[i], g_hot[i].is_float2, value, 48);
 		modified |= putEntry(std::wstring(kHotPrefix) + g_hot[i].suffix, value);
 	}
+	/* Deferred RT writes that missed the hot fast path. A claim still in
+	 * FILLING has already taken its sequence number; applying a later
+	 * READY slot first would let its earlier sibling overwrite it, so let
+	 * in-flight fills settle (two bounded copies) before collecting.
+	 * Producers never take StoreLock, so this cannot deadlock. */
+	for (int spin = 0; spin < 100000; ++spin) {
+		bool filling = false;
+		for (const auto &slot : g_deferred_raw)
+			if (slot.state.load(std::memory_order_acquire) == 1) {
+				filling = true;
+				break;
+			}
+		if (!filling)
+			break;
+		std::this_thread::yield();
+	}
+	/* Copy the READY slots now; they stay claimed until the save below
+	 * succeeds, so a producer cannot overwrite an entry being applied.
+	 * Apply lowest-sequence-first: slot order is not arrival order, and
+	 * putEntry upserts, so the last write to a key must be applied last. */
+	struct RawPending {
+		DeferredRawWrite *slot;
+		uint64_t seq;
+		int root;
+		std::wstring key;
+		std::wstring value;
+	};
+	std::vector<RawPending> raw_pending;
+	for (auto &slot : g_deferred_raw) {
+		if (slot.state.load(std::memory_order_acquire) != 2)
+			continue;
+		raw_pending.push_back({&slot, slot.seq, slot.root,
+				       std::wstring(slot.key),
+				       std::wstring(slot.value)});
+	}
+	std::sort(raw_pending.begin(), raw_pending.end(),
+		  [](const RawPending &a, const RawPending &b) {
+			  return a.seq < b.seq;
+		  });
+	for (const auto &entry : raw_pending)
+		modified |= putEntry(std::to_wstring(entry.root) + L"|" + entry.key,
+				     entry.value);
 	if (modified && !saveStore(path))
 		return failed();
+	/* Retire only after the save succeeded (or was unnecessary because
+	 * every entry already matched). A failed save leaves the slots READY
+	 * for the next drain. */
+	for (const auto &entry : raw_pending)
+		entry.slot->state.store(0, std::memory_order_release);
 	/* Recovery may have brought back a different registry. Refresh its
 	 * other controls too, without overwriting newer in-memory edits. */
 	if (changed)
@@ -937,18 +1076,27 @@ int PT_DECLSPEC regCreateKey_Wide(int root, wchar_t *wcp_key_path, wchar_t *wcp_
 	/* Phase 2: on the RT audio thread, a write to a primed hot key updates
 	 * the mirror slot atomically and marks it dirty for the non-RT flusher
 	 * -- no StoreLock, no file I/O, no allocation. The next RT read sees
-	 * the new value immediately. Non-canonical values (never produced by
-	 * the DSP) and non-hot keys keep the synchronous locked path so exact
-	 * strings and unknown keys stay correct. */
-	if (g_rt_thread && root == REG_CURRENT_USER &&
+	 * the new value immediately. A non-hot key is deferred into a
+	 * fixed-size slot for the flusher instead of taking the synchronous
+	 * locked path, so the audio callback never blocks on the store.
+	 * Non-canonical hot values (never produced by the DSP) still take the
+	 * locked path so the exact string is stored. */
+	if (g_rt_thread &&
 	    g_mirror_primed.load(std::memory_order_acquire)) {
-		int idx = matchHotKey(wcp_key_path);
+		const int idx = root == REG_CURRENT_USER
+					? matchHotKey(wcp_key_path)
+					: -1;
 		if (idx >= 0) {
 			int64_t raw = 0;
 			if (parseHotValue(idx, wcp_value ? wcp_value : L"", &raw)) {
 				deferHotWrite(idx, raw);
 				return OKAY;
 			}
+		} else {
+			return deferRawWrite(root, wcp_key_path,
+					     wcp_value ? wcp_value : L"")
+				       ? OKAY
+				       : NOT_OKAY;
 		}
 	}
 	if (wcsnlen(wcp_key_path, kMaxStoreRowBytes) == kMaxStoreRowBytes ||
@@ -998,6 +1146,20 @@ int PT_DECLSPEC regReadKey_Wide(int root, wchar_t *wcp_key, int *ip_value_exists
 		/* Non-canonical external value: fall through to locked
 		 * lookup so the caller receives the exact stored string. */
 	}
+
+	/* RT confinement for non-hot keys: once the mirror is primed, the
+	 * audio thread never takes StoreLock for a key outside the hot
+	 * table. Such reads return OKAY with the value marked absent
+	 * WITHOUT looking the key up, so an absent return does not mean
+	 * "key never set" — it means "not mirrored for the RT path".
+	 * Session readers that miss fall back to their defaults, as they
+	 * did when the key was absent. (The only RT-reachable non-hot
+	 * key, byBand gains, is statically dead, so this path is a
+	 * safety net, not a data source.) Non-canonical hot values keep
+	 * the locked exact-string fallback below. */
+	if (g_rt_thread && idx < 0 &&
+	    g_mirror_primed.load(std::memory_order_acquire))
+		return OKAY;
 
 	std::wstring value;
 	if (!lookup(root, std::wstring(wcp_key), &value))
@@ -1092,6 +1254,30 @@ extern "C" void regShimFlush(void)
 extern "C" void regShimFlushAndJoin(void)
 {
 	flushAndJoinFlusher();
+}
+
+/* Test-only deferred-queue controls. Inert unless a test arms the hold;
+ * never called from production code. */
+extern "C" void regShimTestSetDeferHold(int on)
+{
+	g_test_defer_hold.store(on != 0, std::memory_order_release);
+	if (!on) {
+		std::lock_guard<std::mutex> lk(g_test_defer_mtx);
+		g_test_defer_cv.notify_all();
+	}
+}
+
+extern "C" int regShimTestDeferHeldCount(void)
+{
+	return g_test_defer_held.load(std::memory_order_acquire);
+}
+
+/* Synchronous drain without (re)starting the background flusher, so a
+ * test can drain at a controlled point with no concurrent background
+ * drain racing slot assignment. */
+extern "C" void regShimTestDrain(void)
+{
+	drainDeferredWrites();
 }
 
 extern "C" int regShimHotKeyCount(void)

@@ -45,6 +45,15 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
+/* Test-only deferred-queue controls from reg_linux.cpp, declared here
+ * (not in reg_linux.h) so production callers never see them: park a
+ * claimed slot in FILLING before its READY publish, count parked
+ * producers, and drain synchronously without starting the background
+ * flusher. */
+extern "C" void regShimTestSetDeferHold(int on);
+extern "C" int regShimTestDeferHeldCount(void);
+extern "C" void regShimTestDrain(void);
+
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
@@ -2134,6 +2143,226 @@ int main(int argc, char **argv)
 		}
 	}
 
+
+	/* RT non-hot deferred writes (the fixed-size queue the hot fast path
+	 * misses). The RT thread must defer instead of taking the store
+	 * lock, a full 8-slot queue must reject with NOT_OKAY rather than
+	 * block, and the drain must apply writes in arrival order so the
+	 * later value for a key wins. */
+	if (result == 0) {
+		const std::wstring prefix =
+			L"SOFTWARE\\DFX\\13\\23\\LASTUSED_DFXP\\";
+		auto fullKey = [&](const std::wstring &suffix) {
+			return prefix + suffix;
+		};
+		/* Run one registry write on a marked RT thread; returns the
+		 * regCreateKey_Wide result code. */
+		auto writeOnRtThread = [&](const std::wstring &key,
+					   const wchar_t *value) {
+			int rc = -1;
+			std::thread rt([&]() {
+				RtThreadMarker marker;
+				std::wstring copy = key;
+				rc = regCreateKey_Wide(REG_CURRENT_USER,
+						       copy.data(), value);
+			});
+			rt.join();
+			return rc;
+		};
+		auto storedValue = [&](const std::string &suffix) {
+			auto store = readRegistryStore(registry);
+			auto it = store.find(suffix);
+			return it == store.end() ? std::string() : it->second;
+		};
+		regShimFlush();
+		regShimResetRtLockCount();
+
+		/* (a) RT non-hot write, then flush: value persists, 0 locks. */
+		const std::wstring non_hot = fullKey(L"longest_buffer_msecs");
+		if (writeOnRtThread(non_hot, L"42") != 0 ||
+		    regShimRtLockCount() != 0) {
+			std::fprintf(stderr,
+				"FAIL rt non-hot write: rc or rt lock count "
+				"nonzero\n");
+			result = 1;
+		} else {
+			regShimFlush();
+			if (storedValue("longest_buffer_msecs") != "42") {
+				std::fprintf(stderr,
+					"FAIL rt non-hot write-then-flush: "
+					"stored='%s' expected '42'\n",
+					storedValue("longest_buffer_msecs")
+						.c_str());
+				result = 1;
+			} else {
+				std::printf("PASS rt non-hot write-then-flush "
+					    "persisted\n");
+			}
+		}
+
+		/* (b) Queue full: join the flusher so no background drain can
+		 * free a slot mid-burst, fill all 8 slots, and require the
+		 * 9th write to be rejected with NOT_OKAY. */
+		if (result == 0) {
+			regShimFlushAndJoin();
+			regShimResetRtLockCount();
+			int rcs[9];
+			std::thread rt([&]() {
+				RtThreadMarker marker;
+				for (int i = 0; i < 9; ++i) {
+					std::wstring key =
+						fullKey(L"NonHotFull" +
+							std::to_wstring(i));
+					rcs[i] = regCreateKey_Wide(
+						REG_CURRENT_USER, key.data(),
+						(L"v" + std::to_wstring(i))
+							.c_str());
+				}
+			});
+			rt.join();
+			bool full_ok = true;
+			for (int i = 0; i < 8; ++i)
+				full_ok = full_ok && rcs[i] == 0;
+			full_ok = full_ok && rcs[8] != 0 &&
+				  regShimRtLockCount() == 0;
+			if (!full_ok) {
+				std::fprintf(stderr,
+					"FAIL rt non-hot queue-full: "
+					"rcs=%d,%d,%d,%d,%d,%d,%d,%d,%d "
+					"rt_locks=%llu\n",
+					rcs[0], rcs[1], rcs[2], rcs[3],
+					rcs[4], rcs[5], rcs[6], rcs[7],
+					rcs[8], regShimRtLockCount());
+				result = 1;
+			} else {
+				regShimFlush();
+				bool persisted = true;
+				for (int i = 0; i < 8; ++i) {
+					if (storedValue("NonHotFull" +
+							std::to_string(i)) !=
+					    "v" + std::to_string(i))
+						persisted = false;
+				}
+				if (!persisted ||
+				    !storedValue("NonHotFull8").empty()) {
+					std::fprintf(stderr,
+						"FAIL rt non-hot queue-full "
+						"flush: persisted=%d "
+						"rejected_present=%d\n",
+						(int)persisted,
+						(int)!storedValue("NonHotFull8")
+						      .empty());
+					result = 1;
+				} else {
+					std::printf("PASS rt non-hot queue-full: "
+						    "9th write NOT_OKAY, "
+						    "8 queued persisted\n");
+				}
+			}
+		}
+
+		/* (c) Drain order: three writes to the same non-hot key from
+		 * the RT thread; the later value must win after flush, not
+		 * the first queued one. */
+		if (result == 0) {
+			regShimFlush();
+			regShimResetRtLockCount();
+			bool ok = writeOnRtThread(non_hot, L"111") == 0 &&
+				  writeOnRtThread(non_hot, L"222") == 0 &&
+				  writeOnRtThread(non_hot, L"333") == 0 &&
+				  regShimRtLockCount() == 0;
+			regShimFlush();
+			if (!ok ||
+			    storedValue("longest_buffer_msecs") != "333") {
+				std::fprintf(stderr,
+					"FAIL rt non-hot drain order: ok=%d "
+					"stored='%s' expected '333'\n",
+					(int)ok,
+					storedValue("longest_buffer_msecs")
+						.c_str());
+				result = 1;
+			} else {
+				std::printf("PASS rt non-hot drain order: "
+					    "later value '333' won\n");
+			}
+		}
+
+		/* (d) Sequence order must win over slot order: an older-seq
+		 * write parked in a HIGHER slot than a newer-seq write.
+		 * Test (c) cannot distinguish the two drains -- its writes
+		 * claim slots 0, 1, 2 in arrival order, so a slot-order
+		 * drain also ends on '333'. Here two filler writes claim
+		 * slots 0 and 1, then a held write claims slot 2 with an
+		 * older sequence and parks in FILLING. A synchronous drain
+		 * (background flusher stopped) retires only the fillers,
+		 * freeing slots 0 and 1. Releasing the hold publishes the
+		 * older write in slot 2, and a newer write then reuses
+		 * slot 0. A sequence-ordered drain applies slot 2 ('111')
+		 * before slot 0 ('333') and the last write wins; a
+		 * slot-ordered drain applies slot 0 first and the older
+		 * '111' would overwrite it. */
+		if (result == 0) {
+			const std::wstring seq_key = fullKey(L"deferSeqOrder");
+			const std::wstring filler_a = fullKey(L"deferSeqFillerA");
+			const std::wstring filler_b = fullKey(L"deferSeqFillerB");
+			bool ok = true;
+			regShimFlushAndJoin();
+			regShimResetRtLockCount();
+			ok = writeOnRtThread(filler_a, L"fa") == 0 &&
+			     writeOnRtThread(filler_b, L"fb") == 0;
+			/* Hold the older write in FILLING: it claims slot 2
+			 * (slots 0 and 1 are occupied by the fillers) and
+			 * takes its sequence number before parking. */
+			regShimTestSetDeferHold(1);
+			int held_rc = -1;
+			std::thread held([&]() {
+				RtThreadMarker marker;
+				std::wstring copy = seq_key;
+				held_rc = regCreateKey_Wide(REG_CURRENT_USER,
+							    copy.data(), L"111");
+			});
+			bool parked = false;
+			for (int i = 0; i < 10000000; ++i) {
+				if (regShimTestDeferHeldCount() >= 1) {
+					parked = true;
+					break;
+				}
+				std::this_thread::yield();
+			}
+			ok = ok && parked;
+			/* The drain spins on the FILLING slot, exhausts its
+			 * wait, and applies/retires only the READY fillers,
+			 * freeing slots 0 and 1 while the older write stays
+			 * claimed in slot 2. */
+			regShimTestDrain();
+			regShimTestSetDeferHold(0);
+			held.join();
+			ok = ok && held_rc == 0;
+			/* Newer write reuses freed slot 0 with a higher
+			 * sequence number than the held write in slot 2. */
+			ok = ok && writeOnRtThread(seq_key, L"333") == 0;
+			regShimTestDrain();
+			ok = ok && regShimRtLockCount() == 0 &&
+			     storedValue("deferSeqFillerA") == "fa" &&
+			     storedValue("deferSeqFillerB") == "fb" &&
+			     storedValue("deferSeqOrder") == "333";
+			regShimFlushAndJoin();
+			if (!ok) {
+				std::fprintf(stderr,
+					     "FAIL rt non-hot seq-over-slot "
+					     "drain: stored='%s' expected "
+					     "'333' (ok=%d held_rc=%d)\n",
+					     storedValue("deferSeqOrder")
+					       .c_str(),
+					     (int)ok, held_rc);
+				result = 1;
+			} else {
+				std::printf("PASS rt non-hot seq-over-slot "
+					    "drain: older '111' in higher "
+					    "slot, newer '333' won\n");
+			}
+		}
+	}
 	{
 		unsigned long long rt_locks = regShimRtLockCount();
 		if (rt_locks != 0) {
