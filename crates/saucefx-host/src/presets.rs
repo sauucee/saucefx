@@ -668,6 +668,73 @@ mod tests {
         assert_eq!(std::fs::read_dir(&user).unwrap().count(), 5);
     }
 
+    /// Regression lock for the O_NOFOLLOW + fstat guard in
+    /// `read_validated_preset`. A symlink planted in a scanned or imported
+    /// directory points at a valid `.fac` elsewhere; the final-component
+    /// O_NOFOLLOW must make the open fail (ELOOP) so the outside file is
+    /// never read, offered, or copied under the link's name. Without the
+    /// guard the open would chase the link and the assertions below would
+    /// see the outside contents, so this test fails on the unguarded code.
+    ///
+    /// Residual risk (deliberately NOT fixed here): O_NOFOLLOW only covers
+    /// the final path component. A symlinked intermediate directory in the
+    /// path (e.g. a user preset dir that is itself a link) is still followed
+    /// by the kernel during resolution.
+    #[test]
+    fn a_symlink_pointing_outside_is_never_read_or_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&user).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        // A valid preset with a distinctive name that lives OUTSIDE the user
+        // directory. The link below points at it.
+        let real = outside.join("Real.fac");
+        let secret = valid_fac().replace("Default", "SecretOutside");
+        std::fs::write(&real, &secret).unwrap();
+
+        // Plant a symlink in the scanned user directory whose final component
+        // resolves to the outside file.
+        let link = user.join("Planted.fac");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // Direct read: O_NOFOLLOW must refuse the link, not chase it.
+        assert_eq!(
+            read_validated_preset(&link),
+            None,
+            "a final-component symlink must not be followed to the outside file"
+        );
+
+        // Scan: the planted link must not appear as a menu entry, so the
+        // outside file's contents are never offered under the link's name.
+        let scanned = scan(&outside, &user);
+        assert!(
+            !scanned.iter().any(|p| p.path == link.to_string_lossy()),
+            "the planted symlink must not be offered as a preset"
+        );
+        assert!(
+            !scanned.iter().any(|p| p.label == "SecretOutside"),
+            "the outside file's contents must not leak through the link"
+        );
+
+        // Import: feeding the symlink as a source must count as a failure and
+        // copy nothing, so the outside file is never published into the library.
+        let outcome = import_preset_files(std::slice::from_ref(&link), &user, &[]);
+        assert_eq!(outcome.imported, 0, "a symlinked source must not import");
+        assert_eq!(outcome.failed, 1, "the refused link counts as failed");
+        assert_eq!(outcome.last, None);
+        assert!(
+            std::fs::read_dir(&user).unwrap().next().is_none(),
+            "nothing is copied for a refused symlink"
+        );
+
+        // The guard must not break ordinary files: a regular .fac still reads.
+        let plain = user.join("Plain.fac");
+        std::fs::write(&plain, valid_fac()).unwrap();
+        assert_eq!(read_validated_preset(&plain).unwrap(), valid_fac());
+    }
+
     #[test]
     fn saved_fractional_gains_remain_selectable() {
         let text = valid_fac().replacen("0: Boost/Cut", "0.6: Boost/Cut", 1);
