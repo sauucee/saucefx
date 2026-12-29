@@ -114,6 +114,15 @@ export component SelectorField inherits Rectangle {
                         // popup is created with the override already in place.
                         MenuKeyboard.open-highlight = -2;
                         root.clicked();
+                        // If the open did not happen (clicked() toggled an
+                        // already-open menu shut, or the host refused), no
+                        // popup was created and nothing consumes the parked
+                        // -2. Clear it here, by the handler that parked it,
+                        // so a stale override can never outlive this
+                        // handler and leak into a later open.
+                        if (!root.open) {
+                            MenuKeyboard.open-highlight = -1;
+                        }
                         return accept;
                     }
                     reject

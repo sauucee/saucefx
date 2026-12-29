@@ -453,6 +453,50 @@ fn mouse_open_after_up_arrow_lands_on_the_selected_row() {
     );
 }
 
+/// The invariant the Up handler guarantees by construction: the -2 it
+/// parks either reaches a popup's init or is cleared by the handler
+/// itself, so no parked override can ever survive into a later open.
+/// Across repeated Up-arrow opens, every mouse open still lands on the
+/// selected row — the override never accumulates or leaks.
+#[test]
+fn mouse_open_stays_on_the_selected_row_across_repeated_up_arrows() {
+    let view = View::new();
+    view.install_output_catalog(1);
+    view.open_output_menu();
+    view.key(KEY_ESCAPE);
+    settle();
+    assert!(
+        view.window.get_output_selector_focused(),
+        "Escape should return focus to the output trigger"
+    );
+    for cycle in 1..=2 {
+        view.key(KEY_UP); // opens from the bottom
+        assert_eq!(
+            view.highlight(),
+            8,
+            "cycle {cycle}: Up-arrow opens on the last row"
+        );
+        view.key(KEY_ESCAPE);
+        settle();
+        view.click_output_trigger();
+        assert!(
+            view.binding.borrow().output_menu_open(),
+            "cycle {cycle}: mouse click should open the menu"
+        );
+        assert_eq!(
+            view.highlight(),
+            1,
+            "cycle {cycle}: mouse open lands on the selected row, not the last"
+        );
+        view.key(KEY_ESCAPE);
+        settle();
+        assert!(
+            view.window.get_output_selector_focused(),
+            "cycle {cycle}: Escape should return focus to the output trigger"
+        );
+    }
+}
+
 /// The closed trigger ignores unknown keys and the popup rejects nothing that
 /// is a navigation key: Down-arrow still steps one selectable row.
 #[test]
