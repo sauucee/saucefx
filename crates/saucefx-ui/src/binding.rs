@@ -352,6 +352,163 @@ impl MenuRow {
     }
 }
 
+/// Connection type from a sink identity (React `outputDisplay`,
+/// Selectors.tsx:129-130): USB sinks are `alsa_output.usb-*`, Bluetooth
+/// sinks are `bluez_output.*`. Anything else has no inferred type.
+pub fn connection_type(device: &str) -> Option<&'static str> {
+    if device.starts_with("alsa_output.usb-") {
+        Some("USB audio")
+    } else if device.starts_with("bluez_output.") {
+        Some("Bluetooth audio")
+    } else {
+        None
+    }
+}
+
+/// Label for a saved (preferred but disconnected) device whose only
+/// identity is its raw sink name (React Selectors.tsx:134-137).
+pub fn saved_label(device: &str) -> &'static str {
+    match connection_type(device) {
+        Some("USB audio") => "Saved USB device",
+        Some("Bluetooth audio") => "Saved Bluetooth device",
+        _ => "Saved audio device",
+    }
+}
+
+/// Strip one trailing profile suffix from a device description, matching
+/// the React `deviceDisplay` regex (Selectors.tsx:96): ` Analog Stereo`,
+/// ` Analog Mono`, ` Digital Stereo` (optionally ` (…)`), or
+/// ` Analog|Digital Surround …`.
+fn scrub_profile_suffix(device: &str) -> String {
+    let lower = device.to_lowercase();
+    for suffix in [" analog stereo", " analog mono"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            return device[..stripped.len()].to_string();
+        }
+    }
+    if let Some(stripped) = lower.strip_suffix(" digital stereo") {
+        return device[..stripped.len()].to_string();
+    }
+    if let Some(index) = lower.find(" digital stereo (") {
+        if lower.ends_with(')') {
+            return device[..index].to_string();
+        }
+    }
+    for prefix in [" analog surround ", " digital surround "] {
+        if let Some(index) = lower.find(prefix) {
+            return device[..index].trim_end().to_string();
+        }
+    }
+    device.to_string()
+}
+
+/// Display rewrite for one raw producer string (`port — description`,
+/// or just the description), matching React `deviceDisplay`
+/// (Selectors.tsx:92-110). Returns `(label, detail)`.
+pub fn device_display(raw: &str) -> (String, String) {
+    let (port, device_raw) = match raw.split_once(" — ") {
+        Some((port, device)) => (port, device),
+        None => ("", raw),
+    };
+    let device = scrub_profile_suffix(device_raw);
+    if device.starts_with("alsa_output.") || device.starts_with("bluez_output.") {
+        let label = if device.starts_with("alsa_output.usb-") {
+            "USB audio device"
+        } else if device.starts_with("bluez_output.") {
+            "Bluetooth audio device"
+        } else {
+            "Audio device"
+        };
+        return (label.to_string(), "Audio output".to_string());
+    }
+    let built_in = device.eq_ignore_ascii_case("built-in audio")
+        || device.eq_ignore_ascii_case("built in audio");
+    if built_in
+        && (port.is_empty()
+            || ["line out", "speaker", "speakers", "analog output"]
+                .iter()
+                .any(|name| port.eq_ignore_ascii_case(name)))
+    {
+        return ("Speakers".to_string(), "Built-in audio".to_string());
+    }
+    if built_in
+        && (port.eq_ignore_ascii_case("headphone") || port.eq_ignore_ascii_case("headphones"))
+    {
+        return (
+            "Headphones".to_string(),
+            "Built-in headphone jack".to_string(),
+        );
+    }
+    if port.to_lowercase().contains("hdmi") || port.to_lowercase().contains("displayport") {
+        return (
+            port.to_string(),
+            if built_in {
+                "Monitor or TV audio".to_string()
+            } else {
+                device
+            },
+        );
+    }
+    if port.is_empty()
+        || ["analog output", "analog stereo output", "output"]
+            .iter()
+            .any(|name| port.eq_ignore_ascii_case(name))
+    {
+        return (device, "Audio output".to_string());
+    }
+    if built_in {
+        (port.to_string(), "Built-in audio".to_string())
+    } else {
+        (format!("{device} — {port}"), "Audio output".to_string())
+    }
+}
+
+/// Full output-row display rewrite (React `outputDisplay`,
+/// Selectors.tsx:112-146) for a concrete device row: raw producer
+/// string, sink identity, and availability. Raw sink-name labels become
+/// saved-device names; unavailable rows get the not-connected detail.
+pub fn output_display(raw: &str, device: &str, available: bool) -> (String, String) {
+    let (mut label, mut detail) = device_display(raw);
+    let connection = connection_type(device);
+    if raw.starts_with("alsa_output.") || raw.starts_with("bluez_output.") {
+        label = saved_label(device).to_string();
+    }
+    if let Some(connection) = connection {
+        detail = connection.to_string();
+    }
+    if !available {
+        detail = if label == "Headphones" {
+            "Plug in wired headphones to use".to_string()
+        } else {
+            "Connect this device to use".to_string()
+        };
+    }
+    (label, detail)
+}
+
+/// Automatic row caption (React Selectors.tsx:115-121). `active` is the
+/// raw active-device string, or `None` when no device is active
+/// ("Waiting for…" state).
+pub fn automatic_detail(active: Option<&str>) -> String {
+    match active {
+        None | Some("") => "No audio device connected".to_string(),
+        Some(raw) if raw.starts_with("Waiting for") => "No audio device connected".to_string(),
+        Some("Follows connected audio devices") => {
+            "Chooses a connected headset or speakers".to_string()
+        }
+        Some(raw) => format!("Using {} · switches automatically", device_display(raw).0),
+    }
+}
+
+/// Disconnected preferred-device detail (React Selectors.tsx:138-142).
+/// `fallback` is the rewritten label of the device in use, if any.
+pub fn disconnected_detail(fallback: Option<&str>) -> String {
+    match fallback {
+        Some(label) => format!("Not connected · using {label}"),
+        None => "Not connected · no other audio device available".to_string(),
+    }
+}
+
 /// Rows plus the values behind each value row, aligned by index.
 #[derive(Clone, Debug)]
 pub struct SceneCatalog {
@@ -405,13 +562,7 @@ impl Default for SceneCatalog {
             factory_fixtures(),
             vec![
                 MenuRow::group("WITH SAUCEFX EFFECTS"),
-                MenuRow::output(
-                    "Automatic",
-                    "Chooses a connected headset or speakers",
-                    "",
-                    "",
-                    true,
-                ),
+                MenuRow::output("Automatic", "No audio device connected", "", "", true),
                 MenuRow::output(
                     "Test speakers",
                     "Built-in audio",
@@ -652,7 +803,7 @@ impl UiBinding {
     pub fn restore_output(&mut self, name: &str, port: &str, routed: bool) {
         self.state.set_output_preference(name, port);
         self.state.set_active_output("", "", routed);
-        self.refresh_outputs(self.catalog.outputs.clone());
+        self.refresh_outputs(self.catalog.outputs.clone(), None);
         if let Some(engine) = &self.engine {
             let mut engine = engine.borrow_mut();
             let accepted = if routed {
@@ -676,7 +827,13 @@ impl UiBinding {
     }
 
     /// Refresh device rows without applying routing or changing audio edits.
-    pub fn refresh_outputs(&mut self, mut outputs: Vec<MenuRow>) -> bool {
+    /// `active` is the engine's active output (name, port), if any; it names the
+    /// device actually carrying audio in disconnected fallback details.
+    pub fn refresh_outputs(
+        &mut self,
+        mut outputs: Vec<MenuRow>,
+        active: Option<&(String, String)>,
+    ) -> bool {
         let preference = self.state.output();
         let name = preference.preferred_name.as_str();
         let matches = |row: &MenuRow| {
@@ -703,7 +860,24 @@ impl UiBinding {
                         MenuRow::output(name, "", name, &preference.preferred_port, false)
                     });
                 missing.disabled = true;
-                missing.detail = "Disconnected".to_string();
+                if missing.label == name
+                    && (name.starts_with("alsa_output.") || name.starts_with("bluez_output."))
+                {
+                    missing.label = saved_label(name).to_string();
+                }
+                // Use the engine's active device, not the first available row
+                let fallback = active.and_then(|(active_name, _)| {
+                    outputs
+                        .iter()
+                        .find(|row| {
+                            !row.is_group
+                                && !row.direct_playback
+                                && !row.disabled
+                                && row.output_name == *active_name
+                        })
+                        .map(|row| row.label.as_str())
+                });
+                missing.detail = disconnected_detail(fallback);
                 let index = outputs
                     .iter()
                     .position(|row| row.is_group && row.label == "WITHOUT EFFECTS")
@@ -717,6 +891,36 @@ impl UiBinding {
                     .unwrap_or(0)
             }
         });
+        // A preferred device that is present but unavailable keeps its
+        // rewritten label; its detail names the fallback in use
+        // (React Selectors.tsx:138-142), overriding the generic
+        // not-connected detail.
+        if preference.routed && !name.is_empty() {
+            // Use the engine's active device, not the first available row
+            let fallback = active.and_then(|(active_name, _)| {
+                outputs
+                    .iter()
+                    .enumerate()
+                    .find(|(index, candidate)| {
+                        *index != selected
+                            && !candidate.is_group
+                            && !candidate.direct_playback
+                            && !candidate.disabled
+                            && candidate.output_name == *active_name
+                    })
+                    .map(|(_, candidate)| candidate.label.clone())
+            });
+            if let Some(row) = outputs.get_mut(selected) {
+                if row.disabled && row.output_name == name {
+                    if row.label == name
+                        && (name.starts_with("alsa_output.") || name.starts_with("bluez_output."))
+                    {
+                        row.label = saved_label(name).to_string();
+                    }
+                    row.detail = disconnected_detail(fallback.as_deref());
+                }
+            }
+        }
         if self.catalog.outputs == outputs && self.selected_output == selected {
             return false;
         }

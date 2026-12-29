@@ -55,15 +55,14 @@ pub fn start_with_retry<T>(
     None
 }
 
-/// The outputs the menu should list: only devices that are actually
-/// available right now. Unplugged ports and PipeWire's automatic fallback
-/// sinks (`auto_null`, `auto_null.2`, ...) stay in the engine's routing
-/// list but must not appear as menu entries — a device belongs in the
-/// output menu only while it is connected.
+/// The outputs the menu should list: every real device, available or
+/// not. Unplugged ports and PipeWire's automatic fallback
+/// Unavailable devices are kept (flagged via `available`) so the menu
+/// can list them as disabled "Not connected" rows, matching the React
+/// reference; only `auto_null` fallback sinks are excluded.
 pub fn listable_outputs(entries: &[OutputEntry]) -> Vec<OutputEntry> {
     entries
         .iter()
-        .filter(|entry| entry.available)
         .filter(|entry| entry.device != "auto_null" && !entry.device.starts_with("auto_null."))
         .cloned()
         .collect()
@@ -445,6 +444,18 @@ impl FxpwEngine {
         )
     }
 
+    /// The device currently carrying audio (name, port), or empty
+    /// strings when no device is active. Drives the Automatic row
+    /// caption; distinct from the saved preference in `output_state`.
+    pub fn active_output(&self) -> (String, String) {
+        let mut state: FxpwOutputStateRaw = unsafe { std::mem::zeroed() };
+        if self.handle.is_null() {
+            return (String::new(), String::new());
+        }
+        unsafe { fxpw_get_output_state(self.handle, &mut state) };
+        (narrow(&state.active_name), narrow(&state.active_port))
+    }
+
     /// Write the live engine state as `<name>.fac` into `dir`.
     pub fn save_preset(&self, name: &str, dir: &Path) -> bool {
         if self.handle.is_null() {
@@ -702,8 +713,11 @@ mod tests {
             "the connected headset is listed: {devices:?}"
         );
         assert!(
-            !devices.contains(&"alsa_output.pci-1.hdmi-stereo"),
-            "an unplugged port is not listed: {devices:?}"
+            listed
+                .iter()
+                .find(|e| e.device == "alsa_output.pci-1.hdmi-stereo")
+                .is_some_and(|e| !e.available),
+            "an unplugged port is listed but flagged unavailable: {devices:?}"
         );
         assert!(
             devices.contains(&"auto_null_custom"),
