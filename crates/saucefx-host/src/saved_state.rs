@@ -186,9 +186,11 @@ impl<T: PartialEq> StateFile<T> {
                 backup.write_all(original.as_bytes())?;
                 backup.as_file().sync_all()?;
                 let (_, saved) = backup.keep().map_err(|e| e.error)?;
-                // The rename must be durable too: fsync the directory,
-                // matching write_state_file's pattern on the round branch.
-                fsync_parent_dir(&saved)?;
+                // The backup is already persisted by the rename; fsync the
+                // directory for durability, matching write_state_file's
+                // pattern on the round branch, but a directory-fsync failure
+                // must not report a successful backup as an error.
+                let _ = fsync_parent_dir(&saved);
                 self.backup = None;
                 eprintln!("saucefx: saved the previous session in {}", saved.display());
             }

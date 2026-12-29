@@ -373,9 +373,12 @@ pub fn import_preset_files(
             loop {
                 match staged.persist_noclobber(&target) {
                     Ok(_) => {
-                        // The rename must be durable too: fsync the
-                        // directory, matching saved_state.rs's pattern.
-                        crate::saved_state::fsync_parent_dir(&target)?;
+                        // The file is already persisted by the rename; fsync
+                        // the directory for durability, matching
+                        // saved_state.rs's pattern, but a directory-fsync
+                        // failure must not report a successful import as a
+                        // failure.
+                        let _ = crate::saved_state::fsync_parent_dir(&target);
                         return Ok(());
                     }
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {

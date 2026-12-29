@@ -205,7 +205,10 @@ fn write_regular(path: &Path, mut source: impl Read + Seek) -> io::Result<()> {
         tmp.persist_noclobber(path)
     };
     result.map(|_| ()).map_err(|e| e.error)?;
-    crate::saved_state::fsync_parent_dir(path)?;
+    // The file is already persisted by the rename; fsync the directory for
+    // durability, matching saved_state.rs's pattern, but a directory-fsync
+    // failure must not report a successful write as an error.
+    let _ = crate::saved_state::fsync_parent_dir(path);
     Ok(())
 }
 
