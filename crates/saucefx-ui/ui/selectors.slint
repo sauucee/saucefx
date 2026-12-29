@@ -209,6 +209,16 @@ export component MenuPopup inherits Rectangle {
                     return accept;
                 }
                 reject
+            } else if (event.text == Key.PageDown || event.text == Key.PageUp) {
+                // Page keys move a whole page of rows, skipping disabled/group
+                // rows with the same wrap/clamp rules as the arrow keys.
+                let index = root.move-by-page(root.highlight, event.text == Key.PageDown ? 1 : -1);
+                if (index >= 0) {
+                    root.highlight = index;
+                    root.reveal-row(index);
+                    return accept;
+                }
+                reject
             } else if (event.text == Key.Home || event.text == Key.End) {
                 let index = event.text == Key.Home ? root.first-enabled : root.last-enabled;
                 if (index >= 0) {
@@ -360,6 +370,26 @@ export component MenuPopup inherits Rectangle {
             : selectable(third) ? third
             : selectable(fourth) ? fourth
             : -1;
+    }
+
+    // PageUp/PageDown: walk five rows in one direction, skipping disabled/group
+    // rows via the same next-enabled step the arrows use, so a page lands on
+    // the next selectable row after the full step and clamps the same way
+    // (wrap() keeps it inside the list, -1 when nothing is selectable). The
+    // popup has no visible-row count in scope, so the parity note pages by
+    // five. Each step stops at the first non-selectable landing so a short list
+    // never wraps a failed step back onto row 0.
+    pure function move-by-page(start: int, direction: int) -> int {
+        let s1 = next-enabled(start, direction);
+        if (s1 < 0) { return -1; }
+        let s2 = next-enabled(s1, direction);
+        if (s2 < 0) { return -1; }
+        let s3 = next-enabled(s2, direction);
+        if (s3 < 0) { return -1; }
+        let s4 = next-enabled(s3, direction);
+        if (s4 < 0) { return -1; }
+        let s5 = next-enabled(s4, direction);
+        return s5;
     }
 
     // Keep the highlighted row inside the flick view, like the reference
