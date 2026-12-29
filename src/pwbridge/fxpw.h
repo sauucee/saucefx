@@ -132,6 +132,32 @@ void fxpw_get_stats(FXPW *h, long long *frames, long long *dropped,
 		    long long *underruns, int *rate, int *channels,
 		    int *state, int *ring_frames);
 
+/* Gap diagnostics: relaxed-atomic counters recorded on the audio thread
+ * (never via log_info, which is inert when quiet). Any out-pointer may be
+ * NULL. Capture-age fields are only set once a capture push has been seen.
+ * Capture stall vs render-side discard vs consuming-flag skip is read off
+ * as: underrun with large capture-age = capture stalled; underrun with
+ * small capture-age plus discard_* = render-side loss; consuming_skips
+ * counts render blocks dropped because capture held the ring. */
+void fxpw_get_gap_stats(FXPW *h,
+			unsigned long long *underrun_max_shortfall,
+			unsigned long long *underrun_last_capture_age_frames,
+			unsigned long long *underrun_max_capture_age_frames,
+			unsigned long long *underrun_last_capture_age_ms,
+			unsigned long long *underrun_max_capture_age_ms,
+			unsigned long long *invalid_empty,
+			unsigned long long *invalid_corrupted,
+			unsigned long long *discard_stale_events,
+			unsigned long long *discard_stale_frames,
+			unsigned long long *trim_backlog_events,
+			unsigned long long *trim_backlog_frames,
+			unsigned long long *discard_before_events,
+			unsigned long long *discard_before_frames,
+			unsigned long long *ring_flush_events,
+			unsigned long long *ring_flush_frames,
+			unsigned long long *invalidate_events,
+			unsigned long long *consuming_skips);
+
 /* state codes returned via *state in fxpw_get_stats() */
 #define FXPW_STATE_ERROR    0
 #define FXPW_STATE_WAIT     1

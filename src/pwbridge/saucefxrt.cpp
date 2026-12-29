@@ -17,6 +17,72 @@
 
 #include <pthread.h>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+/* Take-local gap snapshot: one fxpw_get_gap_stats() read, tagged with
+ * the frames captured since start and the wall-clock ms since start,
+ * so a silent/empty event can be joined to a recheck failure. */
+struct GapSnapshot {
+	unsigned long long underrun_max_shortfall = 0;
+	unsigned long long underrun_last_capture_age_frames = 0;
+	unsigned long long underrun_max_capture_age_frames = 0;
+	unsigned long long underrun_last_capture_age_ms = 0;
+	unsigned long long underrun_max_capture_age_ms = 0;
+	unsigned long long invalid_empty = 0;
+	unsigned long long invalid_corrupted = 0;
+	unsigned long long discard_stale_events = 0;
+	unsigned long long discard_stale_frames = 0;
+	unsigned long long trim_backlog_events = 0;
+	unsigned long long trim_backlog_frames = 0;
+	unsigned long long discard_before_events = 0;
+	unsigned long long discard_before_frames = 0;
+	unsigned long long ring_flush_events = 0;
+	unsigned long long ring_flush_frames = 0;
+	unsigned long long invalidate_events = 0;
+	unsigned long long consuming_skips = 0;
+	long long frames = 0;
+	long long underruns = 0;
+};
+
+static void read_gap_snapshot(FXPW *pw, GapSnapshot &g)
+{
+	fxpw_get_gap_stats(pw, &g.underrun_max_shortfall,
+			   &g.underrun_last_capture_age_frames,
+			   &g.underrun_max_capture_age_frames,
+			   &g.underrun_last_capture_age_ms, &g.underrun_max_capture_age_ms,
+			   &g.invalid_empty, &g.invalid_corrupted,
+			   &g.discard_stale_events, &g.discard_stale_frames,
+			   &g.trim_backlog_events, &g.trim_backlog_frames,
+			   &g.discard_before_events, &g.discard_before_frames,
+			   &g.ring_flush_events, &g.ring_flush_frames,
+			   &g.invalidate_events, &g.consuming_skips);
+	long long dropped = 0;
+	int rate = 0, ch = 0, state = 0, ring_frames = 0;
+	fxpw_get_stats(pw, &g.frames, &dropped, &g.underruns, &rate, &ch, &state,
+		       &ring_frames);
+}
+
+static bool gap_changed(const GapSnapshot &a, const GapSnapshot &b)
+{
+	return a.underruns != b.underruns || a.invalid_empty != b.invalid_empty ||
+	       a.invalid_corrupted != b.invalid_corrupted ||
+	       a.discard_stale_events != b.discard_stale_events ||
+	       a.trim_backlog_events != b.trim_backlog_events ||
+	       a.discard_before_events != b.discard_before_events ||
+	       a.ring_flush_events != b.ring_flush_events ||
+	       a.invalidate_events != b.invalidate_events ||
+	       a.consuming_skips != b.consuming_skips;
+}
+
+static long long elapsed_ms(std::chrono::steady_clock::time_point start)
+{
+	return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - start)
+		.count();
+}
+
 /* Signals stay blocked throughout startup. If the engine wins the race,
  * sigwait below can still consume the pending shutdown request. */
 static int shutdown_pending(void *)
@@ -95,6 +161,7 @@ int main(int argc, char **argv)
 	sigaddset(&sigs, SIGTERM);
 	pthread_sigmask(SIG_BLOCK, &sigs, NULL);
 
+	const auto take_start = std::chrono::steady_clock::now();
 	FXPW *pw = fxpw_start_cancellable(sink_name, have_preset ? preset_path : NULL,
 		out_name, make_default, bypass, stats, quiet,
 		err, sizeof(err), shutdown_pending, nullptr);
@@ -105,8 +172,53 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	/* --stats only: poll the gap counters so a silent/empty event is
+	 * printed with its take-local frame and wall-clock, instead of
+	 * waiting for the final summary. Reads relaxed atomics only. */
+	std::atomic<bool> gap_stop{false};
+	std::thread gap_poller;
+	if (stats) {
+		gap_poller = std::thread([&] {
+			GapSnapshot prev;
+			read_gap_snapshot(pw, prev);
+			while (!gap_stop.load(std::memory_order_relaxed)) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				if (gap_stop.load(std::memory_order_relaxed))
+					break;
+				GapSnapshot now;
+				read_gap_snapshot(pw, now);
+				if (gap_changed(prev, now)) {
+					fprintf(stderr,
+						"saucefxrt gap: frame=%lld t=%lldms underruns=%lld "
+						"invalid_empty=%llu invalid_corrupted=%llu "
+						"discard_stale=%llu/%llu trim=%llu/%llu "
+						"discard_before=%llu/%llu flush=%llu/%llu "
+						"invalidate=%llu consuming_skips=%llu "
+						"underrun_max_shortfall=%llu "
+						"capture_age=%llu fr / %llu ms (max %llu fr / %llu ms)\n",
+						now.frames, elapsed_ms(take_start), now.underruns,
+						now.invalid_empty, now.invalid_corrupted,
+						now.discard_stale_events, now.discard_stale_frames,
+						now.trim_backlog_events, now.trim_backlog_frames,
+						now.discard_before_events, now.discard_before_frames,
+						now.ring_flush_events, now.ring_flush_frames,
+						now.invalidate_events, now.consuming_skips,
+						now.underrun_max_shortfall,
+						now.underrun_last_capture_age_frames,
+						now.underrun_last_capture_age_ms,
+						now.underrun_max_capture_age_frames,
+						now.underrun_max_capture_age_ms);
+				}
+				prev = now;
+			}
+		});
+	}
+
 	int sig = 0;
 	sigwait(&sigs, &sig);
+	gap_stop.store(true, std::memory_order_relaxed);
+	if (gap_poller.joinable())
+		gap_poller.join();
 	if (!quiet)
 		fprintf(stderr, "saucefxrt: signal %d, stopping\n", sig);
 
@@ -119,6 +231,23 @@ int main(int argc, char **argv)
 		frames, rate > 0 ? frames / (double)rate : 0.0, rate);
 	fprintf(stderr, "  frames dropped   : %lld\n", dropped);
 	fprintf(stderr, "  underruns        : %lld\n", underruns);
+	{
+		GapSnapshot gap;
+		read_gap_snapshot(pw, gap);
+		fprintf(stderr,
+			"  gap (frame=%lld t=%lldms) : invalid empty=%llu corrupted=%llu "
+			"discard_stale=%llu/%llu trim=%llu/%llu discard_before=%llu/%llu "
+			"flush=%llu/%llu invalidate=%llu consuming_skips=%llu "
+			"underrun_max_shortfall=%llu capture_age max=%llu fr / %llu ms\n",
+			gap.frames, elapsed_ms(take_start), gap.invalid_empty,
+			gap.invalid_corrupted, gap.discard_stale_events,
+			gap.discard_stale_frames, gap.trim_backlog_events,
+			gap.trim_backlog_frames, gap.discard_before_events,
+			gap.discard_before_frames, gap.ring_flush_events,
+			gap.ring_flush_frames, gap.invalidate_events, gap.consuming_skips,
+			gap.underrun_max_shortfall, gap.underrun_max_capture_age_frames,
+			gap.underrun_max_capture_age_ms);
+	}
 
 	fxpw_stop(pw);
 	return 0;
