@@ -80,6 +80,21 @@ jobs:
           xvfb-run -a cargo test --workspace --locked --jobs 2 \
             --no-default-features --features saucefx-host/renderer-skia,saucefx-ui/renderer-skia \
             -- --test-threads=1
+          # Exercise the C++ EQ registry shim (src/shims/reg_linux.cpp) on
+          # every package build; audio-idle.yml runs it headless on PRs.
+          make -C src -j2 test-eq-registry
+
+      # The two PipeWire restart-coverage integration tests in fxpw.rs are
+      # #[ignore]d by default; the host-restart-coverage lane gates them on
+      # this exact env var name. Run them explicitly so package builds prove
+      # the restart/reap regressions instead of silently skipping them.
+      - name: Test ignored PipeWire restart regressions
+        env:
+          CC: clang-18
+          CXX: clang++-18
+          LIBCLANG_PATH: /usr/lib/llvm-18/lib
+          SAUCEFX_CI_IGNORED_TESTS: '1'
+        run: xvfb-run -a cargo test --locked -p saucefx-host --no-default-features --features renderer-skia -- --test-threads=1
 
       - name: Test direct-playback output restore
         env:
