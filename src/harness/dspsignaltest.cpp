@@ -1,8 +1,10 @@
 // Offline regression signals for the same float32, interleaved, in-place API
 // used by the PipeWire capture callback. Never open an audio device.
 #include <DfxDsp.h>
+#include "filt.h"
 #include "reg_linux.h"
 #include "slout.h"
+#include "sos.h"
 #include "spectrum.h"
 
 #include <algorithm>
@@ -789,6 +791,133 @@ void highRates()
 		check(tail < 1e-8, "reset clears active filters at every rate", tail);
 	}
 }
+// --- sos-level coefficient / recurrence regressions -------------------------
+// Fresh handle per run so filter state starts clean; volume leveling is
+// off by default (target_rms == 0), so sosProcessBuffer output is the
+// pure section response.
+struct SosLog : CSlout {
+	int Display_Wide(int, wchar_t *) override { return OKAY; }
+};
+
+struct SectionCoeffs {
+	float b0 = 0, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+	int type = 0, on = 0;
+};
+
+SectionCoeffs getSection(PT_HANDLE *h, int section)
+{
+	SectionCoeffs c;
+	float a1_old = 0, a2_old = 0;
+	if (sosGetSection(h, section, &c.b0, &c.b1, &c.b2, &c.a1, &c.a2,
+	                  &a1_old, &a2_old, &c.type, &c.on) != OKAY)
+		throw std::runtime_error("sosGetSection failed");
+	return c;
+}
+
+Samples sosRunParametric(int hz, const Samples &input, SectionCoeffs *coeffs)
+{
+	SosLog log;
+	PT_HANDLE *h = nullptr;
+	if (sosNew(&h, &log, 2) != OKAY)
+		throw std::runtime_error("sosNew failed");
+	if (filtSosParametric(h, 0, (realtype)hz, 1000.0f, 6.0f, 1.0f) != OKAY)
+		throw std::runtime_error("filtSosParametric failed");
+	if (coeffs) *coeffs = getSection(h, 0);
+	Samples out = input;
+	if (sosProcessBuffer(h, out.data(), out.data(), (int)out.size(), 1,
+	                     (realtype)hz) != OKAY)
+		throw std::runtime_error("sosProcessBuffer failed");
+	sosFreeUp(&h);
+	return out;
+}
+
+void rateSwitchStability()
+{
+	// Deterministic input: a 1 kHz tone plus a decaying impulse train.
+	Samples input(4800);
+	for (int i = 0; i < (int)input.size(); ++i)
+		input[i] = 0.5f * (float)std::sin(tau * 1000.0 * i / rate) +
+		           (i % 240 == 0 ? 0.25f : 0.0f);
+
+	SectionCoeffs c48, c441;
+	Samples first = sosRunParametric(rate, input, &c48);
+	Samples again = sosRunParametric(rate, input, nullptr);
+	check(first.size() == again.size() &&
+	          std::equal(first.begin(), first.end(), again.begin()),
+	      "48k re-derivation is bit-identical", 0.0);
+	Samples at441 = sosRunParametric(44100, input, &c441);
+	double coeffShift = std::max({std::abs(c48.b0 - c441.b0),
+	                              std::abs(c48.b1 - c441.b1),
+	                              std::abs(c48.a1 - c441.a1),
+	                              std::abs(c48.a2 - c441.a2)});
+	check(coeffShift > 1e-6, "44.1k re-derives different coefficients", coeffShift);
+	double outDiff = 0.0;
+	bool finite = true;
+	for (std::size_t i = 0; i < first.size(); ++i) {
+		outDiff = std::max(outDiff, std::abs(first[i] - at441[i]));
+		finite = finite && std::isfinite(at441[i]);
+	}
+	check(finite, "44.1k output is finite", outDiff);
+	check(outDiff > 1e-6, "44.1k output differs from 48k (rate really applied)", outDiff);
+
+	// Unity path: a boosted section must record response 0 and flag off
+	// once sosSetSectionUnityGain runs, so a later re-derivation cannot
+	// resurrect the stale boost.
+	SosLog log;
+	PT_HANDLE *h = nullptr;
+	if (sosNew(&h, &log, 2) != OKAY)
+		throw std::runtime_error("sosNew failed");
+	if (filtSosParametric(h, 0, (realtype)rate, 1000.0f, 6.0f, 1.0f) != OKAY)
+		throw std::runtime_error("filtSosParametric failed");
+	realtype *response = nullptr;
+	if (sosGetCenterFreqResponseArray(h, &response) != OKAY || response == nullptr)
+		throw std::runtime_error("sosGetCenterFreqResponseArray failed");
+	check(response[0] == 6.0f, "boost recorded before unity", response[0]);
+	if (sosSetSectionUnityGain(h, 0, IS_TRUE) != OKAY)
+		throw std::runtime_error("sosSetSectionUnityGain failed");
+	check(response[0] == 0.0f, "unity clears stored response", response[0]);
+	check(getSection(h, 0).on == IS_FALSE, "unity clears section_on_flag", 0.0);
+	sosFreeUp(&h);
+}
+
+void shelfRecurrence()
+{
+	// A shelf section has a1 != b1, unlike a peaking section. The old
+	// generic processSection used b1 for both terms; this test fails
+	// against that recurrence and passes with s1 <- b1*x - a1*y + s2.
+	SosLog log;
+	PT_HANDLE *h = nullptr;
+	if (sosNew(&h, &log, 2) != OKAY)
+		throw std::runtime_error("sosNew failed");
+	if (filtSosShelf(h, 0, FILT_HI_SHELF, (realtype)rate, 1000.0f, 6.0f) != OKAY)
+		throw std::runtime_error("filtSosShelf failed");
+	SectionCoeffs c = getSection(h, 0);
+	check(std::abs(c.a1 - c.b1) > 1e-4, "shelf section has a1 != b1",
+	      std::abs(c.a1 - c.b1));
+
+	Samples input(512);
+	unsigned state = 12345;
+	for (int i = 0; i < (int)input.size(); ++i) {
+		state = state * 1664525u + 1013904223u;
+		input[i] = (float)((state >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+	}
+	input[0] = 1.0f;
+	Samples out = input;
+	if (sosProcessBuffer(h, out.data(), out.data(), (int)out.size(), 1,
+	                     (realtype)rate) != OKAY)
+		throw std::runtime_error("sosProcessBuffer failed");
+	sosFreeUp(&h);
+
+	double s1 = 0.0, s2 = 0.0, maxErr = 0.0;
+	for (std::size_t i = 0; i < input.size(); ++i) {
+		const double x = input[i];
+		const double y = s1 + (double)c.b0 * x;
+		s1 = (double)c.b1 * x - (double)c.a1 * y + s2;
+		s2 = (double)c.b2 * x - (double)c.a2 * y;
+		maxErr = std::max(maxErr, std::abs(y - out[i]));
+	}
+	check(maxErr < 1e-4, "shelf output matches corrected DF-II transposed recurrence", maxErr);
+}
 } // namespace
 
 int main()
@@ -817,6 +946,8 @@ int main()
 		spectrum();
 		meterDelay();
 		highRates();
+		rateSwitchStability();
+		shelfRecurrence();
 		check(regShimRtLockCount() == 0, "processing never locks the registry", regShimRtLockCount());
 	} catch (const std::exception &error) {
 		std::fprintf(stderr, "FAIL %s\n", error.what());
