@@ -2309,3 +2309,190 @@ fn a_missing_custom_preset_keeps_its_complete_eq_layout_in_the_engine_and_ui() {
     assert_eq!(engine.borrow().freqs, saved.eq_freqs[..BAND_COUNT]);
     assert_eq!(engine.borrow().eq.last(), Some(&(7, -5.125)));
 }
+
+#[test]
+fn output_display_rewrites_raw_sink_strings_like_the_reference() {
+    use saucefx_ui::binding::{automatic_detail, device_display, output_display};
+    // Suffix scrub + built-in mapping (Selectors.tsx:92-110).
+    assert_eq!(
+        device_display("Headphones — Built-in Audio Analog Stereo"),
+        (
+            "Headphones".to_string(),
+            "Built-in headphone jack".to_string()
+        )
+    );
+    assert_eq!(
+        device_display("Built-in Audio Analog Stereo"),
+        ("Speakers".to_string(), "Built-in audio".to_string())
+    );
+    // Raw sink names become friendly device labels.
+    assert_eq!(
+        device_display("alsa_output.usb-DAC.analog-stereo"),
+        ("USB audio device".to_string(), "Audio output".to_string())
+    );
+    assert_eq!(
+        device_display("bluez_output.AA_BB_CC.1"),
+        (
+            "Bluetooth audio device".to_string(),
+            "Audio output".to_string()
+        )
+    );
+    assert_eq!(
+        device_display("alsa_output.pci-0000.analog-stereo"),
+        ("Audio device".to_string(), "Audio output".to_string())
+    );
+    // Connection inference overrides the detail; raw labels become
+    // saved-device names (Selectors.tsx:129-137).
+    assert_eq!(
+        output_display(
+            "Analog Output — USB DAC Analog Stereo",
+            "alsa_output.usb-DAC.analog-stereo",
+            true
+        ),
+        ("USB DAC".to_string(), "USB audio".to_string())
+    );
+    assert_eq!(
+        output_display(
+            "alsa_output.usb-DAC.analog-stereo",
+            "alsa_output.usb-DAC.analog-stereo",
+            true
+        ),
+        ("Saved USB device".to_string(), "USB audio".to_string())
+    );
+    assert_eq!(
+        output_display("bluez_output.AA_BB_CC.1", "bluez_output.AA_BB_CC.1", true),
+        (
+            "Saved Bluetooth device".to_string(),
+            "Bluetooth audio".to_string()
+        )
+    );
+    // Unavailable rows get the not-connected detail.
+    assert_eq!(
+        output_display(
+            "Headphones — Built-in Audio Analog Stereo",
+            "alsa_output.pci.analog-stereo",
+            false
+        ),
+        (
+            "Headphones".to_string(),
+            "Plug in wired headphones to use".to_string()
+        )
+    );
+    assert_eq!(
+        output_display(
+            "HDMI — Display Audio Digital Stereo",
+            "alsa_output.pci.hdmi-stereo",
+            false
+        ),
+        ("HDMI".to_string(), "Connect this device to use".to_string())
+    );
+    // Automatic caption: active vs waiting (Selectors.tsx:115-121).
+    assert_eq!(
+        automatic_detail(Some("Headphones — Built-in Audio Analog Stereo")),
+        "Using Headphones · switches automatically"
+    );
+    assert_eq!(automatic_detail(None), "No audio device connected");
+    assert_eq!(
+        automatic_detail(Some("Waiting for an audio device")),
+        "No audio device connected"
+    );
+}
+
+#[test]
+fn disconnected_saved_device_names_the_fallback_in_use() {
+    let engine = Rc::new(RefCell::new(MockEngine::default()));
+    let mut binding = UiBinding::default();
+    binding.set_engine(Rc::clone(&engine) as Rc<RefCell<dyn saucefx_ui::binding::Engine>>);
+    // Choose a USB device, then refresh without it: the inserted row is
+    // a disabled saved-device row naming the fallback (Test speakers).
+    let mut rows = binding.output_rows().to_vec();
+    rows.insert(
+        2,
+        MenuRow::output(
+            "alsa_output.usb-DAC.analog-stereo",
+            "USB audio",
+            "alsa_output.usb-DAC.analog-stereo",
+            "analog-stereo",
+            true,
+        ),
+    );
+    assert!(binding.refresh_outputs(rows));
+    assert!(binding.choose_output(2));
+    let mut gone = binding.output_rows().to_vec();
+    gone.retain(|row| row.output_name != "alsa_output.usb-DAC.analog-stereo");
+    assert!(binding.refresh_outputs(gone));
+    let selected = &binding.output_rows()[binding.selected_output()];
+    assert_eq!(selected.label, "Saved USB device");
+    assert_eq!(selected.detail, "Not connected · using Test speakers");
+    assert!(selected.disabled);
+    assert_eq!(binding.output_name(), "Saved USB device");
+}
+
+#[test]
+fn disconnected_saved_device_without_fallback_reports_no_other_device() {
+    let engine = Rc::new(RefCell::new(MockEngine::default()));
+    let mut binding = UiBinding::default();
+    binding.set_engine(Rc::clone(&engine) as Rc<RefCell<dyn saucefx_ui::binding::Engine>>);
+    let mut rows = binding.output_rows().to_vec();
+    rows.insert(
+        2,
+        MenuRow::output(
+            "alsa_output.usb-DAC.analog-stereo",
+            "USB audio",
+            "alsa_output.usb-DAC.analog-stereo",
+            "analog-stereo",
+            true,
+        ),
+    );
+    assert!(binding.refresh_outputs(rows));
+    assert!(binding.choose_output(2));
+    // Only Automatic + direct playback remain: no fallback device.
+    let only = vec![
+        MenuRow::group("WITH SAUCEFX EFFECTS"),
+        MenuRow::output("Automatic", "No audio device connected", "", "", true),
+        MenuRow::group("WITHOUT EFFECTS"),
+        MenuRow::direct(),
+    ];
+    assert!(binding.refresh_outputs(only));
+    let selected = &binding.output_rows()[binding.selected_output()];
+    assert_eq!(
+        selected.detail,
+        "Not connected · no other audio device available"
+    );
+}
+
+#[test]
+fn unavailable_preferred_row_is_disabled_and_refuses_selection() {
+    let engine = Rc::new(RefCell::new(MockEngine::default()));
+    let mut binding = UiBinding::default();
+    binding.set_engine(Rc::clone(&engine) as Rc<RefCell<dyn saucefx_ui::binding::Engine>>);
+    assert!(binding.choose_output(2)); // Test speakers
+    let calls = engine.borrow().outputs.len();
+    // The preferred device comes back flagged unavailable.
+    let mut rows = binding.output_rows().to_vec();
+    for row in rows.iter_mut() {
+        if row.output_name == "alsa_output.test-speakers" {
+            row.disabled = true;
+            row.detail = "Connect this device to use".to_string();
+        }
+    }
+    assert!(binding.refresh_outputs(rows));
+    let index = binding
+        .output_rows()
+        .iter()
+        .position(|row| row.output_name == "alsa_output.test-speakers")
+        .unwrap();
+    assert_eq!(
+        binding.output_rows()[index].detail,
+        "Not connected · using Test headphones"
+    );
+    assert!(
+        !binding.choose_output(index),
+        "disabled rows refuse selection"
+    );
+    assert_eq!(
+        engine.borrow().outputs.len(),
+        calls,
+        "refused selection forwards nothing"
+    );
+}
