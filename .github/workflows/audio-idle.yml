@@ -4,6 +4,9 @@ on:
     branches: [main]
     paths:
       - src/**
+      # The audio bridge is built by crates/saucefx-host (fxpw.rs FFI), so
+      # host/crate changes can affect idle behavior too.
+      - crates/**
       - dsp/**
       - audiopassthru/**
       - presets/**
