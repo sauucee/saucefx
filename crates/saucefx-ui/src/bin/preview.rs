@@ -94,14 +94,50 @@ fn apply_scene(binding: &mut UiBinding, scene: &str) {
     }
 }
 
-fn main() {
-    let scene = std::env::var("SAUCEFX_PREVIEW_SCENE").unwrap_or_else(|_| "default".into());
-    let exit_ms = std::env::var("SAUCEFX_PREVIEW_EXIT_MS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .unwrap_or(4_000);
+/// Exit delay used when `SAUCEFX_PREVIEW_EXIT_MS` is unset or unusable.
+const DEFAULT_EXIT_MS: u64 = 4_000;
 
-    let window = AppWindow::new().expect("create the Slint window");
+/// The preview's configuration, parsed from its two environment inputs.
+/// Pure so the headless tests can cover it without a display: an unset
+/// or empty scene means `default`, and an unset, empty, negative, or
+/// otherwise unparseable exit delay falls back to [`DEFAULT_EXIT_MS`]
+/// instead of failing — the preview must start cleanly on any input.
+#[derive(Debug, PartialEq, Eq)]
+struct PreviewConfig {
+    scene: String,
+    exit_ms: u64,
+}
+
+fn parse_preview_config(scene: Option<&str>, exit_ms: Option<&str>) -> PreviewConfig {
+    PreviewConfig {
+        scene: scene
+            .filter(|value| !value.is_empty())
+            .unwrap_or("default")
+            .to_string(),
+        exit_ms: exit_ms
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_EXIT_MS),
+    }
+}
+
+/// Print `message` and exit with code 1 instead of panicking. A missing
+/// display (no `AppWindow`, no event loop) is a clean failure, not a
+/// crash, so the preview stays usable as a headless smoke probe.
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("preview: {message}");
+    std::process::exit(1);
+}
+
+fn main() {
+    let PreviewConfig { scene, exit_ms } = parse_preview_config(
+        std::env::var("SAUCEFX_PREVIEW_SCENE").ok().as_deref(),
+        std::env::var("SAUCEFX_PREVIEW_EXIT_MS").ok().as_deref(),
+    );
+
+    let window = match AppWindow::new() {
+        Ok(window) => window,
+        Err(error) => fail(format!("create the Slint window: {error}")),
+    };
     window.set_window_caption("SauceFX Rust UI Preview — no audio connection".into());
     let binding = UiBinding::install(&window);
     apply_scene(&mut binding.borrow_mut(), &scene);
@@ -114,7 +150,9 @@ fn main() {
         let _ = slint::quit_event_loop();
     });
 
-    window.show().expect("show the window");
+    if let Err(error) = window.show() {
+        fail(format!("show the preview window: {error}"));
+    }
 
     if std::env::var("SAUCEFX_PREVIEW_GEOMETRY").is_ok() {
         let position = window.window().position();
@@ -180,5 +218,50 @@ fn main() {
     // `run_event_loop_until_quit` instead of `run_event_loop`: closing the
     // window hides it to a running background (the reference close-to-tray
     // behaviour) instead of ending the process. Only Quit ends the loop.
-    slint::run_event_loop_until_quit().expect("run the Slint event loop");
+    if let Err(error) = slint::run_event_loop_until_quit() {
+        fail(format!("run the Slint event loop: {error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_inputs_use_the_default_scene_and_delay() {
+        assert_eq!(
+            parse_preview_config(None, None),
+            PreviewConfig {
+                scene: "default".into(),
+                exit_ms: DEFAULT_EXIT_MS,
+            }
+        );
+    }
+
+    #[test]
+    fn empty_scene_falls_back_to_default() {
+        assert_eq!(parse_preview_config(Some(""), Some("250")).scene, "default");
+    }
+
+    #[test]
+    fn named_scene_and_valid_delay_are_used_verbatim() {
+        assert_eq!(
+            parse_preview_config(Some("eq-impulse"), Some("0")),
+            PreviewConfig {
+                scene: "eq-impulse".into(),
+                exit_ms: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn bad_exit_delay_falls_back_instead_of_failing() {
+        for raw in ["", "-1", "soon", "4.5"] {
+            assert_eq!(
+                parse_preview_config(Some("eq"), Some(raw)).exit_ms,
+                DEFAULT_EXIT_MS,
+                "exit_ms={raw:?} should fall back"
+            );
+        }
+    }
 }
