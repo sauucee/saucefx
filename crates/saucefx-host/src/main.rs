@@ -1729,10 +1729,9 @@ fn run_boot_phase(
             *startup.borrow_mut() = fxpw::Startup::new();
         });
     }
-    if let Some(path) = restart::ack_path_from_env_value(
-        std::env::var_os(restart::ACK_PATH_ENV).as_deref(),
-    )
-    .and_then(|path| confined_restart_path(path.as_os_str(), &state))
+    if let Some(path) =
+        restart::ack_path_from_env_value(std::env::var_os(restart::ACK_PATH_ENV).as_deref())
+            .and_then(|path| confined_restart_path(path.as_os_str(), &state))
     {
         acknowledge_restart(
             window.as_weak(),

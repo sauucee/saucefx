@@ -77,11 +77,7 @@ fn shell_uses_the_reference_dimensions_and_spacing() {
 
     let header = ui("header.slint");
     assert_contains("header.slint", &header, "height: Layout.header-height");
-    assert_contains(
-        "header.slint",
-        &header,
-        "frontend/public/saucefx-mark.svg",
-    );
+    assert_contains("header.slint", &header, "frontend/public/saucefx-mark.svg");
     for label in ["SauceFX", "AUDIO ENHANCER"] {
         assert_contains("header.slint", &header, label);
     }
@@ -206,7 +202,11 @@ fn dialogs_carry_the_full_reference_controls() {
     assert_contains("save-preset.slint", &save, "width: 424px");
     // styles.css .text-input:focus: accent border plus the 3px accent-wash
     // box-shadow ring; the dialog auto-focuses the field on open.
-    assert_contains("save-preset.slint", &save, "field.has-focus ? Palette.accent-border");
+    assert_contains(
+        "save-preset.slint",
+        &save,
+        "field.has-focus ? Palette.accent-border",
+    );
     assert_contains("save-preset.slint", &save, "Palette.accent-wash");
 }
 
@@ -234,7 +234,11 @@ fn header_icons_keep_the_measured_boxes() {
     // 1040 - 171 - 12 = 857 and (52 - 30) / 2 = 11 centred in the bar;
     // measure/icons.json `lucide-power`: a 13x13 glyph centred in the pill.
     assert_contains("header.slint", &header, "width: 58px;");
-    assert_contains("header.slint", &header, "height: Layout.power-control-height;");
+    assert_contains(
+        "header.slint",
+        &header,
+        "height: Layout.power-control-height;",
+    );
     assert_contains("header.slint", &header, "width: 13px;");
     assert_contains("header.slint", &header, "height: 13px;");
     assert_contains("header.slint", &header, "y: (parent.height - 13px) / 2");

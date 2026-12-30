@@ -19,11 +19,11 @@ use std::rc::Rc;
 use saucefx_core::settings::ThemeMode;
 use saucefx_core::state::{BAND_COUNT, EFFECT_COUNT};
 use saucefx_core::updates::UpdateStatus;
-use saucefx_ui::binding::{eq_curve_commands, UiBinding};
 use saucefx_ui::AppWindow;
-use slint::platform::{PointerEventButton, WindowEvent};
+use saucefx_ui::binding::{UiBinding, eq_curve_commands};
 use slint::ComponentHandle;
 use slint::Model;
+use slint::platform::{PointerEventButton, WindowEvent};
 
 /// Absolute x of the drawn EQ chart, taken from the protected reference DOM
 /// (`visual-013/reference-013-rects.json`): the `.eq-chart` box starts at 324

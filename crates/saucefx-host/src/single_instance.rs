@@ -654,7 +654,11 @@ mod tests {
             until(|| first.consume_show());
             first.first_window_result(false);
             until(|| first.handoff_requested() || peer.is_finished());
-            assert_eq!(first.handoff_requested(), true, "desktop missed the failed login");
+            assert_eq!(
+                first.handoff_requested(),
+                true,
+                "desktop missed the failed login"
+            );
             assert_eq!(peer.is_finished(), false);
             assert_eq!(start(desktop.as_deref()).is_none(), true);
             first.release();
@@ -1077,7 +1081,11 @@ mod tests {
                 .is_none()
         );
         drop(gate);
-        assert_eq!(child.join().unwrap().is_none(), true, "replacement missed Quit");
+        assert_eq!(
+            child.join().unwrap().is_none(),
+            true,
+            "replacement missed Quit"
+        );
         assert_eq!(quit_request_file(state).exists(), false);
     }
 
@@ -1099,7 +1107,11 @@ mod tests {
             assert_eq!(old.consume_quit(), true);
             assert_eq!(old.cancel_restart(), true);
             old.release();
-            assert_eq!(child.join().unwrap().is_none(), true, "replacement missed Quit");
+            assert_eq!(
+                child.join().unwrap().is_none(),
+                true,
+                "replacement missed Quit"
+            );
             assert_eq!(quit_request_file(state).exists(), false);
             assert_eq!(quit_request_file(&old.requests).exists(), false);
         }
@@ -1120,7 +1132,11 @@ mod tests {
                 .is_none()
         );
         old.release();
-        assert_eq!(child.join().unwrap().is_none(), true, "replacement missed Quit");
+        assert_eq!(
+            child.join().unwrap().is_none(),
+            true,
+            "replacement missed Quit"
+        );
         assert_eq!(quit_request_file(state).exists(), false);
         assert_eq!(quit_request_file(&old.requests).exists(), false);
     }
@@ -1222,7 +1238,10 @@ mod tests {
         assert_eq!(old.consume_quit(), false);
         let broken = state.join("broken");
         fs::create_dir_all(lock_file(&broken)).unwrap();
-        assert_eq!(Instance::claim(&broken, Some(state), request, Duration::ZERO).is_err(), true);
+        assert_eq!(
+            Instance::claim(&broken, Some(state), request, Duration::ZERO).is_err(),
+            true
+        );
         assert_eq!(ready.exists(), false);
     }
 
