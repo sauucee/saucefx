@@ -80,6 +80,9 @@ jobs:
           xvfb-run -a cargo test --workspace --locked --jobs 2 \
             --no-default-features --features saucefx-host/renderer-skia,saucefx-ui/renderer-skia \
             -- --test-threads=1
+          # Exercise the C++ EQ registry shim (src/shims/reg_linux.cpp) on
+          # every package build; audio-idle.yml runs it headless on PRs.
+          make -C src -j2 test-eq-registry
 
       - name: Test direct-playback output restore
         env:

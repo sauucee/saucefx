@@ -63,7 +63,13 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
 
-      - name: Include signed update repository without replacing the site
+      # Release contract: the deployed update feed must be the signed
+      # repository verified at release time. verify-repository.py checks the
+      # summary/app-commit signatures against the committed public key and
+      # that app-commit.txt(.sig) are present; run it on the exact tree that
+      # will be published so a mismatch fails this job and the deploy job
+      # (needs: build) never runs.
+      - name: Verify the signed update repository before publishing
         working-directory: .
         env:
           EXPECTED_COMMIT: ${{ inputs.update_commit }}
@@ -72,11 +78,16 @@ jobs:
             git fetch --depth=1 origin flatpak-repository
             mkdir -p site/dist/flatpak
             git archive FETCH_HEAD | tar -x -C site/dist/flatpak
-          fi
-          if [ -n "$EXPECTED_COMMIT" ]; then
-            test "$(< site/dist/flatpak/app-commit.txt)" = "$EXPECTED_COMMIT"
-            test -s site/dist/flatpak/summary.sig
-            test -s site/dist/flatpak/app-commit.txt.sig
+            python3 -I packaging/native/flatpak/verify-repository.py \
+              site/dist/flatpak packaging/keys/saucefx-flatpak.gpg
+            if [ -n "$EXPECTED_COMMIT" ]; then
+              test "$(< site/dist/flatpak/app-commit.txt)" = "$EXPECTED_COMMIT"
+            fi
+          elif [ -n "$EXPECTED_COMMIT" ]; then
+            # A release-triggered deployment must carry the signed feed; an
+            # empty one would silently publish the site without updates.
+            echo '::error::update_commit was requested but no flatpak-repository branch exists'
+            exit 1
           fi
 
       - name: Upload Pages artifact

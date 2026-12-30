@@ -181,7 +181,7 @@ test-audio-latency: $(AUDIO_LATENCY_TEST)
 	$(AUDIO_LATENCY_TEST)
 
 # The digital-silence gate is header-only in the bridge; its regression
-# test builds standalone (it was never wired into `make test`).
+# test builds standalone and is wired into `make test` via test-silence-gate.
 SILENCE_GATE_TEST := $(BIN)/silencegatetest
 
 $(SILENCE_GATE_TEST): $(SRC_DIR)/harness/silencegatetest.cpp | $(BIN)
