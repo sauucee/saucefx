@@ -1,5 +1,6 @@
 Name:           saucefx
-Version:        0.3.10
+# build-rpm.sh seds this version from Cargo.toml at build time
+Version:        0.3.12
 Release:        1%{?dist}
 Summary:        Sound EQ and audio enhancement for Linux (native Rust/Slint UI)
 License:        AGPL-3.0-or-later

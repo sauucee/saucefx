@@ -1310,7 +1310,9 @@ impl UiBinding {
             return;
         }
         for index in 0..EFFECT_COUNT {
+            // An effect already at the baseline needs no engine re-write.
             if let Some(value) = self.state.applied_effect(index)
+                && self.state.effect(index) != Some(value)
                 && self.state.set_effect(index, value).is_ok()
             {
                 self.forward_effect(index);
@@ -1326,7 +1328,9 @@ impl UiBinding {
             return;
         }
         for index in 0..BAND_COUNT {
+            // A band already at the baseline needs no engine re-write.
             if let Some(gain) = self.state.applied_eq_gain(index)
+                && self.state.eq_gain(index) != Some(gain)
                 && self.state.set_eq_gain(index, gain).is_ok()
             {
                 self.forward_eq_gain(index);
@@ -1361,6 +1365,10 @@ impl UiBinding {
         let Some(value) = self.state.applied_effect(index) else {
             return EditOutcome::OutOfRange;
         };
+        // Already at the baseline: a no-op reset must not re-write the engine.
+        if self.state.effect(index) == Some(value) {
+            return EditOutcome::Applied;
+        }
         match self.state.set_effect(index, value) {
             Ok(()) => {
                 self.forward_effect(index);
@@ -1380,6 +1388,10 @@ impl UiBinding {
         };
         // The baseline may hold a fractional preset/session gain; restore it
         // exactly rather than snapping it to the manual slider's 1 dB step.
+        // Already at the baseline: a no-op reset must not re-write the engine.
+        if self.state.eq_gain(index) == Some(gain) {
+            return EditOutcome::Applied;
+        }
         match self.state.set_eq_gain(index, gain) {
             Ok(()) => {
                 self.forward_eq_gain(index);
@@ -2422,6 +2434,14 @@ impl UiBinding {
             }};
         }
 
+        // Host-owned callbacks, deliberately NOT wired here: `update-clicked`,
+        // `boot-retry-clicked` and `boot-quit-clicked` (app-window.slint). The
+        // host binary registers handlers for them outside `attach`: after it
+        // returns (update), or before it (boot-retry/boot-quit, in
+        // run_boot_phase). They act while the engine is down (the boot-failed
+        // dialog's Retry/Quit) and the Settings update action. A crate-side
+        // handler would shadow the host's, so they stay unwired. See
+        // crates/saucefx-host/src/main.rs.
         wire!(on_power_toggled, |s: &mut Self| s.toggle_power());
         wire!(on_settings_clicked, |s: &mut Self| s.open_settings());
         wire!(on_settings_closed, |s: &mut Self| s.close_settings());
@@ -2860,6 +2880,9 @@ fn eq_path(gains: &[f32; BAND_COUNT], width: f32) -> String {
 }
 
 /// Build the EQ trace as the source's cubic path in its 1000x200 virtual space.
+/// `_height` is unused on purpose: Slint's `fit: fill` stretches this fixed
+/// 1000x200 viewBox to the chart box, so the trace scales with the panel
+/// height without regenerating points (see equalizer.slint curve Paths).
 pub fn eq_curve_commands(gains: &[f32; BAND_COUNT], width: f32, _height: f32) -> String {
     eq_path(gains, width)
 }

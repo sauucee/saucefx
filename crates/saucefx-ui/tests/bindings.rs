@@ -1330,25 +1330,29 @@ fn equalizer_reset_forwards_bands_only_and_the_rack_keeps_its_own_reset() {
     engine.borrow_mut().effects.clear();
     engine.borrow_mut().eq.clear();
 
-    // The Equalizer panel's reset icon reaches the engine as the 31 gains and
-    // never as effect changes (reference App.tsx handleEqResetAll -> eq-reset).
+    // The Equalizer panel's reset icon re-sends only the bands that left the
+    // baseline, and never effect changes (reference App.tsx handleEqResetAll).
     binding.reset_eq();
     assert!(
         engine.borrow().effects.is_empty(),
         "Reset equalizer must not touch the effect rack"
     );
     let batch = engine.borrow().eq.clone();
-    assert_eq!(batch.len(), BAND_COUNT);
     assert_eq!(
-        batch[2],
+        batch.len(),
+        1,
+        "only the band that left the baseline is re-sent"
+    );
+    assert_eq!(
+        batch[0],
         (2, 0.0),
         "the edited band returns to its baseline"
     );
-    assert_eq!(batch[0], (0, 0.0), "every band is sent, in index order");
     assert_eq!(binding.effects()[0], 9.0, "the rack keeps its edit");
     assert_eq!(binding.eq_gains()[2], 0.0);
 
-    // The rack reset is its own path and never sends band values.
+    // The rack reset is its own path and never sends band values; it re-sends
+    // only the effects that left the baseline.
     engine.borrow_mut().effects.clear();
     engine.borrow_mut().eq.clear();
     binding.reset_effects();
@@ -1356,7 +1360,11 @@ fn equalizer_reset_forwards_bands_only_and_the_rack_keeps_its_own_reset() {
         engine.borrow().eq.is_empty(),
         "the rack reset must not send band changes"
     );
-    assert_eq!(engine.borrow().effects.len(), EFFECT_COUNT);
+    assert_eq!(
+        engine.borrow().effects.len(),
+        1,
+        "only the effect that left the baseline is re-sent"
+    );
     assert_eq!(engine.borrow().effects[0], (0, 0.0));
     assert_eq!(binding.effects()[0], 0.0);
 }
