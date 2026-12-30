@@ -60,7 +60,7 @@ INCLUDES := -I$(SRC_DIR)/include \
 SRCS := $(shell cat $(SRC_DIR)/sources.txt)
 OBJS := $(patsubst %,$(OBJDIR)/%,$(patsubst %.cpp,%.o,$(patsubst %.c,%.o,$(SRCS))))
 
-.PHONY: all run test test-eq-registry test-dsp-signals test-vals-read test-misc test-audio-latency test-silence-gate test-output-routing rt clean
+.PHONY: all run test test-eq-registry test-dsp-signals test-vals-read test-misc test-audio-latency test-silence-gate test-pwbridge test-output-routing rt clean
 
 # make -C src must produce both archives the Rust host links
 # (crates/saucefx-host/build.rs); the bridge half needs
@@ -131,7 +131,7 @@ test-misc: $(MISC_TEST)
 # Sink lifecycle regressions: restart reaping (SIGKILL + relaunch) and
 # live-sibling preservation. Needs pactl, plus unprivileged user/PID
 # namespaces for the restart test; scripts exit 77 when unavailable.
-test: test-eq-registry test-dsp-signals test-vals-read test-misc test-audio-latency test-silence-gate $(BIN)/silencefloor rt test-output-routing
+test: test-eq-registry test-dsp-signals test-vals-read test-misc test-audio-latency test-silence-gate test-pwbridge $(BIN)/silencefloor rt test-output-routing
 	@bash $(SRC_DIR)/harness/sinkrestarttest.sh "$(abspath $(RT))"; \
 		rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ]
 	@bash $(SRC_DIR)/harness/sinklivesiblingtest.sh "$(abspath $(RT))"; \
@@ -190,10 +190,21 @@ $(SILENCE_GATE_TEST): $(SRC_DIR)/harness/silencegatetest.cpp | $(BIN)
 test-silence-gate: $(SILENCE_GATE_TEST)
 	$(SILENCE_GATE_TEST)
 
+# Headless pwbridge behavioural tests (ring buffer, sink-tag parsing,
+# output selection, worker pacing, NULL-handle entry points). The test
+# includes fxpw.cpp directly, so link only outputs.o + the DSP archive;
+# linking PWBRIDGE_LIB would duplicate the fxpw symbols.
+$(BIN)/pwbridgetest: $(SRC_DIR)/harness/pwbridgetest.cpp $(BUILD)/pwbridge/outputs.o $(LIB) | $(BIN)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(DEFINES) $(PW_DFLAGS) $(PW_CFLAGS) -o $@ $< \
+		$(BUILD)/pwbridge/outputs.o $(LIB) $(PW_LIBS) -lpthread -lm
+
+test-pwbridge: $(BIN)/pwbridgetest
+	$(BIN)/pwbridgetest
+
 # Track recipe changes and only load dependencies of current build targets.
 # The CLI and each harness compile directly into a binary, with no .o step.
 BINARIES := $(HARNESS) $(EQ_REGISTRY_TEST) $(DSP_SIGNAL_TEST) $(VALS_READ_TEST) $(MISC_TEST) \
-            $(RT) $(OUTPUT_ROUTING_TEST) $(BIN)/silencefloor $(AUDIO_LATENCY_TEST) $(SILENCE_GATE_TEST)
+            $(RT) $(OUTPUT_ROUTING_TEST) $(BIN)/silencefloor $(AUDIO_LATENCY_TEST) $(SILENCE_GATE_TEST) $(BIN)/pwbridgetest
 $(OBJS) $(PW_OBJS) $(BINARIES): Makefile
 DEPS := $(OBJS:.o=.d) $(PW_OBJS:.o=.d) $(addsuffix .d,$(BINARIES))
 -include $(DEPS)
