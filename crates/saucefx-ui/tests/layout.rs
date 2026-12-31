@@ -154,7 +154,7 @@ fn every_effect_label_and_eq_caption_is_the_reference_string() {
     }
     assert_contains(
         "src/binding.rs",
-        binding,
+        &binding,
         "EQ_LABEL_INDICES: [usize; 11] = [0, 4, 7, 10, 13, 16, 18, 21, 24, 27, 30]",
     );
 }

@@ -122,8 +122,10 @@ $(OBJDIR)/src/shims/misc_linux.o: $(SRC_DIR)/shims/misc_linux.cpp | $(OBJDIR)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(DEFINES) $(INCLUDES) -c -o $@ $<
 
+# $(BINARIES) also depend on Makefile (recipe tracking, line above); filter it
+# out of the link inputs or $^ passes it to the linker as an object file.
 $(MISC_TEST): $(SRC_DIR)/harness/misctest.cpp $(OBJDIR)/src/shims/misc_linux.o | $(BIN)
-	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(DEFINES) $(INCLUDES) -o $@ $^ -lm
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(DEFINES) $(INCLUDES) -o $@ $(filter-out Makefile,$^) -lm
 
 test-misc: $(MISC_TEST)
 	$(MISC_TEST)
