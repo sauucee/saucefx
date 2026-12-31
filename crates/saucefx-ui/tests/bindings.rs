@@ -2122,7 +2122,7 @@ fn audio_connected_false_shows_reconnecting_detail() {
     assert!(binding.audio_connected());
     assert_eq!(
         binding.output_detail(),
-        "Chooses a connected headset or speakers",
+        "No audio device connected",
         "the caption shows the selected row's own detail like the reference"
     );
 
@@ -2135,10 +2135,7 @@ fn audio_connected_false_shows_reconnecting_detail() {
     );
 
     binding.set_audio_connected(true);
-    assert_eq!(
-        binding.output_detail(),
-        "Chooses a connected headset or speakers"
-    );
+    assert_eq!(binding.output_detail(), "No audio device connected");
 
     assert!(binding.choose_output(5));
     assert_eq!(binding.output_name(), "Direct playback");
@@ -2166,11 +2163,14 @@ fn refresh_with_no_outputs_keeps_preferred_choice() {
 
     let selected = binding.selected_output();
     let row = &binding.output_rows()[selected];
-    assert_eq!(binding.output_name(), "bluez_output.x");
+    assert_eq!(binding.output_name(), "Saved Bluetooth device");
     assert_eq!(row.output_name, "bluez_output.x");
     assert_eq!(row.output_port, "headset-port");
     assert!(row.disabled, "the unreachable device is shown disabled");
-    assert_eq!(row.detail, "Disconnected");
+    assert_eq!(
+        row.detail,
+        "Not connected · no other audio device available"
+    );
     assert_eq!(
         binding.state().output().preferred_name,
         "bluez_output.x",
