@@ -152,6 +152,17 @@ export component AppWindow inherits Window {
     in property <int> output-first-enabled: -1;
     in property <int> output-last-enabled: -1;
     in property <int> output-initial-highlight: -1;
+    // Per-row keyboard step tables (selectors.slint): one selectable row in
+    // each direction with wrap, and five selectable rows with clamping.
+    in property <[int]> preset-selectable-next;
+    in property <[int]> preset-selectable-prev;
+    in property <[int]> preset-page-next;
+    in property <[int]> preset-page-prev;
+    in property <[int]> output-selectable-next;
+    in property <[int]> output-selectable-prev;
+    in property <[int]> output-page-next;
+    in property <[int]> output-page-prev;
+    in-out property <int> preset-highlight: -1;
     in-out property <int> output-highlight: -1;
     in property <bool> preset-open: false;
     in property <bool> output-open: false;
@@ -210,6 +221,12 @@ export component AppWindow inherits Window {
     callback output-toggle();
     callback preset-chosen(int);
     callback output-chosen(int);
+    // Typeahead: the popup accumulates the prefix and asks the host for the
+    // next selectable row whose label starts with it (forward with wrap). The
+    // host writes the highlight back through output-highlight / the preset
+    // popup's two-way binding; no match leaves it untouched.
+    callback preset-typeahead-requested(string, int);
+    callback output-typeahead-requested(string, int);
     callback first-listen-accept();
     callback first-listen-decline();
     callback settings-clicked();
@@ -407,7 +424,13 @@ export component AppWindow inherits Window {
             entry-offsets: root.preset-entry-offsets;
             first-enabled: root.preset-first-enabled;
             last-enabled: root.preset-last-enabled;
+            selectable-next: root.preset-selectable-next;
+            selectable-prev: root.preset-selectable-prev;
+            page-next: root.preset-page-next;
+            page-prev: root.preset-page-prev;
             initial-highlight: root.preset-initial-highlight;
+            highlight <=> root.preset-highlight;
+            typeahead-requested(prefix, from) => { root.preset-typeahead-requested(prefix, from); }
             activated(i) => { root.preset-chosen(i); }
             pan-refocus: root.pan-refocus;
             dismissed => { root.menu-dismissed(); }
@@ -421,8 +444,13 @@ export component AppWindow inherits Window {
             entry-offsets: root.output-entry-offsets;
             first-enabled: root.output-first-enabled;
             last-enabled: root.output-last-enabled;
+            selectable-next: root.output-selectable-next;
+            selectable-prev: root.output-selectable-prev;
+            page-next: root.output-page-next;
+            page-prev: root.output-page-prev;
             initial-highlight: root.output-initial-highlight;
             highlight <=> root.output-highlight;
+            typeahead-requested(prefix, from) => { root.output-typeahead-requested(prefix, from); }
             activated(i) => { root.output-chosen(i); }
             pan-refocus: root.pan-refocus;
             dismissed => { root.menu-dismissed(); }

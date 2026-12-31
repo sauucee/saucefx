@@ -2078,6 +2078,98 @@ impl UiBinding {
         (first, last)
     }
 
+    fn menu_selectable(row: &MenuRow) -> bool {
+        !row.is_group && !row.disabled
+    }
+
+    /// Per-row keyboard step tables for the popup, mirroring the arrow/page
+    /// semantics: `(next, prev, page-next, page-prev)`.
+    ///
+    /// - `next`/`prev`: the next selectable row in that direction, wrapping
+    ///   past the ends; -1 when no row in the list is selectable.
+    /// - `page-next`/`page-prev`: five selectable rows in that direction,
+    ///   clamping at the first/last selectable row instead of wrapping.
+    ///
+    /// Slint 1.19.1 has no loops and reports a self-referencing pure function
+    /// as a binding loop, so the host computes these once per row change and
+    /// the popup only looks the target up.
+    fn menu_step_tables(
+        rows: &[MenuRow],
+    ) -> (ModelRc<i32>, ModelRc<i32>, ModelRc<i32>, ModelRc<i32>) {
+        let count = rows.len();
+        let selectable: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| Self::menu_selectable(row))
+            .map(|(index, _)| index)
+            .collect();
+        let mut next = vec![-1i32; count];
+        let mut prev = vec![-1i32; count];
+        let mut page_next = vec![-1i32; count];
+        let mut page_prev = vec![-1i32; count];
+        if selectable.is_empty() {
+            return (
+                ModelRc::new(VecModel::from(next)),
+                ModelRc::new(VecModel::from(prev)),
+                ModelRc::new(VecModel::from(page_next)),
+                ModelRc::new(VecModel::from(page_prev)),
+            );
+        }
+        let last_selectable = selectable.len() - 1;
+        for index in 0..count {
+            // Arrow targets: nearest selectable row in each direction, wrapping
+            // to the far end of the selectable list.
+            next[index] = selectable
+                .iter()
+                .copied()
+                .find(|&row| row > index)
+                .unwrap_or(selectable[0]) as i32;
+            prev[index] = selectable
+                .iter()
+                .rev()
+                .copied()
+                .find(|&row| row < index)
+                .unwrap_or(selectable[last_selectable]) as i32;
+            // Page targets: five selectable rows from this row's place in the
+            // selectable list, clamped to its ends. A non-selectable row anchors
+            // on the next selectable row (or the last one).
+            let through = selectable.partition_point(|&row| row <= index);
+            let position = if Self::menu_selectable(&rows[index]) {
+                through - 1
+            } else {
+                through.min(last_selectable)
+            };
+            page_next[index] = selectable[(position + 5).min(last_selectable)] as i32;
+            page_prev[index] = selectable[position.saturating_sub(5)] as i32;
+        }
+        (
+            ModelRc::new(VecModel::from(next)),
+            ModelRc::new(VecModel::from(prev)),
+            ModelRc::new(VecModel::from(page_next)),
+            ModelRc::new(VecModel::from(page_prev)),
+        )
+    }
+
+    /// Typeahead: the next selectable row after `from` whose label starts with
+    /// `prefix` (case-insensitive), searching forward with wrap over the whole
+    /// list. `None` when nothing matches, so the caller keeps the highlight.
+    fn typeahead_target(rows: &[MenuRow], from: i32, prefix: &str) -> Option<i32> {
+        let needle = prefix.to_lowercase();
+        if needle.is_empty() || rows.is_empty() {
+            return None;
+        }
+        let count = rows.len();
+        let start = usize::try_from(from).unwrap_or(count - 1);
+        for step in 1..=count {
+            let index = (start + step) % count;
+            let row = &rows[index];
+            if Self::menu_selectable(row) && row.label.to_lowercase().starts_with(&needle) {
+                return Some(index as i32);
+            }
+        }
+        None
+    }
+
     fn sync_preset_menu(&self, window: &AppWindow) {
         let rows = &self.catalog.presets;
         let entries = window.get_preset_entries();
@@ -2101,6 +2193,11 @@ impl UiBinding {
             let (first, last) = Self::menu_enabled_bounds(rows);
             window.set_preset_first_enabled(first);
             window.set_preset_last_enabled(last);
+            let (next, prev, page_next, page_prev) = Self::menu_step_tables(rows);
+            window.set_preset_selectable_next(next);
+            window.set_preset_selectable_prev(prev);
+            window.set_preset_page_next(page_next);
+            window.set_preset_page_prev(page_prev);
         }
         window.set_preset_initial_highlight(
             self.selected_preset
@@ -2322,6 +2419,11 @@ impl UiBinding {
             let (first, last) = Self::menu_enabled_bounds(&self.catalog.outputs);
             window.set_output_first_enabled(first);
             window.set_output_last_enabled(last);
+            let (next, prev, page_next, page_prev) = Self::menu_step_tables(&self.catalog.outputs);
+            window.set_output_selectable_next(next);
+            window.set_output_selectable_prev(prev);
+            window.set_output_page_next(page_next);
+            window.set_output_page_prev(page_prev);
             window.set_output_initial_highlight(self.selected_output as i32);
             *output_cache = (self.catalog.outputs.clone(), self.selected_output);
         }
@@ -2607,6 +2709,37 @@ impl UiBinding {
                     let mut state = cell.borrow_mut();
                     state.choose_output(index.max(0) as usize);
                     state.sync(&window);
+                }
+            });
+        }
+        // Typeahead: the popup cannot scan labels, so the host resolves the
+        // next selectable match (forward, wrapping) and writes it back into the
+        // highlight the popup is bound to. No match leaves the row alone.
+        {
+            let cell = Rc::clone(&binding);
+            let weak = window.as_weak();
+            window.on_output_typeahead_requested(move |prefix, from| {
+                if let Some(window) = weak.upgrade() {
+                    let state = cell.borrow();
+                    if let Some(index) =
+                        Self::typeahead_target(&state.catalog.outputs, from, &prefix)
+                    {
+                        window.set_output_highlight(index);
+                    }
+                }
+            });
+        }
+        {
+            let cell = Rc::clone(&binding);
+            let weak = window.as_weak();
+            window.on_preset_typeahead_requested(move |prefix, from| {
+                if let Some(window) = weak.upgrade() {
+                    let state = cell.borrow();
+                    if let Some(index) =
+                        Self::typeahead_target(&state.catalog.presets, from, &prefix)
+                    {
+                        window.set_preset_highlight(index);
+                    }
                 }
             });
         }

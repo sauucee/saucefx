@@ -9,7 +9,9 @@ import { Layout, Palette, Typography } from "palette.slint";
 // the value before it highlights its first row. -1 means "no override" (open
 // on the selected row); -2 means "open on the last selectable row".
 export global MenuKeyboard {
-    property <int> open-highlight: -1;
+    // `in-out`: the closed trigger writes it and the popup it opens reads it,
+    // so a plain private property is rejected by the compiler.
+    in-out property <int> open-highlight: -1;
 }
 
 export struct MenuEntry {
@@ -203,10 +205,26 @@ export component MenuPopup inherits Rectangle {
     // finding them needs a scan).
     in property <int> first-enabled: -1;
     in property <int> last-enabled: -1;
+    // Keyboard step tables, one entry per row, computed by the host from the
+    // same rows (Slint 1.19.1 has neither loops nor recursion: a self-
+    // referencing pure function is reported as a binding loop):
+    //   selectable-next[i] / selectable-prev[i]  one selectable row from i,
+    //       wrapping past the ends, -1 when nothing is selectable at all
+    //   page-next[i] / page-prev[i]  five selectable rows from i, clamped at
+    //       the ends (never wrapping)
+    in property <[int]> selectable-next;
+    in property <[int]> selectable-prev;
+    in property <[int]> page-next;
+    in property <[int]> page-prev;
     // Highlight on open: the selected row, like the reference keyboard-open.
     in property <int> initial-highlight: -1;
     callback activated(int);
     callback dismissed();
+    // Typeahead needs a label scan the popup cannot perform; the host finds
+    // the next selectable row whose label starts with `prefix` (searching
+    // forward from `from` with wrap) and writes the highlight back through
+    // the two-way `highlight` binding. No match: the host leaves it alone.
+    callback typeahead-requested(string, int);
     in property <int> pan-refocus;
     changed pan-refocus => { keyboard.focus(); }
     in-out property <int> highlight: -1;
@@ -217,6 +235,9 @@ export component MenuPopup inherits Rectangle {
     // The prefix resets after ~500ms of idle (the timer below) or on any
     // navigation key, so a stray key never carries into the next word.
     private property <string> typeahead-prefix: "";
+    // A named element in a component body is not reachable through `root.`;
+    // it is addressed by its own identifier (same reason `ta`, `keyboard`
+    // and `flick` are used unqualified).
     typeahead-reset-timer := Timer {
         interval: 500ms;
         running: false;
@@ -224,7 +245,7 @@ export component MenuPopup inherits Rectangle {
         // typing never keeps the event loop awake.
         triggered => {
             root.typeahead-prefix = "";
-            root.typeahead-reset-timer.running = false;
+            typeahead-reset-timer.running = false;
         }
     }
 
@@ -256,8 +277,11 @@ export component MenuPopup inherits Rectangle {
         key-pressed(event) => {
             if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
                 root.typeahead-prefix = "";
-                root.typeahead-reset-timer.stop();
-                let index = root.next-enabled(root.highlight, event.text == Key.DownArrow ? 1 : -1);
+                typeahead-reset-timer.stop();
+                let down = event.text == Key.DownArrow;
+                let table = down ? root.selectable-next : root.selectable-prev;
+                let index = root.highlight >= 0 && root.highlight < table.length
+                    ? table[root.highlight] : -1;
                 if (index >= 0) {
                     root.highlight = index;
                     root.reveal-row(index);
@@ -267,10 +291,14 @@ export component MenuPopup inherits Rectangle {
             } else if (event.text == Key.PageDown || event.text == Key.PageUp) {
                 // Page keys move a whole page of selectable rows, skipping
                 // disabled/group rows and clamping at the ends (unlike the
-                // arrow keys, which wrap).
+                // arrow keys, which wrap). The host precomputes the target
+                // for every row.
                 root.typeahead-prefix = "";
-                root.typeahead-reset-timer.stop();
-                let index = root.move-by-page(root.highlight, event.text == Key.PageDown ? 1 : -1);
+                typeahead-reset-timer.stop();
+                let down = event.text == Key.PageDown;
+                let table = down ? root.page-next : root.page-prev;
+                let index = root.highlight >= 0 && root.highlight < table.length
+                    ? table[root.highlight] : -1;
                 if (index >= 0) {
                     root.highlight = index;
                     root.reveal-row(index);
@@ -279,7 +307,7 @@ export component MenuPopup inherits Rectangle {
                 reject
             } else if (event.text == Key.Home || event.text == Key.End) {
                 root.typeahead-prefix = "";
-                root.typeahead-reset-timer.stop();
+                typeahead-reset-timer.stop();
                 let index = event.text == Key.Home ? root.first-enabled : root.last-enabled;
                 if (index >= 0) {
                     root.highlight = index;
@@ -300,15 +328,12 @@ export component MenuPopup inherits Rectangle {
                 return accept;
             } else if (root.is-typeahead-char(event.text)) {
                 // Typeahead: accumulate the printable character into the prefix
-                // and jump to the next enabled row it matches. A prefix that
-                // matches nothing keeps the current highlight.
+                // and ask the host for the next row it matches. A prefix that
+                // matches nothing keeps the current highlight (the host does
+                // not touch it).
                 root.typeahead-prefix = root.typeahead-prefix + event.text.to-lowercase();
                 root.restart-typeahead-timer();
-                let index = root.typeahead-target(root.highlight, root.typeahead-prefix);
-                if (index >= 0) {
-                    root.highlight = index;
-                    root.reveal-row(index);
-                }
+                root.typeahead-requested(root.typeahead-prefix, root.highlight);
                 return accept;
             } else {
                 reject
@@ -423,67 +448,11 @@ export component MenuPopup inherits Rectangle {
         }
     }
 
-    pure function wrap(index: int) -> int {
-        let total = root.entries.length;
-        return index < 0 ? total - 1 : (index >= total ? 0 : index);
-    }
-
-    pure function selectable(index: int) -> bool {
-        return index >= 0 && index < root.entries.length
-            && !root.entries[index].is-group && !root.entries[index].disabled;
-    }
-
-    // Full-list scan for the next selectable row in `direction`, wrapping
-    // past the ends like the arrow keys always have. Slint pure functions
-    // cannot loop, so the scan recurses with a `remaining` budget of one
-    // full pass over the list: a run of non-selectable rows of any length
-    // (groups, disabled devices) is skipped, and -1 is returned only when
-    // no row in the list is selectable. Verified against the vendored
-    // Slint 1.19.1 compiler: pure functions lower to ordinary Rust
-    // methods, and the purity check tolerates the self-reference.
-    pure function next-enabled-scan(from: int, direction: int, remaining: int) -> int {
-        if (remaining <= 0) { return -1; }
-        let candidate = wrap(from + direction);
-        if (selectable(candidate)) { return candidate; }
-        return next-enabled-scan(candidate, direction, remaining - 1);
-    }
-
-    pure function next-enabled(start: int, direction: int) -> int {
-        return next-enabled-scan(start, direction, root.entries.length);
-    }
-
-    // Like next-enabled, but without wrap: -1 when the walk runs off the
-    // end of the list. Paging uses this so a page stops at the last (or
-    // first) selectable row instead of cycling back to the top.
-    pure function next-enabled-clamped-scan(from: int, direction: int, remaining: int) -> int {
-        if (remaining <= 0) { return -1; }
-        let candidate = from + direction;
-        if (candidate < 0 || candidate >= root.entries.length) { return -1; }
-        if (selectable(candidate)) { return candidate; }
-        return next-enabled-clamped-scan(candidate, direction, remaining - 1);
-    }
-
-    pure function next-enabled-clamped(start: int, direction: int) -> int {
-        return next-enabled-clamped-scan(start, direction, root.entries.length);
-    }
-
-    // PageUp/PageDown: walk five selectable rows in one direction, skipping
-    // disabled/group rows via next-enabled-clamped, and clamp at the ends:
-    // when fewer than five steps remain, the page lands on the last (or
-    // first) selectable row instead of wrapping. The popup has no
-    // visible-row count in scope, so the parity note pages by five.
-    pure function move-by-page(start: int, direction: int) -> int {
-        let s1 = next-enabled-clamped(start, direction);
-        if (s1 < 0) { return start; }
-        let s2 = next-enabled-clamped(s1, direction);
-        if (s2 < 0) { return s1; }
-        let s3 = next-enabled-clamped(s2, direction);
-        if (s3 < 0) { return s2; }
-        let s4 = next-enabled-clamped(s3, direction);
-        if (s4 < 0) { return s3; }
-        let s5 = next-enabled-clamped(s4, direction);
-        return s5 < 0 ? s4 : s5;
-    }
+    // Arrow/page stepping and typeahead are resolved by the host (see
+    // binding.rs: menu_step_tables and typeahead_target): Slint 1.19.1 has no
+    // loops and reports a self-referencing pure function as a binding loop,
+    // so the popup looks the next row up in a per-row table instead of
+    // scanning for it.
 
     // A typeahead character is a printable text key. The navigation, editing and
     // modifier keys all carry control codes below ' ' or the F-key/function
@@ -492,30 +461,6 @@ export component MenuPopup inherits Rectangle {
     // without a per-character codepoint table.
     pure function is-typeahead-char(text: string) -> bool {
         return text != "" && text >= " " && text < "\u{f700}";
-    }
-
-    // Whether one row is an enabled candidate for `prefix` (already lowercased).
-    pure function typeahead-candidate(index: int, prefix: string) -> bool {
-        return selectable(index)
-            && root.entries[index].label.to-lowercase().starts-with(prefix);
-    }
-
-    // Typeahead target: the next enabled row whose label starts with `prefix`
-    // (case-insensitive), searched forward from `start` with wrap, exactly like
-    // the arrow-key walk. Slint pure functions cannot loop, so the scan recurses
-    // over the whole list with a `remaining` budget of one full pass: a match
-    // more than a handful of rows ahead (long device lists, user presets) is
-    // still found. A prefix that matches nothing returns -1 and the caller
-    // keeps the current highlight.
-    pure function typeahead-scan(from: int, prefix: string, remaining: int) -> int {
-        if (remaining <= 0) { return -1; }
-        let candidate = wrap(from + 1);
-        if (typeahead-candidate(candidate, prefix)) { return candidate; }
-        return typeahead-scan(candidate, prefix, remaining - 1);
-    }
-
-    pure function typeahead-target(start: int, prefix: string) -> int {
-        return typeahead-scan(start, prefix.to-lowercase(), root.entries.length);
     }
 
     // Keep the highlighted row inside the flick view, like the reference
@@ -540,8 +485,8 @@ export component MenuPopup inherits Rectangle {
     // only re-arms when `running` actually changes, and `restart()` is a no-op
     // on a timer that never ran, so drive the false -> true transition by hand.
     function restart-typeahead-timer() {
-        root.typeahead-reset-timer.running = false;
-        root.typeahead-reset-timer.running = true;
+        typeahead-reset-timer.running = false;
+        typeahead-reset-timer.running = true;
     }
 
     init => {
@@ -559,6 +504,11 @@ export component MenuPopup inherits Rectangle {
         } else if (root.initial-highlight >= 0) {
             root.highlight = root.initial-highlight;
             root.reveal-row(root.initial-highlight);
+        } else {
+            // The highlight is two-way bound to the window (the host writes
+            // typeahead matches back through it), so a recreated popup would
+            // otherwise inherit the row the previous open left behind.
+            root.highlight = -1;
         }
     }
 }

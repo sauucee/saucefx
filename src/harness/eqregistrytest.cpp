@@ -1332,10 +1332,54 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 		 * keys byFidelity and EQ\Band1, so track the last value written to
 		 * each shared key per writer. Record values only after writes complete
 		 * to avoid the race where a writer's last write lands after another's. */
-		std::atomic<long long> last_shared_int[2] = {{-1, -1}};
-		std::atomic<long long> last_shared_band[2] = {{-1, -1}};
+		std::atomic<long long> last_shared_int[2];
+		std::atomic<long long> last_shared_band[2];
+		for (auto &v : last_shared_int)
+			v.store(-1);
+		for (auto &v : last_shared_band)
+			v.store(-1);
 		std::mutex nonhot_mtx;
 		std::set<std::string> nonhot_seen;
+
+		/* Validators for the two encodings a reader can legitimately see:
+		 * a writer's own value, and the shared-key value written by writers
+		 * 0/1. Writer 0's own int key (byFidelity) and own band key
+		 * (EQ\\Band1) are themselves the shared keys, so both encodings are
+		 * legal there; writer 1's byAmbience is byFidelity's neighbour but
+		 * is never the shared key, so only its own encoding is legal. */
+		auto validOwnInt = [&](int w, long long enc) {
+			const long long seq = (enc % 1000000) / 100;
+			return enc / 1000000 == w && seq >= 1 && seq <= kIters &&
+			       enc % 100 == seq % 89;
+		};
+		auto validSharedInt = [&](long long enc) {
+			const long long owner = (enc - 10000000) / 1000000;
+			const long long seq = (enc % 1000000) / 100;
+			return owner >= 0 && owner <= 1 && seq >= 1 && seq <= kIters &&
+			       enc % 100 == seq % 89;
+		};
+		auto validOwnBand = [&](long long hundredths) {
+			const long long seq = hundredths / 100;
+			return seq >= 1 && seq <= kIters &&
+			       hundredths % 100 == seq % 97;
+		};
+		auto validSharedBand = [&](long long hundredths) {
+			const long long owner = (hundredths - 1000000) / 1000000;
+			const long long seq = (hundredths % 1000000) / 100;
+			return owner >= 0 && owner <= 1 && seq >= 1 && seq <= kIters &&
+			       hundredths % 100 == seq % 97;
+		};
+		/* byFidelity is also writer 0's own int key, so a plain
+		 * writer-0 encoding (no 10000000 prefix) is legal there too. */
+		auto validFidelityInt = [&](long long enc) {
+			return validOwnInt(0, enc) || validOwnInt(1, enc) ||
+			       validSharedInt(enc);
+		};
+		/* EQ\Band1 is also writer 0's own band key, so a plain
+		 * writer-0 band value is legal there too. */
+		auto validBand1 = [&](long long hundredths) {
+			return validOwnBand(hundredths) || validSharedBand(hundredths);
+		};
 
 		auto band_value = [](long long hundredths) {
 			return std::to_string(hundredths / 100) + "." +
@@ -1431,9 +1475,11 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 						++violations;
 					} else if (exists) {
 						const long long enc = std::wcstoll(buf, nullptr, 10);
-						const long long seq = (enc % 1000000) / 100;
-						if (enc / 1000000 != w || seq < 1 || seq > kIters ||
-						    enc % 100 != seq % 89)
+						const bool own = validOwnInt(w, enc);
+						/* w == 0 owns byFidelity, which is also the shared
+						 * key; w == 1 owns byAmbience, not the shared key. */
+						const bool shared = (w == 0) && validSharedInt(enc);
+						if (!own && !shared)
 							++violations;
 					}
 					/* Absent is legitimate before the first write. */
@@ -1445,9 +1491,9 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 					} else if (exists) {
 						const long long hundredths =
 							std::llround(std::wcstod(buf, nullptr) * 100.0);
-						const long long seq = hundredths / 100;
-						if (seq < 1 || seq > kIters ||
-						    hundredths % 100 != seq % 97)
+						const bool own = validOwnBand(hundredths);
+						const bool shared = (w == 0) && validSharedBand(hundredths);
+						if (!own && !shared)
 							++violations;
 					}
 				}
@@ -1464,11 +1510,7 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 						++violations;
 					} else if (exists) {
 						const long long enc = std::wcstoll(buf, nullptr, 10);
-						const long long owner = (enc - 10000000) / 1000000;
-						const long long seq = (enc % 1000000) / 100;
-						if (owner < 0 || owner > 1 ||
-						    seq < 1 || seq > kIters ||
-						    enc % 100 != seq % 89)
+						if (!validFidelityInt(enc))
 							++violations;
 					}
 					exists = 0;
@@ -1478,11 +1520,7 @@ bool runRegistryConcurrencyStress(const fs::path &dir)
 					} else if (exists) {
 						const long long hundredths =
 							std::llround(std::wcstod(buf, nullptr) * 100.0);
-						const long long owner = (hundredths - 1000000) / 1000000;
-						const long long seq = (hundredths % 1000000) / 100;
-						if (owner < 0 || owner > 1 ||
-						    seq < 1 || seq > kIters ||
-						    hundredths % 100 != seq % 97)
+						if (!validBand1(hundredths))
 							++violations;
 					}
 				}
@@ -1631,8 +1669,14 @@ int main(int argc, char **argv)
 	}
 
 	int result = 0;
-	if (!runStoreFailureChecks(work_dir) || !runShimChecks(registry) ||
-	    !runRegistryConcurrencyStress(work_dir)) {
+	/* The concurrency stress must run before any test that primes the
+	 * hot-key mirror in this process: runStoreCase() forks, and a child
+	 * inherits the parent's primed mirror. regShimPrimeHotMirror() is
+	 * idempotent, so a child forked after the shim checks would keep the
+	 * earlier test's slot values (stale "0.00" bands) instead of the
+	 * empty store its own file describes. */
+	if (!runRegistryConcurrencyStress(work_dir) ||
+	    !runStoreFailureChecks(work_dir) || !runShimChecks(registry)) {
 		fs::remove_all(work_dir);
 		return 1;
 	}
@@ -2160,11 +2204,15 @@ int main(int argc, char **argv)
 		auto writeOnRtThread = [&](const std::wstring &key,
 					   const wchar_t *value) {
 			int rc = -1;
+			/* regCreateKey_Wide takes non-const pointers (the Windows
+			 * contract), so the RT thread owns writable copies. */
+			std::wstring key_copy = key;
+			std::wstring value_copy = value;
 			std::thread rt([&]() {
 				RtThreadMarker marker;
-				std::wstring copy = key;
 				rc = regCreateKey_Wide(REG_CURRENT_USER,
-						       copy.data(), value);
+						       key_copy.data(),
+						       value_copy.data());
 			});
 			rt.join();
 			return rc;
@@ -2213,10 +2261,11 @@ int main(int argc, char **argv)
 					std::wstring key =
 						fullKey(L"NonHotFull" +
 							std::to_wstring(i));
+					std::wstring value =
+						L"v" + std::to_wstring(i);
 					rcs[i] = regCreateKey_Wide(
 						REG_CURRENT_USER, key.data(),
-						(L"v" + std::to_wstring(i))
-							.c_str());
+						value.data());
 				}
 			});
 			rt.join();
