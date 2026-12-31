@@ -2439,6 +2439,51 @@ fn output_display_rewrites_raw_sink_strings_like_the_reference() {
 }
 
 #[test]
+fn output_profiles_preserve_unicode_names() {
+    use saucefx_ui::binding::device_display;
+    assert_eq!(device_display("K Analog Stereo").0, "K");
+    assert_eq!(device_display("İ DİGİTAL Analog Mono").0, "İ DİGİTAL");
+    assert_eq!(device_display("K DIGITAL STEREO (IEC958)").0, "K");
+    assert_eq!(device_display("K Digital Surround 5.1").0, "K");
+}
+
+#[test]
+fn disconnected_details_follow_the_active_port_not_automatic() {
+    let mut binding = UiBinding::default();
+    binding.restore_output("missing", "line", true);
+    for present in [false, true] {
+        let mut rows = vec![
+            MenuRow::output("Automatic", "", "", "", true),
+            MenuRow::output("Speakers", "", "card", "front", true),
+            MenuRow::output("Headphones", "", "card", "jack", true),
+        ];
+        if present {
+            rows.push(MenuRow::output("Saved", "", "missing", "line", false));
+        }
+        for (name, port, expected) in [
+            ("card", "jack", "Not connected · using Headphones"),
+            ("card", "", "Not connected · using Speakers"),
+            ("", "", "Not connected · no other audio device available"),
+            (
+                "card",
+                "other",
+                "Not connected · no other audio device available",
+            ),
+        ] {
+            let active = (name.to_string(), port.to_string());
+            binding.refresh_outputs(rows.clone(), Some(&active));
+            let saved = &binding.output_rows()[binding.selected_output()];
+            assert!(saved.disabled);
+            assert_eq!(saved.output_name, "missing");
+            assert_eq!(
+                saved.detail, expected,
+                "present={present} active={active:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn disconnected_saved_device_names_the_fallback_in_use() {
     let engine = Rc::new(RefCell::new(MockEngine::default()));
     let mut binding = UiBinding::default();

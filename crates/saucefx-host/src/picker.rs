@@ -26,12 +26,7 @@ fn sanitized_host_ld_library_path(host: &OsStr) -> Option<OsString> {
         }
         let path = Path::new(OsStr::from_bytes(entry));
         if path.is_absolute()
-            && !path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            })
+            && !crate::paths::has_dot_components(path)
             && ["/usr/lib", "/usr/local/lib", "/lib", "/usr/lib64", "/lib64"]
                 .iter()
                 .any(|base| path.starts_with(base))

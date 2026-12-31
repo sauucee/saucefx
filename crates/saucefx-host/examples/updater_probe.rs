@@ -1,4 +1,10 @@
 //! CI executable for the same update backend used by Settings. No audio.
+#[allow(dead_code)]
+#[path = "../src/paths.rs"]
+mod paths;
+#[allow(dead_code)]
+#[path = "../src/restart.rs"]
+mod restart;
 #[allow(dead_code, reason = "the probe exercises only the restart path")]
 #[path = "../src/single_instance.rs"]
 mod single_instance;

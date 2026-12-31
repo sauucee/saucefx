@@ -253,16 +253,13 @@ mod tests {
 
     #[test]
     fn probe_ack_distinguishes_file_absent_and_directory() {
-        let dir =
-            std::env::temp_dir().join(format!("saucefx-restart-probe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let file = dir.join("mapped");
         assert_eq!(probe_ack(&file), AckProbe::Absent);
         std::fs::write(&file, b"").unwrap();
         assert_eq!(probe_ack(&file), AckProbe::Present);
-        assert_eq!(probe_ack(&dir), AckProbe::Malformed);
+        assert_eq!(probe_ack(dir), AckProbe::Malformed);
         assert_eq!(probe_ack(&dir.join("no/such/parent")), AckProbe::Absent);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

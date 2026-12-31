@@ -380,7 +380,8 @@ pub fn saved_label(device: &str) -> &'static str {
 /// ` Analog Mono`, ` Digital Stereo` (optionally ` (…)`), or
 /// ` Analog|Digital Surround …`.
 fn scrub_profile_suffix(device: &str) -> String {
-    let lower = device.to_lowercase();
+    // Slice the original UTF-8 using offsets from this ASCII profile match.
+    let lower = device.to_ascii_lowercase();
     for suffix in [" analog stereo", " analog mono"] {
         if let Some(stripped) = lower.strip_suffix(suffix) {
             return device[..stripped.len()].to_string();
@@ -860,24 +861,6 @@ impl UiBinding {
                         MenuRow::output(name, "", name, &preference.preferred_port, false)
                     });
                 missing.disabled = true;
-                if missing.label == name
-                    && (name.starts_with("alsa_output.") || name.starts_with("bluez_output."))
-                {
-                    missing.label = saved_label(name).to_string();
-                }
-                // Use the engine's active device, not the first available row
-                let fallback = active.and_then(|(active_name, _)| {
-                    outputs
-                        .iter()
-                        .find(|row| {
-                            !row.is_group
-                                && !row.direct_playback
-                                && !row.disabled
-                                && row.output_name == *active_name
-                        })
-                        .map(|row| row.label.as_str())
-                });
-                missing.detail = disconnected_detail(fallback);
                 let index = outputs
                     .iter()
                     .position(|row| row.is_group && row.label == "WITHOUT EFFECTS")
@@ -896,19 +879,20 @@ impl UiBinding {
         // (React Selectors.tsx:138-142), overriding the generic
         // not-connected detail.
         if preference.routed && !name.is_empty() {
-            // Use the engine's active device, not the first available row
-            let fallback = active.and_then(|(active_name, _)| {
+            // Match the live port when known. An empty device means no
+            // active output, not the Automatic menu row.
+            let fallback = active.and_then(|(device, port)| {
                 outputs
                     .iter()
-                    .enumerate()
-                    .find(|(index, candidate)| {
-                        *index != selected
-                            && !candidate.is_group
-                            && !candidate.direct_playback
-                            && !candidate.disabled
-                            && candidate.output_name == *active_name
+                    .find(|row| {
+                        !device.is_empty()
+                            && !row.is_group
+                            && !row.direct_playback
+                            && !row.disabled
+                            && row.output_name == *device
+                            && (port.is_empty() || row.output_port == *port)
                     })
-                    .map(|(_, candidate)| candidate.label.clone())
+                    .map(|row| row.label.clone())
             });
             if let Some(row) = outputs.get_mut(selected) {
                 if row.disabled && row.output_name == name {

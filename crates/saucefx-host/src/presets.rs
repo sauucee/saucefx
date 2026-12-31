@@ -157,7 +157,6 @@ pub fn read_validated_preset(path: &Path) -> Option<String> {
     const MAX: u64 = 1024 * 1024;
     let mut text = String::new();
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
     let file = std::fs::OpenOptions::new()
         .read(true)
         // Refuse a symlink at the final path component: a link planted in a
@@ -167,14 +166,7 @@ pub fn read_validated_preset(path: &Path) -> Option<String> {
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
         .ok()?;
-    // The fd is already open, so a race that swaps the path afterwards
-    // cannot redirect the read. Confirm the opened inode itself is a
-    // regular file (not a fifo, device or socket that slipped past the
-    // metadata() check above) before reading it.
-    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
-    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 || !libc::S_ISREG(st.st_mode) {
-        return None;
-    }
+    // Check the opened handle, not a second lookup of the path.
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -727,7 +719,11 @@ mod tests {
 
         // Scan: the planted link must not appear as a menu entry, so the
         // outside file's contents are never offered under the link's name.
-        let scanned = scan(&outside, &user);
+        let factory = dir.path().join("factory");
+        std::fs::create_dir(&factory).unwrap();
+        std::fs::write(factory.join("Control.fac"), valid_fac()).unwrap();
+        let scanned = scan(&factory, &user);
+        assert!(scanned.iter().any(|p| p.factory && p.label == "Default"));
         assert!(
             !scanned.iter().any(|p| p.path == link.to_string_lossy()),
             "the planted symlink must not be offered as a preset"
@@ -739,12 +735,14 @@ mod tests {
 
         // Import: feeding the symlink as a source must count as a failure and
         // copy nothing, so the outside file is never published into the library.
-        let outcome = import_preset_files(std::slice::from_ref(&link), &user, &[]);
+        let destination = dir.path().join("imports");
+        std::fs::create_dir(&destination).unwrap();
+        let outcome = import_preset_files(std::slice::from_ref(&link), &destination, &[]);
         assert_eq!(outcome.imported, 0, "a symlinked source must not import");
         assert_eq!(outcome.failed, 1, "the refused link counts as failed");
         assert_eq!(outcome.last, None);
         assert!(
-            std::fs::read_dir(&user).unwrap().next().is_none(),
+            std::fs::read_dir(&destination).unwrap().next().is_none(),
             "nothing is copied for a refused symlink"
         );
 
@@ -851,8 +849,8 @@ mod tests {
 
     #[test]
     fn scan_skips_malformed_presets() {
-        let dir = std::env::temp_dir().join("saucefx-scan-guard");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         let factory = dir.join("factory");
         std::fs::create_dir_all(&factory).unwrap();
         std::fs::write(factory.join("Good.fac"), valid_fac()).unwrap();
@@ -864,7 +862,6 @@ mod tests {
 
         assert_eq!(scanned.len(), 1, "only the well-formed preset is offered");
         assert!(scanned[0].path.ends_with("Good.fac"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -936,8 +933,8 @@ mod tests {
 
     #[test]
     fn scan_tags_factory_and_user_files_and_keeps_factory_first() {
-        let dir = std::env::temp_dir().join(format!("saucefx-scan-flags-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         let factory = dir.join("factory");
         let user = dir.join("user");
         std::fs::create_dir_all(&factory).unwrap();
@@ -951,13 +948,12 @@ mod tests {
         assert_eq!(scanned.len(), 2);
         assert!(scanned[0].path.ends_with("Zeta.fac") && scanned[0].factory);
         assert!(scanned[1].path.ends_with("Alpha.fac") && !scanned[1].factory);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn importing_a_malformed_preset_counts_as_failed() {
-        let dir = std::env::temp_dir().join("saucefx-import-guard");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         let staged = dir.join("staged");
         std::fs::create_dir_all(&staged).unwrap();
         let shifted =
@@ -983,13 +979,12 @@ mod tests {
             std::fs::read_dir(&user).unwrap().next().is_none(),
             "nothing is copied"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn installed_flatpak_discovers_factory_default() {
-        let dir =
-            std::env::temp_dir().join(format!("saucefx-flatpak-library-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("app/bin/SauceFX");
         let factory = dir.join("app/share/saucefx/presets/Factsoft");
@@ -1002,7 +997,6 @@ mod tests {
         let found = scanned
             .iter()
             .any(|preset| Path::new(&preset.path) == default && preset.factory);
-        std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(
             found,
@@ -1015,8 +1009,8 @@ mod tests {
 
     #[test]
     fn importing_a_readable_preset_copies_it_and_reports_one_import() {
-        let dir = std::env::temp_dir().join("saucefx-import-happy");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("staged").join("Evening.fac");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -1036,13 +1030,12 @@ mod tests {
             "the .fac content is copied to the user directory"
         );
         assert_eq!(outcome.last, Some(target));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn importing_skips_case_insensitive_duplicates_and_in_batch_names() {
-        let dir = std::env::temp_dir().join("saucefx-import-dup");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let user = dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
@@ -1065,7 +1058,6 @@ mod tests {
         assert_eq!(outcome.imported, 2, "Evening and the first Late import");
         assert_eq!(outcome.skipped, 2, "both duplicates are skipped");
         assert_eq!(outcome.failed, 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Regression locks for the C++-ported semantics that were implemented in
@@ -1073,8 +1065,8 @@ mod tests {
     // behavior so it cannot drift).
     #[test]
     fn unreadable_files_count_as_failed_and_copy_nothing() {
-        let dir = std::env::temp_dir().join("saucefx-import-failed");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let user = dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
@@ -1084,7 +1076,6 @@ mod tests {
             (outcome.imported, outcome.skipped, outcome.failed),
             (0, 0, 1)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1121,8 +1112,8 @@ mod tests {
 
     #[test]
     fn target_collisions_get_numeric_suffixes() {
-        let dir = std::env::temp_dir().join("saucefx-import-suffix");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let user = dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
@@ -1145,7 +1136,6 @@ mod tests {
             "old"
         );
         assert_eq!(outcome.last, Some(second));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1223,17 +1213,16 @@ mod tests {
 
     #[test]
     fn unique_names_pass_through_when_free() {
-        let dir = std::env::temp_dir().join("saucefx-unique-free");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(unique_custom_preset_name("Evening", &dir, &[]), "Evening");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn unique_names_suffix_existing_files_then_labels() {
-        let dir = std::env::temp_dir().join("saucefx-unique-taken");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Evening.fac"), "x").unwrap();
         // A file collision gets the (2) suffix.
@@ -1251,6 +1240,5 @@ mod tests {
             unique_custom_preset_name("Evening", &dir, &[]),
             "Evening (3)"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

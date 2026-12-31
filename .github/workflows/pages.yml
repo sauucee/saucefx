@@ -63,6 +63,11 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
 
+      - name: Install signed repository verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree
+
       # Release contract: the deployed update feed must be the signed
       # repository verified at release time. verify-repository.py checks the
       # summary/app-commit signatures against the committed public key and

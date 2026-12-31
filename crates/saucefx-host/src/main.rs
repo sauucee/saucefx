@@ -124,8 +124,8 @@ fn home_is_set_and_nonempty(home: Option<&OsStr>) -> bool {
 /// writes at another user's files. Returns `None` when HOME is set and the
 /// fallback is not in use.
 fn ensure_private_home() -> Option<io::Result<PathBuf>> {
-    let home = std::env::var_os("HOME").as_deref();
-    if home_is_set_and_nonempty(home) {
+    let home = std::env::var_os("HOME");
+    if home_is_set_and_nonempty(home.as_deref()) {
         return None;
     }
     let root = fallback_home_dir();
@@ -138,7 +138,6 @@ fn ensure_private_home() -> Option<io::Result<PathBuf>> {
 /// Recursively ensure the directory tree exists with mode 0700, creating
 /// each component from the base down and checking existing components.
 fn ensure_private_tree(base: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     // SAFETY: getuid is always safe to call.
     let uid = unsafe { libc::getuid() };
 
@@ -268,12 +267,7 @@ fn confined_restart_path(value: &std::ffi::OsStr, state: &Path) -> Option<PathBu
     let path = PathBuf::from(value);
     let confined = path.is_absolute()
         && path.file_name().is_some()
-        && !path.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
+        && !paths::has_dot_components(&path)
         && (path.starts_with(state) || path.starts_with(std::env::temp_dir()));
     if confined {
         Some(path)
@@ -295,18 +289,6 @@ fn validated_root() -> Option<PathBuf> {
     validated_root_from(std::env::var_os("SAUCEFX_ROOT").as_deref())
 }
 
-/// `.` and `..` components are lexical traversal: they must be rejected
-/// before any starts_with confinement test, exactly as confined_restart_path
-/// does, or `/usr/share/saucefx/../../<attacker>` would pass the prefix check.
-fn has_dot_components(path: &Path) -> bool {
-    path.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::CurDir
-        )
-    })
-}
-
 fn validated_root_from(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let root = PathBuf::from(raw?);
     if !root.is_absolute() {
@@ -316,7 +298,7 @@ fn validated_root_from(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
         );
         return None;
     }
-    if has_dot_components(&root) {
+    if paths::has_dot_components(&root) {
         eprintln!(
             "saucefx: ignoring SAUCEFX_ROOT containing . or .. components: {}",
             root.display()
@@ -437,15 +419,17 @@ fn active_raw(entries: &[fxpw::OutputEntry], active: Option<&(String, String)>) 
         .or_else(|| Some(name.clone()))
 }
 
+fn active_output_ref(active: &(String, String)) -> Option<&(String, String)> {
+    (!active.0.is_empty()).then_some(active)
+}
+
 /// The native worker follows devices while hidden. Read its latest snapshot
 /// before showing the menu and report all changes in one window sync.
 fn refresh_outputs(binding: &mut UiBinding, engine: &mut fxpw::FxpwEngine) -> bool {
     let active = engine.active_output();
+    let active = active_output_ref(&active);
     let mut changed = engine.take_outputs_changed()
-        && binding.refresh_outputs(
-            output_rows(engine.outputs(), Some(&active)),
-            active.as_ref(),
-        );
+        && binding.refresh_outputs(output_rows(engine.outputs(), active), active);
     let connected = engine.connected();
     if binding.audio_connected() != connected {
         binding.set_audio_connected(connected);
@@ -680,11 +664,15 @@ fn main() {
     // (homedir, preset names) under the default C locale.
     unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
     // The /tmp fallback must be private before any state write.
-    if let Some(result) = ensure_private_home()
-        && let Err(error) = result
-    {
-        eprintln!("saucefx: /tmp fallback state directory is unsafe: {error}");
-        std::process::exit(1);
+    if let Some(result) = ensure_private_home() {
+        let home = result.unwrap_or_else(|error| {
+            eprintln!("saucefx: /tmp fallback state directory is unsafe: {error}");
+            std::process::exit(1);
+        });
+        // The DSP registry falls back to the working directory without HOME.
+        // Give it the same verified home as the host. Absolute XDG overrides win.
+        // SAFETY: still single-threaded, before starting any library workers.
+        unsafe { std::env::set_var("HOME", home) };
     }
     let state = state_dir();
     let factory_dir = preset_library_dir();
@@ -1818,112 +1806,78 @@ fn run_boot_phase(
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-
-    /// Create a unique temporary directory for testing and return its path.
-    fn temp_test_dir(prefix: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let mut path = std::env::temp_dir();
-        path.push(format!("{}-{}-{}", prefix, std::process::id(), id));
-        let _ = fs::remove_dir_all(&path);
-        path
-    }
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     #[test]
     fn ensure_private_tree_creates_missing_tree_with_0700() {
-        let base = temp_test_dir("saucefx-test-create");
-        // ensure_private_tree should create the full tree.
-        ensure_private_tree(&base).expect("fresh tree should be created");
-        // Verify the tree exists with mode 0700.
-        let mut dir = base.clone();
-        for part in [".local", "state", "saucefx"] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("home");
+        ensure_private_tree(&base).unwrap();
+        let mut dir = base;
+        for part in ["", ".local", "state", "saucefx"] {
             dir.push(part);
             let metadata = fs::symlink_metadata(&dir).unwrap();
             assert!(metadata.is_dir(), "{} should be a directory", dir.display());
-            assert_eq!(
-                metadata.permissions().mode() & 0o777,
-                0o700,
-                "{} should have mode 0700",
-                dir.display()
-            );
+            assert_eq!(metadata.mode() & 0o777, 0o700, "{}", dir.display());
         }
-        // Clean up.
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn ensure_private_tree_rejects_symlinked_component() {
-        let base = temp_test_dir("saucefx-test-symlink");
-        // Create the base with a symlinked .local component.
-        fs::create_dir_all(&base).unwrap();
-        let real_local = base.with_file_name("real_local");
-        fs::create_dir_all(&real_local).unwrap();
-        fs::set_permissions(&real_local, fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink(&real_local, base.join(".local")).unwrap();
-        // ensure_private_tree should reject the symlink.
-        let result = ensure_private_tree(&base);
-        assert!(result.is_err(), "symlinked .local should be rejected");
-        // Clean up.
-        let _ = fs::remove_dir_all(&base);
-        let _ = fs::remove_dir_all(&real_local);
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("home");
+        let target = temp.path().join("real_local");
+        for dir in [&base, &target] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::os::unix::fs::symlink(&target, base.join(".local")).unwrap();
+        let err = ensure_private_tree(&base).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!target.join("state").exists());
     }
 
     #[test]
     fn ensure_private_tree_rejects_wrong_owner_component() {
-        // This test can only run as a non-root user (chown requires privilege).
-        let euid = unsafe { libc::geteuid() };
-        if euid == 0 {
-            // Running as root: explicitly skip with a loud note.
-            eprintln!("WARNING: wrong-owner test skipped because running as root (uid 0)");
-            return;
-        }
-
-        let base = temp_test_dir("saucefx-test-owner");
-        // Create the tree, then change ownership of .local to another uid.
-        ensure_private_tree(&base).expect("fresh tree should be created");
-
-        // Try to change ownership (will fail if not root or not our uid).
-        let local = base.join(".local");
-        let chown_result = std::os::unix::fs::chown(&local, Some(65534), None);
-
-        if chown_result.is_err() {
-            // chown failed (likely EPERM): explicitly note the skip.
-            eprintln!(
-                "WARNING: wrong-owner test skipped because chown failed (insufficient privilege)"
-            );
-            let _ = fs::remove_dir_all(&base);
-            return;
-        }
-
-        // Ownership changed: ensure_private_tree should now reject.
-        let metadata = fs::symlink_metadata(&local).unwrap();
-        assert_ne!(
-            metadata.uid(),
-            unsafe { libc::getuid() },
-            "chown did not change ownership as expected"
-        );
-
-        let result = ensure_private_tree(&base);
-        assert!(result.is_err(), "wrong-owner .local should be rejected");
-
-        // Clean up.
-        let _ = fs::remove_dir_all(&base);
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join(".local");
+        fs::create_dir(&local).unwrap();
+        fs::set_permissions(&local, fs::Permissions::from_mode(0o700)).unwrap();
+        // Vary the expected owner instead of requiring privileged chown.
+        let owner = fs::symlink_metadata(&local).unwrap().uid();
+        ensure_private_component(&local, owner).unwrap();
+        let err = ensure_private_component(&local, owner.wrapping_add(1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
     fn ensure_private_tree_rejects_non_0700_component() {
-        let base = temp_test_dir("saucefx-test-mode");
-        // Create the tree, then change .local to mode 0755.
-        ensure_private_tree(&base).expect("fresh tree should be created");
-        let local = base.join(".local");
-        fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
-        // ensure_private_tree should now reject.
-        let result = ensure_private_tree(&base);
-        assert!(result.is_err(), "0755 .local should be rejected");
-        // Clean up.
-        let _ = fs::remove_dir_all(&base);
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("home");
+        ensure_private_tree(&base).unwrap();
+        fs::set_permissions(base.join(".local"), fs::Permissions::from_mode(0o755)).unwrap();
+        let err = ensure_private_tree(&base).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn active_output_requires_a_device_but_not_a_port() {
+        assert_eq!(active_output_ref(&(String::new(), "out".into())), None);
+        let device = ("speakers".into(), String::new());
+        assert_eq!(active_output_ref(&device), Some(&device));
+    }
+
+    #[test]
+    fn restart_marker_rejects_literal_dot_components() {
+        let state = Path::new("/profile/.state");
+        for marker in ["./mapped", "child/./mapped", "child/../mapped", "mapped/."] {
+            assert_eq!(
+                confined_restart_path(state.join(marker).as_os_str(), state),
+                None
+            );
+        }
+        let valid = state.join(".restart/mapped");
+        assert_eq!(confined_restart_path(valid.as_os_str(), state), Some(valid));
     }
 
     #[test]

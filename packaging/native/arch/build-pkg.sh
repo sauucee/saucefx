@@ -13,7 +13,9 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
-sed -i "s/^pkgver=.*/pkgver=$VERSION/" "$SCRIPT_DIR/PKGBUILD"
+PKGVER=$(bash "$SCRIPT_DIR/pkgver.sh" "$VERSION")
+sed -i -e "s/^pkgver=.*/pkgver=$PKGVER/" \
+       -e "s/^_upstream_ver=.*/_upstream_ver=$VERSION/" "$SCRIPT_DIR/PKGBUILD"
 git config --global --add safe.directory "$ROOT" 2>/dev/null || true
 git -C "$ROOT" archive --format=tar.gz --prefix="saucefx-$VERSION/" \
     -o "$SCRIPT_DIR/saucefx-$VERSION.tar.gz" HEAD

@@ -274,11 +274,11 @@ def main():
         "no push button named 'Reset equalizer' in the tree",
     )
 
-    power = find(rows, SWITCH_ROLES, "Audio effects")
+    power = find(rows, SWITCH_ROLES, "Enable audio processing")
     check(
-        "Power switch (switch/toggle, name 'Audio effects')",
+        "Power switch (switch/toggle, name 'Enable audio processing')",
         power is not None,
-        "no switch/toggle named 'Audio effects' in the tree",
+        "no switch/toggle named 'Enable audio processing' in the tree",
     )
 
     sliders = {

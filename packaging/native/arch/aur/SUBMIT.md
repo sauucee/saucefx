@@ -23,9 +23,9 @@ git commit -m "saucefx <version>"
 git push
 ```
 
-The recipe is the same one GitHub CI builds and smoke-tests in an Arch
-container on every release, so the build itself is proven; `makepkg -si`
-on a real Arch install is the final end-to-end check.
+GitHub CI checks AUR version ordering and source paths offline. It builds
+a separate package from the checkout. Use `makepkg -si` on Arch to test
+the actual tagged source and checksum before submission.
 
 ## Updating for a new release
 
@@ -38,7 +38,9 @@ packaging/native/arch/aur/bump-aur.sh  # version defaults to Cargo.toml
 ```
 
 Then copy `PKGBUILD` and `.SRCINFO` to the AUR repo, commit and push.
-To refresh by hand instead: bump `pkgver` (and reset `pkgrel=1`) in
+To refresh by hand instead: set `_upstream_ver` to the exact version without `v`,
+use `bash packaging/native/arch/pkgver.sh <version>` to get `pkgver`
+(`0.3.12-rc1` becomes `0.3.12rc1` so stable sorts later), and reset `pkgrel=1` in
 `PKGBUILD`, refresh the checksum (`makepkg -g`, or download the new tag
 tarball and `sha256sum` it), and regenerate `.SRCINFO` with
 `makepkg --printsrcinfo > .SRCINFO`.

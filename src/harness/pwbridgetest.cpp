@@ -38,8 +38,8 @@ static void section(const char *name)
 		std::printf("SECTION: %s\n", name);
 }
 
-static std::string num(size_t v) { return std::to_string(v); }
-static std::string num(long long v) { return std::to_string(v); }
+template <typename T>
+static std::string num(T v) { return std::to_string(v); }
 
 static void make_frames(float *dst, size_t first, size_t frames)
 {
@@ -77,16 +77,19 @@ static void test_ring_fifo_and_wrap()
 	check(frames_match(dst, 0, 100), "FIFO order preserved", "frame values differ");
 	check(ring_avail(&r) == 0, "avail after drain", num(ring_avail(&r)));
 
-	/* Wrap: leave only 2 frames of space, then push across the end. */
+	/* Reset both cursors so the ten-frame push actually crosses the end. */
+	ring_init(&r);
 	make_frames(src, 1000, RING_FRAMES - 2);
 	check(ring_push(&r, src, RING_FRAMES - 2) == RING_FRAMES - 2, "fill to 2 short", "short push");
 	check(ring_pop(&r, dst, RING_FRAMES - 4) == RING_FRAMES - 4, "pop to wrap point", "short pop");
 	check(frames_match(dst, 1000, RING_FRAMES - 4), "pre-wrap values", "frame values differ");
 	make_frames(src, 70000, 10);
 	check(ring_push(&r, src, 10) == 10, "push across wrap", "short push");
-	check(ring_avail(&r) == 10, "avail after wrap push", num(ring_avail(&r)));
-	check(ring_pop(&r, dst, 10) == 10, "pop after wrap", "short pop");
-	check(frames_match(dst, 70000, 10), "wrap-around values", "frame values differ");
+	check(ring_avail(&r) == 12, "avail after wrap push", num(ring_avail(&r)));
+	check(ring_pop(&r, dst, 12) == 12, "pop after wrap", "short pop");
+	check(frames_match(dst, 1000 + RING_FRAMES - 4, 2), "old tail retained", "frame values differ");
+	check(frames_match(dst + 4, 70000, 10), "wrap-around values", "frame values differ");
+	check(ring_avail(&r) == 0, "wrapped ring drained", num(ring_avail(&r)));
 }
 
 static void test_ring_full_and_flush()
@@ -143,10 +146,10 @@ static void test_ring_partial_transfers()
 	check(ring_pop(&r, dst, 50) == 40, "oversized pop returns available count",
 	      "wrong returned count");
 	check(frames_match(dst, 2000, 40), "partial pop FIFO order", "frame values differ");
-	/* The entire region beyond the returned count (dst[40..50)) must keep
-	 * the poison sentinel — pop must not touch any destination slot. */
+	/* Each stereo frame contains two samples. Check both channels of
+	 * the untouched tail of the requested buffer. */
 	bool tail_poison_ok = true;
-	for (size_t i = 40; i < 50; ++i) {
+	for (size_t i = 2 * 40; i < 2 * 50; ++i) {
 		if (dst[i] != -12345.0f) {
 			tail_poison_ok = false;
 			break;
@@ -329,7 +332,7 @@ static void test_null_handle_entry_points()
 	      channels == -7 && state == -7 && ring_frames == -7,
 	      "get_stats(NULL) leaves every output at its sentinel", "outputs written");
 
-	char out[64];
+	char out[64] = {};
 	check(fxpw_preset_name(nullptr, L"dir/Preset.fac", out, sizeof(out)) == 0 &&
 		      std::string(out) == "Preset",
 	      "preset_name fallback strips .fac", out);
@@ -417,6 +420,10 @@ static void test_choose_output()
 	ported.connected = true;
 	ported.devices = {device("Jack", 3, {port("front", false), port("rear", true)}),
 			  device("Other", 1)};
+	// With no automatic sink, the usable rear port keeps Jack eligible.
+	check(chooseOutput(ported, "Jack", "front") == &ported.devices[0],
+	      "another port on the top-priority sink remains usable", "wrong device");
+	ported.automaticSink = "Other";
 	check(chooseOutput(ported, "Jack", "front") && chooseOutput(ported, "Jack", "front")->name == "Other",
 	      "preferred with unavailable port falls back", "wrong device");
 	check(chooseOutput(ported, "Jack", "rear") && chooseOutput(ported, "Jack", "rear")->name == "Jack",
@@ -431,11 +438,12 @@ static void test_fallback_and_cancellation()
 	check(!saucefx::isFallbackSink("auto_nullx"), "auto_nullx is not fallback", "fallback");
 	check(!saucefx::isFallbackSink("SauceFX"), "SauceFX is not fallback", "fallback");
 
-	static int polls = 0;
-	auto poll = [](void *) { return ++polls >= 2 ? 1 : 0; };
-	saucefx::StartupCancellation cancel{&poll, nullptr};
+	int polls = 0;
+	auto poll = [](void *ctx) { return ++*static_cast<int *>(ctx) == 2 ? 1 : 0; };
+	saucefx::StartupCancellation cancel{poll, &polls};
 	check(!cancel.requested(), "first poll not cancelled", "cancelled");
 	check(cancel.requested(), "second poll cancels", "not cancelled");
+	check(cancel.requested(), "third request stays cancelled", "not cancelled");
 	check(polls == 2, "cancellation latches without re-polling", num(static_cast<size_t>(polls)));
 	saucefx::StartupCancellation never{nullptr, nullptr};
 	check(!never.requested(), "no poll callback never cancels", "cancelled");

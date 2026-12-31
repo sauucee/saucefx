@@ -346,6 +346,8 @@ static void renderTargetLoss()
 static void invalidAudioChunks()
 {
 	FXPW engine{};
+	saucefx::GapTrace trace;
+	engine.trace = &trace;
 	engine.ch = 2;
 	engine.bypass = true;
 	engine.has_render = true;
@@ -365,6 +367,11 @@ static void invalidAudioChunks()
 	capture_process(&engine);
 	render_process(&engine);
 	require(input.pw.size == 0, "missing chunk metadata cannot yield audio");
+	saucefx::GapEvent event{};
+	require(trace.capture.pop(event) && !strcmp(event.kind, "invalid_layout") && trace.observed == 0,
+		"invalid input must be reported without inventing observed frames");
+	require(trace.render.pop(event) && !strcmp(event.kind, "invalid_layout") && trace.rendered == 0,
+		"invalid output must be reported without inventing rendered frames");
 	puts("PASS: transient invalid buffer metadata is ignored");
 }
 
@@ -653,6 +660,8 @@ static void firstBlockAfterPause()
 static void busyConsumer()
 {
 	FXPW engine{};
+	saucefx::GapTrace trace;
+	engine.trace = &trace;
 	engine.ch = 2;
 	engine.rate = 48000;
 	engine.bypass = true;
@@ -681,6 +690,14 @@ static void busyConsumer()
 	require(output.samples == capture.samples && engine.frames_dropped == RING_FRAMES + 256 &&
 		engine.frames_captured == 256 && engine.underruns == 1,
 		"recovery must count stale and missed frames once and play the next block");
+	saucefx::GapEvent event{};
+	require(trace.capture.pop(event) && !strcmp(event.kind, "discard_before") &&
+		event.observed == 0 && event.frames == 256 && trace.observed == 512 && trace.enqueued == 256,
+		"trace must distinguish observed input from frames that reached the queue");
+	require(trace.render.pop(event) && !strcmp(event.kind, "consuming_skip") &&
+		trace.render.pop(event) && !strcmp(event.kind, "underrun") &&
+		event.rendered == 0 && event.frames == 256 && trace.rendered == 512,
+		"trace must locate a busy-reader gap before the recovered audio");
 	puts("PASS: busy audio callbacks recover without double-counting drops");
 }
 

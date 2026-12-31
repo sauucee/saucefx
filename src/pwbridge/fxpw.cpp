@@ -22,6 +22,7 @@
 #include <dfxpDefs.h>
 
 #include "fxpw.h"
+#include "gap_events.h"
 #include "outputs.h"
 #include "silence_gate.h"
 #include "../shims/reg_linux.h"
@@ -311,7 +312,13 @@ struct FXPW {
 	DfxDsp *dsp;
 	bool bypass;
 	bool stats;
+	saucefx::GapTrace *trace = nullptr; // immutable after startup, CLI-owned
 	long cap_buffers;
+	// Best-effort level sample, separate from gap capacity and loss counts.
+	std::atomic<bool> level_pending{false};
+	double level_rms;
+	long level_frames;
+	size_t level_ring;
 
 	/* digital-silence decision; counters are capture/loop-thread only */
 	struct saucefx_silence_gate gate;
@@ -671,6 +678,8 @@ static void capture_process(void *data)
 	    d->chunk->size > sizeof(a->capture_scratch) ||
 	    d->chunk->size % (2 * sizeof(float)) != 0 ||
 	    (d->chunk->stride && d->chunk->stride != 2 * sizeof(float))) {
+		if (a->trace)
+			a->trace->note(a->trace->capture, "invalid_layout");
 		pw_stream_queue_buffer(a->capture, b);
 		return;
 	}
@@ -687,11 +696,17 @@ static void capture_process(void *data)
 #endif
 	if (d->chunk->flags & invalid_flags) {
 #ifdef SPA_CHUNK_FLAG_EMPTY
-		if (d->chunk->flags & SPA_CHUNK_FLAG_EMPTY)
+		if (d->chunk->flags & SPA_CHUNK_FLAG_EMPTY) {
 			a->gap_invalid_empty.fetch_add(1, std::memory_order_relaxed);
+			if (a->trace)
+				a->trace->note(a->trace->capture, "invalid_empty", frames);
+		}
 #endif
-		if (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)
+		if (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) {
 			a->gap_invalid_corrupted.fetch_add(1, std::memory_order_relaxed);
+			if (a->trace)
+				a->trace->note(a->trace->capture, "invalid_corrupted", frames);
+		}
 		src = a->capture_scratch;
 		memset(src, 0, d->chunk->size);
 	} else if (!(d->flags & SPA_DATA_FLAG_WRITABLE)) {
@@ -768,6 +783,9 @@ static void capture_process(void *data)
 							 (short int *)src, (int)frames, 0) != 0) {
 			// A failed in-place operation can leave a partially processed
 			// block. Preserve timing with silence and retry with fresh state.
+			if (a->trace)
+				a->trace->note(a->trace->capture,
+					format_ok ? "dsp_process_error" : "dsp_format_error", frames);
 			memset(src, 0, d->chunk->size);
 			a->dsp->resetAudioHistory();
 			saucefx_gate_reset(&a->gate);
@@ -792,6 +810,8 @@ static void capture_process(void *data)
 	size_t wrote = rendering ? ring_push(&a->ring, src, (size_t)frames, &discarded) : 0;
 	if (discarded)
 		gap_note_discard(&a->gap_discard_stale_events, &a->gap_discard_stale_frames, discarded);
+	if (discarded && a->trace)
+		a->trace->note(a->trace->capture, "discard_stale", discarded);
 	if (wrote) {
 		a->gap_last_capture_push_render_consumed.store(
 			a->gap_render_frames_consumed.load(std::memory_order_relaxed),
@@ -801,6 +821,8 @@ static void capture_process(void *data)
 			std::memory_order_relaxed);
 	}
 	a->frames_captured += (long long)wrote;
+	if (a->trace)
+		a->trace->finish_capture(frames, wrote, rendering);
 	if (discarded || wrote != (size_t)frames)
 		a->frames_dropped += (long long)discarded + cap - (long long)wrote;
 	// An overflow invalidates only the frames queued so far. Capture owns
@@ -811,13 +833,15 @@ static void capture_process(void *data)
 		a->ring.discard_before.store(a->ring.wr.load(std::memory_order_relaxed), std::memory_order_release);
 	}
 
-	if (a->stats && frames > 0 && (a->cap_buffers++ % 100) == 0) {
+	if (a->stats && !a->quiet && frames > 0 && (a->cap_buffers++ % 100) == 0 &&
+	    !a->level_pending.load(std::memory_order_acquire)) {
 		double sum = 0;
 		for (long i = 0; i < frames * nch; i++)
 			sum += (double)src[i] * (double)src[i];
-		double rms = sqrt(sum / (frames * nch));
-		log_info(a, "cap rms=%.5f chunk=%ld ring=%zu", rms, frames,
-			 ring_avail(&a->ring));
+		a->level_rms = sqrt(sum / (frames * nch));
+		a->level_frames = frames;
+		a->level_ring = ring_avail(&a->ring);
+		a->level_pending.store(true, std::memory_order_release);
 	}
 
 	pw_stream_queue_buffer(a->capture, b);
@@ -859,6 +883,8 @@ static void render_unavailable(FXPW *a, const char *reason)
 	a->render_failed = true;
 	a->has_render.store(false, std::memory_order_release);
 	a->gap_invalidate_events.fetch_add(1, std::memory_order_relaxed);
+	if (a->trace)
+		a->trace->note(a->trace->control, "invalidate");
 	ring_invalidate(&a->ring);
 	a->wake.signal();
 	log_info(a, "output stream unavailable: %s", reason);
@@ -1046,6 +1072,8 @@ static void render_process(void *data)
 
 	struct spa_data *d = b->buffer && b->buffer->n_datas ? b->buffer->datas : nullptr;
 	if (!d || !d->chunk || !d->data || reinterpret_cast<uintptr_t>(d->data) % alignof(float)) {
+		if (a->trace)
+			a->trace->note(a->trace->render, "invalid_layout");
 		if (d && d->chunk)
 			d->chunk->size = 0;
 		b->size = 0;
@@ -1063,6 +1091,8 @@ static void render_process(void *data)
 		frames = (long)requested;
 
 	if (frames <= 0) {
+		if (a->trace)
+			a->trace->note(a->trace->render, "invalid_layout");
 		d->chunk->size = 0;
 		b->size = 0;
 		pw_stream_queue_buffer(a->render, b);
@@ -1077,8 +1107,12 @@ static void render_process(void *data)
 		// cycles for capture/render ordering without accumulating latency.
 		size_t discarded = ring_discard_stale(&a->ring);
 		gap_note_discard(&a->gap_discard_stale_events, &a->gap_discard_stale_frames, discarded);
+		if (discarded && a->trace)
+			a->trace->note(a->trace->render, "discard_stale", discarded);
 		const size_t trimmed = trim_render_backlog(a, (size_t)frames);
 		gap_note_discard(&a->gap_trim_backlog_events, &a->gap_trim_backlog_frames, trimmed);
+		if (trimmed && a->trace)
+			a->trace->note(a->trace->render, "trim", trimmed);
 		discarded += trimmed;
 		got = ring_pop(&a->ring, (float *)d->data, (size_t)frames);
 		a->ring.consuming.clear(std::memory_order_release);
@@ -1086,8 +1120,12 @@ static void render_process(void *data)
 			a->frames_dropped += (long long)discarded;
 	} else {
 		a->gap_consuming_skips.fetch_add(1, std::memory_order_relaxed);
+		if (a->trace)
+			a->trace->note(a->trace->render, "consuming_skip", frames);
 	}
 
+	if (a->trace)
+		a->trace->finish_render(frames, got);
 	if ((long)got < frames) {
 		a->underruns++;
 		gap_note_max(&a->gap_underrun_max_shortfall, (std::uint64_t)(frames - (long)got));
@@ -1131,6 +1169,8 @@ static void render_state_changed(void *data, enum pw_stream_state previous,
 	auto *a = static_cast<FXPW *>(data);
 	if (previous == PW_STREAM_STATE_STREAMING && state == PW_STREAM_STATE_PAUSED) {
 		a->gap_invalidate_events.fetch_add(1, std::memory_order_relaxed);
+		if (a->trace)
+			a->trace->note(a->trace->control, "invalidate");
 		ring_invalidate(&a->ring);
 	}
 	if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)
@@ -1502,6 +1542,8 @@ static void disconnect_render(FXPW *a)
 		a->ring.consuming.clear(std::memory_order_release);
 		if (dropped) {
 			gap_note_discard(&a->gap_ring_flush_events, &a->gap_ring_flush_frames, dropped);
+			if (a->trace)
+				a->trace->note(a->trace->control, "flush", dropped);
 			a->frames_dropped += (long long)dropped;
 		}
 	}
@@ -1540,6 +1582,8 @@ static bool connect_render(FXPW *a, const std::string &name, uint32_t id)
 	spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod, sizeof(pod));
 	const spa_pod *params[] = {stream_format(builder, a->rate.load(std::memory_order_acquire))};
 	a->gap_invalidate_events.fetch_add(1, std::memory_order_relaxed);
+	if (a->trace)
+		a->trace->note(a->trace->control, "invalidate");
 	ring_invalidate(&a->ring);
 	if (pw_stream_connect(a->render, PW_DIRECTION_OUTPUT, id,
 		static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT |
@@ -1736,8 +1780,17 @@ static void stream_changed(void *data, int fd, uint32_t)
 	update_output(a);
 }
 
+static void drain_level(FXPW *a)
+{
+	if (a->level_pending.load(std::memory_order_acquire)) {
+		log_info(a, "cap rms=%.5f chunk=%ld ring=%zu", a->level_rms,
+			 a->level_frames, a->level_ring);
+		a->level_pending.store(false, std::memory_order_release);
+	}
+}
 static void timer_tick(FXPW *a, uint64_t expirations)
 {
+	drain_level(a);
 	if (a->stop_requested || a->failed || a->reconnect_requested)
 		return;
 	const double now = a->clock_ms.load(std::memory_order_relaxed) +
@@ -1962,6 +2015,7 @@ static void session_teardown(FXPW *a)
 		pw_stream_destroy(a->capture);
 		a->capture = NULL;
 	}
+	drain_level(a);
 	if (a->registry) {
 		spa_hook_remove(&a->registry_listener);
 		pw_proxy_destroy((struct pw_proxy *)a->registry);
@@ -2153,11 +2207,11 @@ static bool sink_name_is_safe(const char *s, size_t cap)
 	return true;
 }
 
-static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
+FXPW *saucefx::start_with_trace(const char *sink_name, const wchar_t *preset_path,
 			     const char *out_name, int make_default,
 			     int bypass, int stats, int quiet,
 			     char *err, size_t errsz,
-			     fxpw_cancel_fn cancel, void *ctx)
+			     fxpw_cancel_fn cancel, void *ctx, saucefx::GapTrace *trace)
 {
 	FXPW *a;
 	saucefx::StartupCancellation startup{cancel, ctx};
@@ -2195,6 +2249,7 @@ static FXPW *fxpw_start_impl(const char *sink_name, const wchar_t *preset_path,
 		snprintf(a->output_state.preferred_name, sizeof(a->output_state.preferred_name), "%s", out_name);
 	a->bypass = bypass != 0;
 	a->stats = stats != 0;
+	a->trace = trace;
 	a->quiet = quiet != 0;
 	a->power_on.store(true, std::memory_order_relaxed);
 	a->power_dirty.store(false, std::memory_order_relaxed);
@@ -2323,8 +2378,8 @@ extern "C" FXPW *fxpw_start(const char *sink_name, const wchar_t *preset_path,
 			    int bypass, int stats, int quiet,
 			    char *err, size_t errsz)
 {
-	return fxpw_start_impl(sink_name, preset_path, out_name, make_default,
-			       bypass, stats, quiet, err, errsz, NULL, NULL);
+	return saucefx::start_with_trace(sink_name, preset_path, out_name, make_default,
+			       bypass, stats, quiet, err, errsz, NULL, NULL, nullptr);
 }
 
 extern "C" FXPW *fxpw_start_cancellable(const char *sink_name,
@@ -2334,8 +2389,8 @@ extern "C" FXPW *fxpw_start_cancellable(const char *sink_name,
 					char *err, size_t errsz,
 					fxpw_cancel_fn cancel, void *ctx)
 {
-	return fxpw_start_impl(sink_name, preset_path, out_name, make_default,
-			       bypass, stats, quiet, err, errsz, cancel, ctx);
+	return saucefx::start_with_trace(sink_name, preset_path, out_name, make_default,
+			       bypass, stats, quiet, err, errsz, cancel, ctx, nullptr);
 }
 
 static void request_stop(FXPW *h)

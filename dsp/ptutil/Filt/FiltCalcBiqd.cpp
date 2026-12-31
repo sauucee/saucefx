@@ -87,7 +87,7 @@ double filtBW2ANGLE(double a, double bandwidth)
     /* Max out returned theta for this case - hi freq, hi Q */
     /* Approximation only; see the clamp comment above. */
     if ( (bandwidth >= 0.5) )
-    	theta = 0.005;
+        theta = 0.005;
 
 	return(theta / (2.0 * PI));				/* Return norm frequency */
 }

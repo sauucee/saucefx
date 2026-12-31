@@ -54,11 +54,11 @@ fn write_state_file(path: &Path, text: &str) -> io::Result<()> {
     // Sync before the rename so a power loss never leaves a staged file
     // that becomes the new settings/session with empty or partial content.
     tmp.as_file().sync_all()?;
-    let (_, saved) = tmp.persist(path).map_err(|e| e.error)?;
+    tmp.persist(path).map_err(|e| e.error)?;
     // The rename is already in place; fsync the directory for durability,
     // but a directory-fsync failure must not report a successful save as
     // an error.
-    let _ = fsync_parent_dir(saved.path());
+    let _ = fsync_parent_dir(path);
     Ok(())
 }
 

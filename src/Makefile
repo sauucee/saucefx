@@ -198,13 +198,17 @@ $(BIN)/pwbridgetest: $(SRC_DIR)/harness/pwbridgetest.cpp $(BUILD)/pwbridge/outpu
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(DEFINES) $(PW_DFLAGS) $(PW_CFLAGS) -o $@ $< \
 		$(BUILD)/pwbridge/outputs.o $(LIB) $(PW_LIBS) -lpthread -lm
 
-test-pwbridge: $(BIN)/pwbridgetest
+$(BIN)/gapeventtest: $(SRC_DIR)/harness/gapeventtest.cpp | $(BIN)
+	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -I$(PWDIR) -o $@ $<
+
+test-pwbridge: $(BIN)/pwbridgetest $(BIN)/gapeventtest
 	$(BIN)/pwbridgetest
+	$(BIN)/gapeventtest
 
 # Track recipe changes and only load dependencies of current build targets.
 # The CLI and each harness compile directly into a binary, with no .o step.
 BINARIES := $(HARNESS) $(EQ_REGISTRY_TEST) $(DSP_SIGNAL_TEST) $(VALS_READ_TEST) $(MISC_TEST) \
-            $(RT) $(OUTPUT_ROUTING_TEST) $(BIN)/silencefloor $(AUDIO_LATENCY_TEST) $(SILENCE_GATE_TEST) $(BIN)/pwbridgetest
+            $(RT) $(OUTPUT_ROUTING_TEST) $(BIN)/silencefloor $(AUDIO_LATENCY_TEST) $(SILENCE_GATE_TEST) $(BIN)/pwbridgetest $(BIN)/gapeventtest
 $(OBJS) $(PW_OBJS) $(BINARIES): Makefile
 DEPS := $(OBJS:.o=.d) $(PW_OBJS:.o=.d) $(addsuffix .d,$(BINARIES))
 -include $(DEPS)

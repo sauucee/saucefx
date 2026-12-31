@@ -127,7 +127,8 @@ int fxpw_spectrum_active(FXPW *h);
  * pause can return silence until new samples arrive. */
 void fxpw_get_spectrum(FXPW *h, float *bands, int count);
 
-/* Pipeline counters for status displays. */
+/* Pipeline counters for status displays. frames counts enqueued input,
+ * not all observed input or the position of any individual gap. */
 void fxpw_get_stats(FXPW *h, long long *frames, long long *dropped,
 		    long long *underruns, int *rate, int *channels,
 		    int *state, int *ring_frames);
@@ -135,10 +136,7 @@ void fxpw_get_stats(FXPW *h, long long *frames, long long *dropped,
 /* Gap diagnostics: relaxed-atomic counters recorded on the audio thread
  * (never via log_info, which is inert when quiet). Any out-pointer may be
  * NULL. Capture-age fields are only set once a capture push has been seen.
- * Capture stall vs render-side discard vs consuming-flag skip is read off
- * as: underrun with large capture-age = capture stalled; underrun with
- * small capture-age plus discard_* = render-side loss; consuming_skips
- * counts render blocks dropped because capture held the ring. */
+ * These totals are not a timeline and do not identify a dropout cause. */
 void fxpw_get_gap_stats(FXPW *h,
 			unsigned long long *underrun_max_shortfall,
 			unsigned long long *underrun_last_capture_age_frames,

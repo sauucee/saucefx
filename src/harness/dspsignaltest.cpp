@@ -22,6 +22,11 @@
 #include <thread>
 #include <vector>
 
+// filtBW2ANGLE is defined with external linkage in FiltCalcBiqd.cpp but is
+// not declared in filt.h; declare its prototype here so the harness can
+// exercise the bandwidth clamp and asin-domain guards directly.
+double filtBW2ANGLE(double a, double bandwidth);
+
 namespace {
 using Samples = std::vector<float>;
 namespace fs = std::filesystem;
@@ -854,7 +859,7 @@ void rateSwitchStability()
 	double outDiff = 0.0;
 	bool finite = true;
 	for (std::size_t i = 0; i < first.size(); ++i) {
-		outDiff = std::max(outDiff, std::abs(first[i] - at441[i]));
+		outDiff = std::max(outDiff, std::abs(static_cast<double>(first[i]) - at441[i]));
 		finite = finite && std::isfinite(at441[i]);
 	}
 	check(finite, "44.1k output is finite", outDiff);
@@ -920,11 +925,6 @@ void shelfRecurrence()
 }
 
 // --- coefficient-design boundary inputs (2a65a28 guards) -------------------
-// filtBW2ANGLE is defined with external linkage in FiltCalcBiqd.cpp but is
-// not declared in filt.h; declare its prototype here so the harness can
-// exercise the bandwidth clamp and asin-domain guards directly.
-double filtBW2ANGLE(double a, double bandwidth);
-
 int nonFiniteCount(const SectionCoeffs &c)
 {
 	int bad = 0;

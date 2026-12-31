@@ -9,6 +9,7 @@ fi
 OLD_BUNDLE=$(realpath -- "$1")
 NEW_BUNDLE=$(realpath -- "$2")
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+python3 -I "$SCRIPT_DIR/upgrade_base.py" check "$OLD_BUNDLE" "$NEW_BUNDLE"
 REAL_FLATPAK=$(command -v flatpak)
 export REAL_FLATPAK
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-upgrade.XXXXXX")

@@ -6,8 +6,13 @@
  * sink and it comes out of your speakers DSP-processed. Ctrl-C stops.
  */
 #include "fxpw.h"
+#include "gap_events.h"
+
+#include <inttypes.h>
 
 #include <locale.h>
+#include <errno.h>
+#include <time.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,13 +22,10 @@
 
 #include <pthread.h>
 
-#include <atomic>
-#include <chrono>
-#include <thread>
+#include <memory>
+#include <new>
 
-/* Take-local gap snapshot: one fxpw_get_gap_stats() read, tagged with
- * the frames captured since start and the wall-clock ms since start,
- * so a silent/empty event can be joined to a recheck failure. */
+/* Aggregate snapshot before shutdown, not an event position. */
 struct GapSnapshot {
 	unsigned long long underrun_max_shortfall = 0;
 	unsigned long long underrun_last_capture_age_frames = 0;
@@ -42,8 +44,6 @@ struct GapSnapshot {
 	unsigned long long ring_flush_frames = 0;
 	unsigned long long invalidate_events = 0;
 	unsigned long long consuming_skips = 0;
-	long long frames = 0;
-	long long underruns = 0;
 };
 
 static void read_gap_snapshot(FXPW *pw, GapSnapshot &g)
@@ -58,29 +58,38 @@ static void read_gap_snapshot(FXPW *pw, GapSnapshot &g)
 			   &g.discard_before_events, &g.discard_before_frames,
 			   &g.ring_flush_events, &g.ring_flush_frames,
 			   &g.invalidate_events, &g.consuming_skips);
-	long long dropped = 0;
-	int rate = 0, ch = 0, state = 0, ring_frames = 0;
-	fxpw_get_stats(pw, &g.frames, &dropped, &g.underruns, &rate, &ch, &state,
-		       &ring_frames);
 }
 
-static bool gap_changed(const GapSnapshot &a, const GapSnapshot &b)
+// One bounded batch per source; use mono_ns, not print order, across sources.
+static void drain_queue(saucefx::GapQueue &queue, const char *source,
+			saucefx::GapCount start)
 {
-	return a.underruns != b.underruns || a.invalid_empty != b.invalid_empty ||
-	       a.invalid_corrupted != b.invalid_corrupted ||
-	       a.discard_stale_events != b.discard_stale_events ||
-	       a.trim_backlog_events != b.trim_backlog_events ||
-	       a.discard_before_events != b.discard_before_events ||
-	       a.ring_flush_events != b.ring_flush_events ||
-	       a.invalidate_events != b.invalidate_events ||
-	       a.consuming_skips != b.consuming_skips;
+	saucefx::GapEvent e;
+	for (unsigned i = 0; i < saucefx::GapQueue::capacity && queue.pop(e); ++i) {
+		fprintf(stderr, "saucefxrt gap: source=%s event=%s mono_ns=%" PRIu64
+			" t_ns=%" PRIu64 " observed=%" PRIu64 " enqueued=%" PRIu64
+			" render=%" PRIu64 " frames=%" PRIu64 "\n",
+			source, e.kind, e.ns, e.ns - start, e.observed, e.enqueued,
+			e.rendered, e.frames);
+	}
 }
 
-static long long elapsed_ms(std::chrono::steady_clock::time_point start)
+static void drain_trace(saucefx::GapTrace &trace, saucefx::GapCount start)
 {
-	return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-		std::chrono::steady_clock::now() - start)
-		.count();
+	drain_queue(trace.capture, "capture", start);
+	drain_queue(trace.render, "render", start);
+	drain_queue(trace.control, "control", start);
+}
+
+// Called only after all producers have stopped, including teardown flushes.
+static void finish_trace(saucefx::GapTrace &trace, saucefx::GapCount start)
+{
+	drain_trace(trace, start);
+	fprintf(stderr, "saucefxrt trace: observed=%" PRIu64 " enqueued=%" PRIu64
+		" render=%" PRIu64 " lost_capture=%" PRIu64 " lost_render=%" PRIu64
+		" lost_control=%" PRIu64 "\n", trace.observed.load(), trace.enqueued.load(),
+		trace.rendered.load(), trace.capture.lost.load(), trace.render.lost.load(),
+		trace.control.lost.load());
 }
 
 /* Signals stay blocked throughout startup. If the engine wins the race,
@@ -102,7 +111,7 @@ static void usage(void)
 		"  --default       make the virtual sink the system default\n"
 		"                  (previous default restored on exit)\n"
 		"  --bypass        route audio through the engine with effects off\n"
-		"  --stats         per-buffer capture level/ring stats\n"
+		"  --stats         capture level/ring stats and timestamped gap events\n"
 		"  --quiet         less logging\n");
 }
 
@@ -153,72 +162,44 @@ int main(int argc, char **argv)
 		}
 	}
 
-	/* Block SIGINT/SIGTERM everywhere so sigwait() is the only
-	 * receiver; then hand the pipeline over to the fxpw worker. */
+	/* Block termination signals on all threads; main waits synchronously. */
 	sigset_t sigs;
 	sigemptyset(&sigs);
 	sigaddset(&sigs, SIGINT);
 	sigaddset(&sigs, SIGTERM);
 	pthread_sigmask(SIG_BLOCK, &sigs, NULL);
 
-	const auto take_start = std::chrono::steady_clock::now();
-	FXPW *pw = fxpw_start_cancellable(sink_name, have_preset ? preset_path : NULL,
+	std::unique_ptr<saucefx::GapTrace> trace;
+	if (stats) {
+		trace.reset(new (std::nothrow) saucefx::GapTrace{});
+		if (!trace) {
+			fprintf(stderr, "saucefxrt: cannot allocate gap trace\n");
+			return 1;
+		}
+	}
+	const auto take_start = saucefx::gap_now_ns();
+	FXPW *pw = saucefx::start_with_trace(sink_name, have_preset ? preset_path : NULL,
 		out_name, make_default, bypass, stats, quiet,
-		err, sizeof(err), shutdown_pending, nullptr);
+		err, sizeof(err), shutdown_pending, nullptr, trace.get());
 	if (pw == NULL) {
+		if (trace)
+			finish_trace(*trace, take_start);
 		if (shutdown_pending(nullptr))
 			return 0;
 		fprintf(stderr, "saucefxrt: %s\n", err);
 		return 1;
 	}
 
-	/* --stats only: poll the gap counters so a silent/empty event is
-	 * printed with its take-local frame and wall-clock, instead of
-	 * waiting for the final summary. Reads relaxed atomics only. */
-	std::atomic<bool> gap_stop{false};
-	std::thread gap_poller;
-	if (stats) {
-		gap_poller = std::thread([&] {
-			GapSnapshot prev;
-			read_gap_snapshot(pw, prev);
-			while (!gap_stop.load(std::memory_order_relaxed)) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(50));
-				if (gap_stop.load(std::memory_order_relaxed))
-					break;
-				GapSnapshot now;
-				read_gap_snapshot(pw, now);
-				if (gap_changed(prev, now)) {
-					fprintf(stderr,
-						"saucefxrt gap: frame=%lld t=%lldms underruns=%lld "
-						"invalid_empty=%llu invalid_corrupted=%llu "
-						"discard_stale=%llu/%llu trim=%llu/%llu "
-						"discard_before=%llu/%llu flush=%llu/%llu "
-						"invalidate=%llu consuming_skips=%llu "
-						"underrun_max_shortfall=%llu "
-						"capture_age=%llu fr / %llu ms (max %llu fr / %llu ms)\n",
-						now.frames, elapsed_ms(take_start), now.underruns,
-						now.invalid_empty, now.invalid_corrupted,
-						now.discard_stale_events, now.discard_stale_frames,
-						now.trim_backlog_events, now.trim_backlog_frames,
-						now.discard_before_events, now.discard_before_frames,
-						now.ring_flush_events, now.ring_flush_frames,
-						now.invalidate_events, now.consuming_skips,
-						now.underrun_max_shortfall,
-						now.underrun_last_capture_age_frames,
-						now.underrun_last_capture_age_ms,
-						now.underrun_max_capture_age_frames,
-						now.underrun_max_capture_age_ms);
-				}
-				prev = now;
-			}
-		});
-	}
-
 	int sig = 0;
-	sigwait(&sigs, &sig);
-	gap_stop.store(true, std::memory_order_relaxed);
-	if (gap_poller.joinable())
-		gap_poller.join();
+	if (trace) {
+		const timespec timeout{0, 50000000};
+		do {
+			drain_trace(*trace, take_start);
+			sig = sigtimedwait(&sigs, nullptr, &timeout);
+		} while (sig < 0 && (errno == EAGAIN || errno == EINTR));
+	} else {
+		sigwait(&sigs, &sig);
+	}
 	if (!quiet)
 		fprintf(stderr, "saucefxrt: signal %d, stopping\n", sig);
 
@@ -227,7 +208,7 @@ int main(int argc, char **argv)
 	fxpw_get_stats(pw, &frames, &dropped, &underruns, &rate, &ch,
 		       &state, &ring_fr);
 	fprintf(stderr, "\nsaucefxrt: done.\n");
-	fprintf(stderr, "  frames processed : %lld (%.1f s @ %d Hz)\n",
+	fprintf(stderr, "  frames enqueued  : %lld (%.1f s @ %d Hz)\n",
 		frames, rate > 0 ? frames / (double)rate : 0.0, rate);
 	fprintf(stderr, "  frames dropped   : %lld\n", dropped);
 	fprintf(stderr, "  underruns        : %lld\n", underruns);
@@ -235,11 +216,11 @@ int main(int argc, char **argv)
 		GapSnapshot gap;
 		read_gap_snapshot(pw, gap);
 		fprintf(stderr,
-			"  gap (frame=%lld t=%lldms) : invalid empty=%llu corrupted=%llu "
+			"  gap totals before stop : invalid empty=%llu corrupted=%llu "
 			"discard_stale=%llu/%llu trim=%llu/%llu discard_before=%llu/%llu "
 			"flush=%llu/%llu invalidate=%llu consuming_skips=%llu "
 			"underrun_max_shortfall=%llu capture_age max=%llu fr / %llu ms\n",
-			gap.frames, elapsed_ms(take_start), gap.invalid_empty,
+			gap.invalid_empty,
 			gap.invalid_corrupted, gap.discard_stale_events,
 			gap.discard_stale_frames, gap.trim_backlog_events,
 			gap.trim_backlog_frames, gap.discard_before_events,
@@ -250,5 +231,7 @@ int main(int argc, char **argv)
 	}
 
 	fxpw_stop(pw);
+	if (trace)
+		finish_trace(*trace, take_start);
 	return 0;
 }

@@ -711,9 +711,7 @@ fn deployment_installation(
         || !matches!(suffix[2], Component::Normal(name) if name.to_str() == Some(arch))
         || !matches!(suffix[3], Component::Normal(name) if name.to_str() == Some(branch))
         || !matches!(suffix[5], Component::Normal(name) if name == "files")
-        || components
-            .iter()
-            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+        || crate::paths::has_dot_components(app_path)
     {
         return Err(METADATA_ERROR.into());
     }
@@ -1081,6 +1079,18 @@ mod tests {
             &deployment(RUNNING_COMMIT),
             future::ready(deployed),
         ))
+    }
+
+    #[test]
+    fn rejects_dot_components_in_deployment_root() {
+        for root in [
+            "/var/./lib/flatpak",
+            "/var/lib/flatpak/.",
+            "/var/lib/flatpak/..",
+        ] {
+            let data = metadata(root, APP_ID, "x86_64", "master", RUNNING_COMMIT);
+            assert!(parse_deployment(data.as_bytes()).is_err(), "{root}");
+        }
     }
 
     #[test]

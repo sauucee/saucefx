@@ -4,6 +4,16 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+/// Inspect the original bytes: Path::components normalizes away interior
+/// and trailing `.` entries. Preserve non-UTF-8 paths and ordinary dotfiles.
+pub fn has_dot_components(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str()
+        .as_bytes()
+        .split(|&byte| byte == b'/')
+        .any(|part| part == b"." || part == b"..")
+}
+
 /// App-specific XDG directory, with the normal home-relative fallback.
 pub fn app_dir(home: &Path, xdg: Option<&OsStr>, fallback: &str) -> PathBuf {
     xdg.map(Path::new)

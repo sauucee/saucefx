@@ -1281,13 +1281,12 @@ mod tests {
 
     #[test]
     fn write_show_request_drops_the_marker() {
-        let dir = std::env::temp_dir().join("saucefx-si-write");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         write_show_request(&dir).unwrap();
         let text = std::fs::read_to_string(show_request_file(&dir)).unwrap();
         assert_eq!(text, "show\n", "the marker carries the show request");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1318,8 +1317,8 @@ mod tests {
         // The restart handshake (issue #41): the old instance releases the
         // lock while staying alive, and the replacement — a fresh descriptor
         // to the same path — acquires it immediately afterwards.
-        let dir = std::env::temp_dir().join("saucefx-si-release");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let open = || {
             std::fs::OpenOptions::new()
@@ -1341,6 +1340,5 @@ mod tests {
             acquire(&replacement, Duration::ZERO).unwrap(),
             "release frees the lock for the replacement's descriptor"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
