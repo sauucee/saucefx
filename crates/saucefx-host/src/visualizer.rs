@@ -182,6 +182,15 @@ pub fn install(
 ) {
     let weak = window.as_weak();
     let wake = Rc::new(Timer::default());
+    // Wayland gives the client no "am I shown" answer (winit returns None),
+    // so a wake decision that depends on it silently stalls there. Trace the
+    // inputs to that decision whenever the existing spectrum trace is on:
+    // without these lines a Wayland stall is indistinguishable from a
+    // compositor that never delivers a frame. Rate-limited to a decision
+    // change or one line per second, so it cannot flood the log while
+    // sampling at 20 Hz.
+    let trace = std::env::var_os("SAUCEFX_TRACE_SPECTRUM").is_some();
+    let traced: Rc<Cell<Option<(u8, Instant)>>> = Rc::new(Cell::new(None));
     // Install the callback once. Redraws only change its deadline, and the
     // callback never keeps its timer or the native window alive.
     {
@@ -189,16 +198,42 @@ pub fn install(
         let next = weak.clone();
         wake.start(TimerMode::SingleShot, INTERVAL, move || {
             let (Some(window), Some(timer)) = (next.upgrade(), timer.upgrade()) else {
+                if trace {
+                    eprintln!("saucefx: wake skipped, window or timer gone");
+                }
                 return;
             };
             let handle = window.window();
             if !handle.is_visible() {
+                if trace {
+                    eprintln!("saucefx: wake skipped, window not visible");
+                }
                 return;
             }
             // Idle checks read atomics without an X11 query or a draw. Only a
             // compositor-delivered frame may sample the spectrum, so a hidden
             // Wayland surface also stops the analyzer when playback starts.
-            if timer.interval() == IDLE_INTERVAL && !playback_active() {
+            let idling = timer.interval() == IDLE_INTERVAL && !playback_active();
+            if trace {
+                let kind = u8::from(!idling);
+                let now = Instant::now();
+                let changed = traced.get().is_none_or(|(last, _)| last != kind);
+                if changed
+                    || traced
+                        .get()
+                        .is_none_or(|(_, at)| now.duration_since(at).as_secs() >= 1)
+                {
+                    eprintln!(
+                        "saucefx: wake {} interval={:?} active={} visible={:?}",
+                        if idling { "idle" } else { "redraw" },
+                        timer.interval(),
+                        playback_active(),
+                        handle.with_winit_window(|w| w.is_visible()).flatten()
+                    );
+                    traced.set(Some((kind, now)));
+                }
+            }
+            if idling {
                 timer.restart();
             } else {
                 handle.request_redraw();

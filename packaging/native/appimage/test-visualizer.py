@@ -61,6 +61,16 @@ def wait(description, condition, timeout=20):
     if os.environ.get('SAUCEFX_TEST_WAYLAND') == '1':
         print('test workspaces:', sway('-t', 'get_workspaces'), flush=True)
         print('test window tree:', sway('-t', 'get_tree'), flush=True)
+    # The compositor state alone cannot tell a stalled wake timer from a
+    # compositor that never delivered a frame. Always surface what the app
+    # itself last reported, so the next failure names its own cause.
+    try:
+        tail = log.read_text().splitlines()[-60:]
+    except OSError as error:
+        tail = [f'<could not read {log}: {error}>']
+    print('app log tail:', flush=True)
+    for line in tail:
+        print('  ' + line[:200], flush=True)
     raise AssertionError(description)
 
 
