@@ -178,9 +178,24 @@ assert visible(), 'window disappeared after playback stopped'
 quiet('visible after silence settled')
 with playback():
     before = samples()
-    # At 20 Hz this leaves ample startup time. The old 2 Hz idle poll alone
-    # cannot produce eight samples in three seconds.
-    wait('visible meter did not wake on audio', lambda: samples() >= before + 8, timeout=3)
+    t0 = time.monotonic()
+    # Wake and cadence are two different promises, and resume takes time:
+    # the tone has to reach the sink, the capture graph has to be released
+    # from its idle pause, and the gate has to leave its settled state.
+    # Observed resume latency on a loaded Wayland runner is ~2.4 s, so the
+    # old fixed "eight samples in three seconds" conflated the two and
+    # failed a meter that was already running at full 20 Hz cadence.
+    # First: did audio wake it at all? Generous deadline, small threshold.
+    wait('visible meter did not wake on audio', lambda: samples() >= before + 1, timeout=15)
+    woke = time.monotonic()
+    # Then: is it actually back on the 20 Hz cadence, not the idle poll?
+    # Measure that over samples arriving after the wake, so the latency
+    # before the first sample cannot mask a stuck meter.
+    start = samples()
+    wait('visible meter woke but stayed on the idle poll',
+         lambda: samples() >= start + 8, timeout=3)
+    elapsed = max(time.monotonic() - woke, 1e-6)
+    print(f'visible after silence: sampling resumed '
+          f'(woke after {woke - t0:.1f}s, {(samples() - start) / elapsed:.0f} Hz)', flush=True)
     assert visible(), 'window disappeared after playback resumed'
-    print('visible after silence: sampling resumed', flush=True)
 assert not failures, 'unexpected spectrum sampling: ' + ', '.join(failures)
