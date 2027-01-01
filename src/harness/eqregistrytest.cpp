@@ -97,7 +97,10 @@ std::string asciiFromWide(const std::wstring &w)
 }
 
 /* Rewrite one entry in the registry file as an external process would, so
- * the shim's stat/mtime refresh path is exercised. */
+ * the shim's stat/mtime refresh path is exercised. Write a sibling and rename
+ * it over the original: an in-place truncate can keep both the size and the
+ * timestamp on a coarse-timestamp filesystem, which makes the update invisible
+ * to any stat-based cache. A new inode is always observable. */
 bool editRegistryFileValue(const fs::path &file, const wchar_t *suffix,
 			   const wchar_t *new_value)
 {
@@ -121,14 +124,28 @@ bool editRegistryFileValue(const fs::path &file, const wchar_t *suffix,
 		}
 	}
 	if (!replaced)
-		lines.push_back(target + "\t" + value);
-	std::ofstream out(file, std::ios::trunc);
+		lines.push_back(target + "	" + value);
+	fs::path staged = file;
+	staged += ".external";
+	std::ofstream out(staged, std::ios::trunc);
 	if (!out.is_open())
 		return false;
 	for (const std::string &line : lines)
 		out << line << '\n';
 	out.flush();
-	return out.good();
+	if (!out.good()) {
+		out.close();
+		fs::remove(staged);
+		return false;
+	}
+	out.close();
+	std::error_code ec;
+	fs::rename(staged, file, ec);
+	if (ec) {
+		fs::remove(staged, ec);
+		return false;
+	}
+	return true;
 }
 
 struct RtReadResult {
