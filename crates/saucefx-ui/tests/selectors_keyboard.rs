@@ -43,7 +43,11 @@ impl View {
             .window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         let binding = UiBinding::install(&window);
-        Self { screen, window, binding }
+        Self {
+            screen,
+            window,
+            binding,
+        }
     }
 
     /// Install a fixed output catalog so row indices, labels and the disabled
