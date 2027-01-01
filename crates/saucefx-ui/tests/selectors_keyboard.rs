@@ -25,6 +25,7 @@ impl Platform for Offscreen {
 }
 
 struct View {
+    screen: Rc<MinimalSoftwareWindow>,
     window: AppWindow,
     binding: Rc<RefCell<UiBinding>>,
 }
@@ -42,7 +43,7 @@ impl View {
             .window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
         let binding = UiBinding::install(&window);
-        Self { window, binding }
+        Self { screen, window, binding }
     }
 
     /// Install a fixed output catalog so row indices, labels and the disabled
@@ -78,9 +79,27 @@ impl View {
     }
 
     /// Open the output menu through the host toggle so the popup is created and
-    /// focused, then let the layout/focus pass land.
+    /// focused, then let the layout/focus pass land. The popup is an `if`
+    /// instance: Slint creates and runs its `init` on the next render pass, so
+    /// the open must be followed by one frame before the highlight is readable.
     fn open_output_menu(&self) {
         self.window.invoke_output_toggle();
+        self.frame();
+    }
+
+    /// Run one software-renderer frame, which is what materialises conditional
+    /// popup instances (and their `init`) in the headless platform.
+    fn frame(&self) {
+        settle();
+        let size = self.screen.size();
+        let mut pixels = vec![
+            slint::platform::software_renderer::PremultipliedRgbaColor::default();
+            (size.width * size.height) as usize
+        ];
+        self.screen.request_redraw();
+        self.screen.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, size.width as usize);
+        });
         settle();
     }
 
