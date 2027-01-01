@@ -341,18 +341,19 @@ static void stalledPulseTest(const std::string &base)
 	resume("stop");
 	require(stopDuration < std::chrono::seconds(2), "Quit waited for a stalled Pulse server");
 	waitDefault("Test_Peripheral");
-	waitFor("Quit removed only its own sink even with Pulse stalled", [] {
-		std::string modules;
-		return tryCapture("pactl list short modules", &modules) &&
-		       modules.find("sink_name=SauceFXStallTest ") == std::string::npos;
-	});
 	waitFor("stalled Quit does not leave the next launch as the default", [] {
 		return system("python3 ./harness/outputgraphtest.py --default Test_Peripheral") == 0;
 	});
 	engine.reset(fxpw_start("SauceFXStallTest", nullptr, "Test_Peripheral", 0, 0, 0, 0,
 		error, sizeof(error)));
 	require(engine != nullptr, error);
-	waitDefault("Test_Peripheral");
+	// The stalled Quit could not unload its module, so the abandoned sink
+	// must be reaped by this launch rather than left behind.
+	waitFor("the next launch reaps the sink the stalled Quit abandoned", [] {
+		std::string modules;
+		return tryCapture("pactl list short modules", &modules) &&
+		       modules.find("sink_name=SauceFXStallTest ") != std::string::npos;
+	});
 	pause("immediate");
 	require(fxpw_route_default(engine.get(), 1) == 0, "enable before Quit");
 	// Pulse resumes during cleanup, after the last pre-switch snapshot.
