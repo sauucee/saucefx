@@ -329,12 +329,6 @@ struct FXPW {
 	long spectrum_frames = 0; /* capture only */
 	bool holding_capture = true;
 	std::chrono::steady_clock::time_point silence_through;
-	/* Worker-side settle fallback. A capture stream with no upstream client
-	 * delivers no buffers at all, so the callback can never publish a quiet
-	 * transition and the meter would poll at 50 ms forever. The worker
-	 * watches the capture counter instead. */
-	long long settled_frames = -1;
-	double settled_clock_ms = 0.0;
 	int gate_ch;
 	int gate_rate;
 	unsigned int gate_seq;
@@ -380,6 +374,11 @@ struct FXPW {
 	std::atomic<long long> frames_captured{0};
 	std::atomic<long long> frames_dropped{0};
 	std::atomic<long long> underruns{0};
+	/* Steady-clock nanoseconds of the newest capture callback. The meter
+	 * needs a direction-agnostic "is audio arriving" signal: settled alone
+	 * stays true forever once the graph goes quiet, so resumed playback
+	 * could never wake it back to full cadence. */
+	std::atomic<long long> last_capture_ns{0};
 	/* Gap instrumentation (relaxed atomics only; read unlocked via
 	 * fxpw_get_stats). Distinguishes capture stalls (underrun with a
 	 * stale last-capture-push) from render-side discards and
@@ -692,6 +691,10 @@ static void capture_process(void *data)
 
 	// Both streams negotiate interleaved stereo. The ring has a fixed stride.
 	constexpr int nch = 2;
+	a->last_capture_ns.store(
+		(long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count(),
+		std::memory_order_relaxed);
 	float *src = (float *)((uint8_t *)d->data + d->chunk->offset);
 	long frames = (long)d->chunk->size / (long)(sizeof(float) * nch);
 
@@ -1849,18 +1852,6 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 	case FXPW_STATE_RUN:
 		// A transient property-update failure might not generate another
 		// transition, especially when the graph has just gone to sleep.
-		// With no upstream client the callback delivers nothing, so settle
-		// on the worker's clock once capture has been silent past the gate.
-		{
-			const long long frames = a->frames_captured.load(std::memory_order_relaxed);
-			if (frames != a->settled_frames) {
-				a->settled_frames = frames;
-				a->settled_clock_ms = now;
-			} else if (!a->settled.load(std::memory_order_acquire) &&
-				   now - a->settled_clock_ms >= SAUCEFX_GATE_INPUT_MS + 500) {
-				a->settled.store(true, std::memory_order_release);
-			}
-		}
 		sync_capture_hold(a);
 		if (now - a->stats_ms >= 5000.0) {
 			a->stats_ms = now;
@@ -2051,8 +2042,6 @@ static void session_teardown(FXPW *a)
 	a->default_metadata_id = 0;
 	a->render_node_id = 0;
 	a->render_failed = false;
-	a->settled_frames = -1;
-	a->settled_clock_ms = 0.0;
 	a->output_nodes.clear();
 	a->rate.store(0, std::memory_order_release);
 	a->ch.store(0, std::memory_order_release);
@@ -2758,9 +2747,19 @@ extern "C" int fxpw_set_output(FXPW *h, const char *name, const char *port)
 
 extern "C" int fxpw_spectrum_active(FXPW *h)
 {
-	return h && h->power_on.load(std::memory_order_acquire) &&
-		h->connected.load(std::memory_order_acquire) &&
-		!h->settled.load(std::memory_order_acquire);
+	if (!h || !h->power_on.load(std::memory_order_acquire) ||
+	    !h->connected.load(std::memory_order_acquire))
+		return 0;
+	// Capture callbacks are the only evidence that audio is flowing. Both
+	// directions matter: a settled graph with no upstream client delivers
+	// nothing and must poll slowly, while resumed playback delivers again
+	// and has to wake the meter without waiting for the slow poll to guess.
+	const long long last = h->last_capture_ns.load(std::memory_order_acquire);
+	if (last <= 0)
+		return 0;
+	const long long now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count();
+	return now - last < 1000000000LL;
 }
 
 extern "C" void fxpw_get_spectrum(FXPW *h, float *bands, int count)
