@@ -5,9 +5,11 @@ Run by test-accessibility.sh inside a private D-Bus session + Xvfb with the
 app already mapped. Prints one PASS/FAIL line per check and exits non-zero if
 any check fails.
 """
+import os
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 try:
     import gi
@@ -33,7 +35,7 @@ BAND_CAPTIONS = [
     "3.1 kHz", "4 kHz", "5 kHz", "6.3 kHz", "8 kHz", "10 kHz", "12.5 kHz",
     "16 kHz", "20 kHz",
 ]
-ACCENT_COLORS = ["Red", "Blue", "Green", "Teal", "Amber", "Violet"]
+ACCENT_COLORS = ["Rose", "Blue", "Green", "Teal", "Amber", "Violet"]
 PUSH_BUTTON_ROLES = {"push button", "button"}
 SWITCH_ROLES = {"toggle button", "switch", "check box"}
 RADIO_GROUP_ROLES = {"panel", "radio group", "grouping", "filler"}
@@ -194,6 +196,51 @@ def wait_for(root, predicate, timeout=UI_WAIT_SECONDS):
         time.sleep(0.2)
 
 
+def check_closed(pid):
+    """A healthy live tree can hide stale nodes still exported on D-Bus."""
+    from gi.repository import Gio, GLib
+
+    flags = Gio.DBusConnectionFlags
+    bus = Gio.DBusConnection.new_for_address_sync(
+        os.environ["AT_SPI_BUS_ADDRESS"],
+        flags.AUTHENTICATION_CLIENT | flags.MESSAGE_BUS_CONNECTION, None, None,
+    )
+
+    def call(dest, path, interface, method, args=None):
+        return bus.call_sync(dest, path, interface, method, args, None,
+                             Gio.DBusCallFlags.NO_AUTO_START, 3000, None).unpack()[0]
+
+    def server(method, args=None):
+        return call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus", method, args)
+
+    for name in server("ListNames"):
+        if not name.startswith(":"):
+            continue
+        try:
+            owner = server("GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)))
+        except GLib.Error:  # A client may have just disconnected.
+            continue
+        if owner == pid:
+            break
+    else:
+        print("FAIL: missing accessibility bus connection after Close")
+        return 1
+
+    deadline = time.monotonic() + UI_WAIT_SECONDS
+    while True:
+        xml = call(name, "/org/a11y/atspi/accessible",
+                   "org.freedesktop.DBus.Introspectable", "Introspect")
+        paths = [item.get("name") for item in ET.fromstring(xml).findall("node")]
+        if paths == ["root"]:
+            print("PASS: only the application root remains exported after Close")
+            return 0
+        if time.monotonic() >= deadline:
+            print(f"FAIL: unexpected accessibility paths after Close: {paths[:8]}")
+            return 1
+        time.sleep(0.1)
+
+
 def main():
     results = []
 
@@ -211,10 +258,9 @@ def main():
         return 1
     print(f"INFO: AT-SPI application: {name_of(app)!r}")
 
-    rows = snapshot(app)
-
-    # --- main window controls ---
-    settings = find(rows, PUSH_BUTTON_ROLES, "Settings")
+    # The application stays registered while a reopened window publishes
+    # its accessible children. Wait for the button before inspecting them.
+    settings, rows = wait_for(app, lambda r: find(r, PUSH_BUTTON_ROLES, "Settings"))
     check(
         "Settings button (push button, name 'Settings')",
         settings is not None,
@@ -228,11 +274,11 @@ def main():
         "no push button named 'Reset equalizer' in the tree",
     )
 
-    power = find(rows, SWITCH_ROLES, "Audio effects")
+    power = find(rows, SWITCH_ROLES, "Enable audio processing")
     check(
-        "Power switch (switch/toggle, name 'Audio effects')",
+        "Power switch (switch/toggle, name 'Enable audio processing')",
         power is not None,
-        "no switch/toggle named 'Audio effects' in the tree",
+        "no switch/toggle named 'Enable audio processing' in the tree",
     )
 
     sliders = {
@@ -313,4 +359,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--closed":
+        sys.exit(check_closed(int(sys.argv[2])))
     sys.exit(main())

@@ -15,6 +15,8 @@ GNU Affero General Public License for more details.
 You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include <cstdint>
+#include <cstring>
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
@@ -22,6 +24,24 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "codedefs.h"
 #include "spectrum.h"
 #include "u_spectrum.h"
+
+// Only the smoothed power feeds the next sample. Convert it to the
+// display level at the meter refresh rate (25 Hz in the host).
+static realtype displayLevel(realtype power)
+{
+	if (!(power >= 1.0e-14f))
+		return 0.0f;
+	if (power > SPECTRUM_MAX_OUTPUT_VALUE)
+		return SPECTRUM_MAX_OUTPUT_VALUE;
+
+	// Preserve the meter's original square root approximation.
+	std::uint32_t word;
+	static_assert(sizeof(word) == sizeof(power));
+	std::memcpy(&word, &power, sizeof(word));
+	word = ((word - (1u << 23)) >> 1) + (1u << 29);
+	std::memcpy(&power, &word, sizeof(power));
+	return power;
+}
 
 /*
  * FUNCTION: spectrumProcess()
@@ -47,8 +67,11 @@ int PT_DECLSPEC spectrumProcess(PT_HANDLE *hp_spectrum,
 	if (cast_handle == NULL)
 		return(NOT_OKAY);
 
-	// NOTE - since the DFX processing does internal processing at 48khz max, internal sampling frequency here will
-	// also be limited to those values in the call to spectrumReset
+	// A bypassed graph displays silence. Clear the full delay buffer once
+	// and keep dry input out of the analyzer's history until power returns.
+	if (!i_processing_on)
+		return cast_handle->was_processing ? spectrumReset(hp_spectrum) : OKAY;
+
 	if( (r_samp_freq != cast_handle->samp_freq)  || (i_num_channels != cast_handle->num_channels) )
 	{
 		cast_handle->samp_freq = r_samp_freq;
@@ -58,6 +81,7 @@ int PT_DECLSPEC spectrumProcess(PT_HANDLE *hp_spectrum,
 	}
 
 	// Increment thru data based on current sampling frequency determined data reduction rate
+	cast_handle->was_processing = IS_TRUE;
 	loop_inc = cast_handle->internal_rate_ratio;
 
 	for(i=0; i<i_num_sample_sets; i += loop_inc)
@@ -70,20 +94,18 @@ int PT_DECLSPEC spectrumProcess(PT_HANDLE *hp_spectrum,
 		else
 			in = rp_signal[i];
 
-		if (i_processing_on)
-		{
-			// Note all filters use same in and in_2, filter needs them as a difference (see design notes)
-			input_sum = in - cast_handle->in_2;
-		}
-		else
-		{
-			// If processing is currently off, then set input to filter to 0.0
-			input_sum = (realtype)0.0;
-		}
+		input_sum = in - cast_handle->in_2;
 
-		for(j=0; j<SPECTRUM_MAX_NUM_BANDS; j++)
-			spectrum_UpdateFilter(input_sum, &(cast_handle->sFilt[j]),
-			                      cast_handle->alpha, cast_handle->one_minus_alpha );
+		auto &f = cast_handle->filters;
+		for (j = 0; j < spectrumFilters::count; ++j) {
+			// A tiny bias keeps display-only filter state out of subnormals.
+			const realtype y = input_sum + f.a1[j] * f.y1[j] + f.a2[j] * f.y2[j] + 1.0e-15f;
+			f.y2[j] = f.y1[j];
+			f.y1[j] = y;
+			const realtype out = y * f.gain[j];
+			f.squared_filtered[j] = cast_handle->one_minus_alpha * (out * out)
+			                      + cast_handle->alpha * f.squared_filtered[j];
+		}
 
 		// Shift input signals
 		cast_handle->in_2 = cast_handle->in_1;
@@ -100,103 +122,21 @@ int PT_DECLSPEC spectrumProcess(PT_HANDLE *hp_spectrum,
 
 		// Store band values in delay buffer
 		for(i=0; i<SPECTRUM_MAX_NUM_BANDS; i++)
-			cast_handle->band_buf[ cast_handle->buffer_index + i ] = cast_handle->sFilt[i].level;
+			cast_handle->band_buf[ cast_handle->buffer_index + i ] = displayLevel(cast_handle->filters.squared_filtered[i]);
 
 		delay_index = (cast_handle->buffer_index - cast_handle->delay_count * SPECTRUM_MAX_NUM_BANDS);
 
 		if(delay_index < 0)
-			delay_index += SPECTRUM_MAX_NUM_BANDS * (int)SPECTRUM_MAX_BAND_BUFFER_LEN;
-
-		// Protect against index still being too small
-		if(delay_index < 0)
-			delay_index = 0;
-
-		// If processing is off, zero all buffer values behind just stored values
-		if( !i_processing_on )
-		{
-			int next_buffer_index;
-
-			next_buffer_index = cast_handle->buffer_index + SPECTRUM_MAX_NUM_BANDS;
-
-			if( cast_handle->buffer_index > delay_index )
-			{
-				// Check to see if only one set remains at end of buffer
-				if( next_buffer_index < (int)(SPECTRUM_MAX_BAND_BUFFER_LEN) * SPECTRUM_MAX_NUM_BANDS )
-				{
-					// Zero values ahead of buffer_index
-					for( i= next_buffer_index; i<(int)(SPECTRUM_MAX_BAND_BUFFER_LEN) * SPECTRUM_MAX_NUM_BANDS; i++)
-						cast_handle->band_values[i] = 0;
-				}
-
-				// Zero values behind delay_index
-				for(i=0; i<delay_index; i++)
-					cast_handle->band_values[i] = 0;
-			}
-			else
-			{
-				// Zero values between buffer_index and delay_index
-				if( next_buffer_index < (int)(SPECTRUM_MAX_BAND_BUFFER_LEN) * SPECTRUM_MAX_NUM_BANDS )
-					for(i=next_buffer_index; i<delay_index; i++)
-						cast_handle->band_values[i] = 0;
-			}
-		}
+			delay_index += cast_handle->band_buf_size;
 
 		// Assign delayed band values
 		for(i=0; i<SPECTRUM_MAX_NUM_BANDS; i++)
-			cast_handle->band_values[i] = cast_handle->band_buf[delay_index + i];
+			cast_handle->band_values[i].store(cast_handle->band_buf[delay_index + i], std::memory_order_relaxed);
 
 		cast_handle->buffer_index += SPECTRUM_MAX_NUM_BANDS;
-		if(cast_handle->buffer_index >= ( (int)(SPECTRUM_MAX_BAND_BUFFER_LEN) * SPECTRUM_MAX_NUM_BANDS ) )
+		if(cast_handle->buffer_index >= cast_handle->band_buf_size)
 			cast_handle->buffer_index = 0;
 	}
 
 	return(OKAY);
-}
-
-inline void spectrum_UpdateFilter(realtype r_input_sum, struct spectrumFiltType *sFilt, realtype r_alpha, realtype r_one_minus_alpha)
-{
-	realtype tmp;
-
-	// Implements a simple 2 pole resonant filter
-	// Include bias to eliminate Intel underflow problems.
-	sFilt->out = r_input_sum + sFilt->a1 * sFilt->y1 + sFilt->a2 * sFilt->y2 + (float)1.0e-5;
-	sFilt->y2 = sFilt->y1;
-	sFilt->y1 = sFilt->out;
-	sFilt->out *= sFilt->gain;
-
-	tmp = sFilt->out * sFilt->out;
-
-	// Bias above appears to eliminate the need for bias on the next calculation
-	// sFilt->squared_filtered = r_one_minus_alpha * tmp + r_alpha * sFilt->squared_filtered + (float)1.0e-5;
-	sFilt->squared_filtered = r_one_minus_alpha * tmp + r_alpha * sFilt->squared_filtered;
-
-	if( sFilt->squared_filtered > (realtype)SPECTRUM_MAX_OUTPUT_VALUE )
-		sFilt->level = (realtype)SPECTRUM_MAX_OUTPUT_VALUE;
-	else
-	{
-		// Using an inlined version of a square root approximation from the mth module.
-		// This approximation can improve performance as much as 10 times for signals smaller than zero.
-		// Error is typically no more than 6%
-        union
-        {
-                int tmp;
-                float x;
-        } u;
-        u.x = sFilt->squared_filtered;
-        u.tmp -= 1<<23; /* Remove last bit so 1.0 gives 1.0 */
-        /* tmp is now an approximation to logbase2(r_x) */
-        u.tmp >>= 1; /* divide by 2 */
-        u.tmp += 1<<29; /* add 64 to exponent: (e+127)/2 =(e/2)+63, */
-        /* that represents (e/2)-64 but we want e/2 */
-        sFilt->level = u.x;
-	}
-}
-
-void spectrum_ResetFilter(struct spectrumFiltType *sFilt)
-{
-	sFilt->out = (realtype)0.0;
-	sFilt->y2 = (realtype)0.0;
-	sFilt->y1 = (realtype)0.0;
-	sFilt->level = (realtype)0.0;
-	sFilt->squared_filtered = (realtype)0.0;
 }

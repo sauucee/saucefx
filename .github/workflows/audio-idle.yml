@@ -3,16 +3,14 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - src/pwbridge/**
-      - src/shims/**
-      - src/harness/eqregistrytest.cpp
-      - src/harness/silencegatetest.cpp
-      - src/harness/silencefloor.cpp
-      - src/harness/valsreadtest.cpp
-      - dsp/ptutil/VALS/**
-      - src/harness/idle_audio.py
-      - src/harness/compare_idle_waveforms.py
+      - src/**
+      # The audio bridge is built by crates/saucefx-host (fxpw.rs FFI), so
+      # host/crate changes can affect idle behavior too.
+      - crates/**
+      - dsp/**
+      - audiopassthru/**
       - presets/**
+      - packaging/native/appimage/setup-test-output.sh
       - .github/workflows/audio-idle.yml
 permissions:
   contents: read
@@ -30,7 +28,11 @@ jobs:
       - name: Install audio tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends make g++ pkg-config libpipewire-0.3-dev libpulse-dev libasound2-dev pipewire pipewire-pulse wireplumber pulseaudio-utils dbus
+          sudo apt-get install -y --no-install-recommends make g++ pkg-config \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            pipewire pipewire-bin pipewire-pulse wireplumber pulseaudio-utils dbus python3
+      - name: Check idle graph and stereo recording assertions
+        run: python3 -B src/harness/test_idle_audio.py
       - name: Exercise the production decision helper
         run: |
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -Isrc/pwbridge src/harness/silencegatetest.cpp -o "$RUNNER_TEMP/silencegatetest"
@@ -44,8 +46,57 @@ jobs:
           sha256sum "$RUNNER_TEMP/control/src/build/bin/saucefxrt" src/build/bin/saucefxrt
       - name: Run headless EQ registry and RT preset regression
         run: make -C src -j2 test-eq-registry
+      - name: Run headless pwbridge behavioural tests
+        run: make -C src -j2 test-pwbridge
       - name: Run valsRead(.fac) hardening regression
         run: make -C src test-vals-read
+      - name: Run misc shim behavioural tests
+        run: make -C src test-misc
+      - name: Check DSP signals and audio callback latency
+        run: make -C src -j2 test-dsp-signals test-audio-latency
+      - name: Verify stereo playback across a full audio server restart
+        run: |
+          mkdir -p "$RUNNER_TEMP/audio-results"
+          python3 src/harness/idle_audio.py --restart src/build/bin/saucefxrt presets/Factsoft/2.fac "$RUNNER_TEMP/audio-results/restart.json"
+      - name: Check routing, stalled servers and reconnects in a private session
+        run: |
+          test ! -e /dev/snd
+          make -C src -j2 build/bin/outputroutingtest
+          # Invoke the isolated fixture directly so missing tools fail CI.
+          bash src/harness/outputroutingtest.sh
+      - name: Check stale and concurrent sink ownership in a private session
+        run: |
+          test ! -e /dev/snd
+          HOME=$(mktemp -d "$RUNNER_TEMP/sfx.XXXXXX")
+          export HOME
+          export XDG_RUNTIME_DIR="$HOME/run" XDG_CONFIG_HOME="$HOME/config" XDG_STATE_HOME="$HOME/state"
+          export XDG_CACHE_HOME="$HOME/cache" XDG_DATA_HOME="$HOME/data"
+          export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR" PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+          export FXSOUND_REG_FILE="$HOME/registry"
+          unset PIPEWIRE_REMOTE PIPEWIRE_CONFIG_DIR WIREPLUMBER_CONFIG_DIR PULSE_RUNTIME_PATH
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          dbus-run-session -- bash -euo pipefail <<'SESSION'
+          pids=()
+          cleanup() {
+            for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+            for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+          }
+          trap cleanup EXIT
+          pipewire & pids+=("$!")
+          for i in {1..100}; do [ ! -S "$XDG_RUNTIME_DIR/pipewire-0" ] || break; sleep .05; done
+          test -S "$XDG_RUNTIME_DIR/pipewire-0"
+          wireplumber & pids+=("$!")
+          pipewire-pulse & pids+=("$!")
+          bash packaging/native/appimage/setup-test-output.sh "$PULSE_SERVER"
+          bash src/harness/sinklivesiblingtest.sh
+          # Some runners disable unprivileged PID namespaces.
+          bash src/harness/sinkrestarttest.sh || {
+            status=$?
+            if [ "$status" -ne 77 ]; then exit "$status"; fi
+            pactl info >/dev/null
+            echo '::notice::Sink restart test skipped because user or PID namespaces are unavailable.'
+          }
+          SESSION
 
       - name: Measure the actual capture callback on zero input
         id: probe
@@ -57,7 +108,10 @@ jobs:
       - name: Compare the real engines sequentially, without hardware
         if: ${{ !cancelled() && steps.probe.outcome == 'success' }}
         run: |
-          python3 src/harness/idle_audio.py "$RUNNER_TEMP/control/src/build/bin/saucefxrt" src/build/bin/saucefxrt presets/Factsoft/2.fac "$RUNNER_TEMP/audio-results"
+          # Classic Processing uses the same Ambience mix in both engines.
+          # The pinned engine inverts Music's low wet gain. Compare Music
+          # against continuous playback of the current DSP in the step above.
+          python3 src/harness/idle_audio.py "$RUNNER_TEMP/control/src/build/bin/saucefxrt" src/build/bin/saucefxrt presets/Factsoft/6.fac "$RUNNER_TEMP/audio-results"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

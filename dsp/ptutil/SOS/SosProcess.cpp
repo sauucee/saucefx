@@ -36,6 +36,27 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 namespace
 {
+    inline realtype processSection(const sosSectionType &s, realtype x, realtype &first, realtype &second)
+    {
+        if (s.pole_sum != 0) {
+            // For a peaking filter b1 = a1 and b0 + b2 = 1 + a2.
+            // Track y - x and the sum of the two transposed-form states
+            // so the small bass response survives single-precision audio.
+            const realtype injection = s.gain_delta * x;
+            const realtype difference = first + injection + (realtype)SOS_FLOAT_BIAS;
+            second -= s.pole_sum * difference;
+            first = second + s.a2 * difference + injection;
+            return x + difference;
+        }
+        const realtype y = first + s.b0 * x + (realtype)SOS_FLOAT_BIAS;
+        /* DF-II transposed: s1 <- b1*x - a1*y + s2. Using b1 for both
+         * coefficients is only correct when a1 == b1 (peaking); shelf
+         * sections have a1 != b1. */
+        first = s.b1 * x - s.a1 * y + second;
+        second = s.b2 * x - s.a2 * y;
+        return y;
+    }
+
     constexpr realtype kVolumeLevelingCeiling = 1.0f;
     constexpr realtype kVolumeLevelingAttackAlpha = 0.10f;
     constexpr realtype kVolumeLevelingReleaseAlphaFast = 0.05f;
@@ -543,6 +564,33 @@ int PT_DECLSPEC sosProcessBuffer(PT_HANDLE* hp_sos, realtype* rp_in_buf, realtyp
     if ((i_num_channels != 1) && (i_num_channels != 2))
         return(NOT_OKAY);
 
+    // A zero-gain band skips the filter entirely, so its old resonances
+    // would otherwise survive indefinitely. History belongs to the audio
+    // thread and can be discarded once per block outside the sample loop.
+    bool flat = true;
+    for (i = 0; i < cast_handle->num_active_sections; ++i)
+    {
+        if (!cast_handle->section_on_flag[i])
+        {
+            s = &cast_handle->sections[i];
+            s->state1 = s->state2 = s->state3 = s->state4 = 0.0f;
+        }
+        else
+            flat = false;
+    }
+
+#ifndef SOS_DO_DC_BLOCKING
+    // Skip the per-frame scan of all 31 bands on the flat default preset.
+    // Leveling is independent of the filters and still needs the samples.
+    if (flat && rp_in_buf == rp_out_buf && cast_handle->target_rms == 1.0f &&
+        cast_handle->master_gain == 1.0f && cast_handle->balance_left == 1.0f &&
+        cast_handle->balance_right == 1.0f)
+    {
+        applyVolumeLeveling(cast_handle, rp_out_buf, i_num_sample_sets, i_num_channels, r_samp_freq, -1);
+        return(OKAY);
+    }
+#endif
+
     k = 0;
     for (j = 0; j < i_num_sample_sets; j++)
     {
@@ -572,11 +620,7 @@ int PT_DECLSPEC sosProcessBuffer(PT_HANDLE* hp_sos, realtype* rp_in_buf, realtyp
                 {
                     s = &((cast_handle->sections)[i]);
 
-                    /* Processing derived from macro kerSosFiltDirectForm2TransParaExtState */
-                    out1 = s->state1 + s->b0 * in1 + (realtype)SOS_FLOAT_BIAS;
-                    s->state1 = (in1 - out1) * s->b1 + s->state2;
-                    s->state2 = s->b2 * in1 - s->a2 * out1;
-
+                    out1 = processSection(*s, in1, s->state1, s->state2);
                     in1 = out1;
                 }
             }
@@ -613,17 +657,9 @@ int PT_DECLSPEC sosProcessBuffer(PT_HANDLE* hp_sos, realtype* rp_in_buf, realtyp
                 {
                     s = &((cast_handle->sections)[i]);
 
-                    /* Processing derived from macro kerSosFiltDirectForm2TransParaExtState */
-                    out1 = s->state1 + s->b0 * in1 + (realtype)SOS_FLOAT_BIAS;
-                    s->state1 = (in1 - out1) * s->b1 + s->state2;
-                    s->state2 = s->b2 * in1 - s->a2 * out1;
-
+                    out1 = processSection(*s, in1, s->state1, s->state2);
                     in1 = out1;
-
-                    out2 = s->state3 + s->b0 * in2 + (realtype)SOS_FLOAT_BIAS;
-                    s->state3 = (in2 - out2) * s->b1 + s->state4;
-                    s->state4 = s->b2 * in2 - s->a2 * out2;
-
+                    out2 = processSection(*s, in2, s->state3, s->state4);
                     in2 = out2;
                 }
             }
@@ -859,6 +895,16 @@ int PT_DECLSPEC sosProcessSurroundBuffer(PT_HANDLE* hp_sos, realtype* rp_in_buf,
     if ((i_num_channels != 6) && (i_num_channels != 8))
         return(NOT_OKAY);
 
+    for (i = 0; i < cast_handle->num_active_sections; ++i)
+    {
+        if (!cast_handle->section_on_flag[i])
+        {
+            s = &cast_handle->sections[i];
+            for (k = 0; k < i_num_channels; ++k)
+                s->state_1[k] = s->state_2[k] = 0.0f;
+        }
+    }
+
     //Ordering for 5.1 is: Front Left, Front Right, Front Center, Low Frequency, Back Left, Back Right
     //Ordering for 7.1 is: Front Left, Front Right, Front Center, Low Frequency, Back Left, Back Right, Side Left, Side Right
     //Note - LFE channel only gets bands 0,1 others only get bands 2->max
@@ -893,11 +939,7 @@ int PT_DECLSPEC sosProcessSurroundBuffer(PT_HANDLE* hp_sos, realtype* rp_in_buf,
                 {
                     s = &((cast_handle->sections)[i]);
 
-                    /* Processing derived from macro kerSosFiltDirectForm2TransParaExtState */
-                    out = s->state_1[k] + s->b0 * in + (realtype)SOS_FLOAT_BIAS;
-                    s->state_1[k] = (in - out) * s->b1 + s->state_2[k];
-                    s->state_2[k] = s->b2 * in - s->a2 * out;
-
+                    out = processSection(*s, in, s->state_1[k], s->state_2[k]);
                     in = out;
                 }
             }

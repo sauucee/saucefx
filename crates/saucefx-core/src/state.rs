@@ -22,10 +22,11 @@ pub const EQ_GAIN_MIN: f32 = -12.0;
 /// Upper EQ boost/cut bound in dB.
 pub const EQ_GAIN_MAX: f32 = 12.0;
 
-/// Engine band-frequency limits (`GraphicEqSet.cpp:179-188`).
-pub const EQ_FREQ_MIN: f32 = 20.0;
+/// The DSP accepts custom FAC centres outside the default ISO band table
+/// (GRAPHIC_EQ_MIN_BAND_FREQ and GRAPHIC_EQ_MAX_BAND_FREQ in GraphicEq.h).
+pub const EQ_FREQ_MIN: f32 = 10.0;
 /// Upper band-frequency bound in Hz.
-pub const EQ_FREQ_MAX: f32 = 20000.0;
+pub const EQ_FREQ_MAX: f32 = 21000.0;
 
 /// The 31 band centres, in Hz, exactly as the reference UI and the engine use
 /// them.

@@ -1,5 +1,6 @@
 Name:           saucefx
-Version:        0.3.10
+# build-rpm.sh seds this version from Cargo.toml at build time
+Version:        0.3.12
 Release:        1%{?dist}
 Summary:        Sound EQ and audio enhancement for Linux (native Rust/Slint UI)
 License:        AGPL-3.0-or-later
@@ -50,7 +51,7 @@ appstreamcli validate --no-net \
 %{_datadir}/applications/io.github.sauucee.SauceFX.desktop
 %{_datadir}/metainfo/io.github.sauucee.SauceFX.metainfo.xml
 %{_datadir}/icons/hicolor/512x512/apps/io.github.sauucee.SauceFX.png
-%license LICENSE assets/Fonts/OFL.txt
+%license LICENSE assets/Fonts/OFL.txt third-party/accesskit_unix/LICENSE-MIT
 
 %changelog
 * Tue Dec 22 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.10-1
@@ -71,7 +72,7 @@ appstreamcli validate --no-net \
   save/grouping and path handling, verify the update source before saying up
   to date, and complete the accessibility and keyboard navigation round.
 
-* Sun Nov 30 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.7-1
+* Mon Nov 30 2026 SauceFX <sauucee@users.noreply.github.com> - 0.3.7-1
 - Complete the 0.3.6 audit fixes: safe preset save/export/import, first-listen
   routing guide, accessibility bridge, compact-screen layout, startup audio
   wait, and the whole-repo bug sweep.

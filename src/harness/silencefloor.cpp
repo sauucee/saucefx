@@ -24,10 +24,9 @@ int main(int argc, char **argv)
     DfxDsp dsp;
     FXPW bridge{};
     bridge.dsp = &dsp;
-    bridge.pending_preset_path = std::filesystem::path(argv[1]).wstring();
-    DfxPresetSnapshot *startup = dsp.prefetchPreset(bridge.pending_preset_path);
+    DfxPresetSnapshot *startup = dsp.prefetchPreset(std::filesystem::path(argv[1]).wstring());
     if (startup == nullptr) return 1;
-    bridge.pending_preset_request.store(new PresetRequest{startup, 0, 0, 0.0},
+    bridge.pending_preset_request.store(new PresetRequest{startup, 0, 0, 0, 0.0},
                                         std::memory_order_release);
     bridge.power_on = true;
     std::array<float, frames * channels> samples{};
@@ -42,7 +41,7 @@ int main(int argc, char **argv)
         bridge.gate.in_hold = saucefx_gate_hold(rate, ms);
     }
     spa_chunk chunk{}; chunk.size = samples.size() * sizeof(float);
-    spa_data data{}; data.data = samples.data(); data.chunk = &chunk; data.maxsize = chunk.size;
+    spa_data data{}; data.flags = SPA_DATA_FLAG_READWRITE; data.data = samples.data(); data.chunk = &chunk; data.maxsize = chunk.size;
     spa_buffer storage{}; storage.n_datas = 1; storage.datas = &data;
     buffer.buffer = &storage;
     for (int phase = 0; phase < 4; ++phase) {

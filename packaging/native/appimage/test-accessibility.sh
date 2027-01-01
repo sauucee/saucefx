@@ -13,14 +13,14 @@
 #     "Custom color" radio button).
 # test-atspi.py prints PASS/FAIL per check and exits non-zero on any failure.
 #
-# How it runs: dbus-run-session -> xvfb-run -> a private pipewire /
+# How it runs: xvfb-run -> dbus-run-session -> a private pipewire /
 # pipewire-pulse / wireplumber stack + openbox, a private AT-SPI accessibility
 # bus, the AppImage extracted to a temp dir with a temp HOME/XDG tree, then
 # test-atspi.py walks the tree.
 #
 # AT-SPI under Xvfb needs a session bus and an accessibility bus:
-#   DBUS_SESSION_BUS_ADDRESS  set by dbus-run-session; org.a11y.Bus is D-Bus
-#                             activated from /usr/share/dbus-1/services.
+#   DBUS_SESSION_BUS_ADDRESS  set by dbus-run-session. The test starts its
+#                             own org.a11y.Bus and AT-SPI registry.
 #   AT_SPI_BUS_ADDRESS        resolved here from org.a11y.Bus.GetAddress and
 #                             exported to the app and test-atspi.py (both
 #                             accesskit_unix and libatspi honor it).
@@ -38,48 +38,39 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 IMAGE=$(realpath "${1:?pass the AppImage path}")
 if [ "${2:-}" != --isolated ]; then
-    exec dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" \
-        bash "$0" "$IMAGE" --isolated
+    WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-a11y.XXXXXX")
+    trap 'rm -rf -- "$WORK"' EXIT
+    export HOME="$WORK/home" XDG_RUNTIME_DIR="$WORK/run" XDG_CONFIG_HOME="$WORK/config"
+    export XDG_STATE_HOME="$WORK/state" XDG_DATA_HOME="$WORK/data" XDG_CACHE_HOME="$WORK/cache"
+    mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+    "$SCRIPT_DIR/run-test-session.sh" x11 bash "$0" "$IMAGE" --isolated "$WORK"
+    exit
 fi
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-a11y.XXXXXX")
-RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sfx-a11y-run.XXXXXX")
+WORK=${3:?missing isolated workspace}
 PIDS=()
 cleanup() {
-    local result=$?
+    local result=$? pid log
     if [ "$result" -ne 0 ]; then
-        echo "--- app log ---" >&2
-        cat "$WORK"/app.log >&2 2>/dev/null || true
-        echo "--- at-spi bus log ---" >&2
-        cat "$WORK"/at-spi-bus.log >&2 2>/dev/null || true
+        for log in "$WORK"/*.log; do
+            if [ -s "$log" ]; then
+                echo "--- $(basename "$log") ---" >&2
+                cat "$log" >&2
+            fi
+        done
     fi
     for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     for pid in "${PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
-    # at-spi-bus-launcher spawns its own dbus-daemon and at-spi2-registryd;
-    # kill anything still carrying this run's private XDG_RUNTIME_DIR.
-    local proc_dir pid
-    for proc_dir in /proc/[0-9]*; do
-        pid=${proc_dir#/proc/}
-        if [ "$pid" = "$$" ]; then continue; fi
-        if tr '\0' '\n' < "$proc_dir/environ" 2>/dev/null |
-            grep -Fqx "XDG_RUNTIME_DIR=$RUN_DIR"; then
-            kill "$pid" 2>/dev/null || true
-        fi
-    done
-    rm -rf -- "$WORK" "$RUN_DIR"
 }
 trap cleanup EXIT
 
-export XDG_RUNTIME_DIR="$RUN_DIR" XDG_CONFIG_HOME="$WORK/config"
-export XDG_STATE_HOME="$WORK/state" XDG_DATA_HOME="$WORK/data" XDG_CACHE_HOME="$WORK/cache"
-export HOME="$WORK/home" GIO_USE_VFS=local
+export GIO_USE_VFS=local GSETTINGS_BACKEND=memory
 export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
 export NO_AT_BRIDGE=0
 unset APPDIR APPIMAGE APPIMAGE_EXTRACT_AND_RUN FXSOUND_REG_FILE PIPEWIRE_REMOTE PULSE_RUNTIME_PATH
-unset AT_SPI_BUS_ADDRESS
-mkdir -p "$XDG_RUNTIME_DIR" "$HOME" "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d"
-chmod 700 "$XDG_RUNTIME_DIR"
+unset PIPEWIRE_CONFIG_DIR WIREPLUMBER_CONFIG_DIR GTK_A11Y
+mkdir -p "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d"
 cat > "$XDG_CONFIG_HOME/wireplumber/wireplumber.conf.d/90-isolated.conf" <<'EOF'
 wireplumber.profiles = { main = {
   monitor.alsa = disabled
@@ -100,37 +91,19 @@ pipewire-pulse >"$WORK/pulse.log" 2>&1 &
 PIDS+=("$!")
 wireplumber >"$WORK/wireplumber.log" 2>&1 &
 PIDS+=("$!")
-for ((i = 0; i < 100; ++i)); do if pactl info >/dev/null 2>&1; then break; fi; sleep 0.05; done
-MODULE=
-for ((i = 0; i < 100; ++i)); do
-    if MODULE=$(env PULSE_PROP=media.category=Manager pactl load-module \
-        module-null-sink sink_name=AppImageTestOutput 2>"$WORK/setup.log"); then break; fi
-    sleep 0.1
-done
-test -n "$MODULE"
-for ((i = 0; i < 100; ++i)); do
-    if env PULSE_PROP=media.category=Manager pactl set-default-sink AppImageTestOutput \
-        2>"$WORK/setup.log"; then break; fi
-    sleep 0.1
-done
-test "$(pactl get-default-sink)" = AppImageTestOutput
+bash "$SCRIPT_DIR/setup-test-output.sh" "$PULSE_SERVER" 2>"$WORK/setup.log"
 
-# Start the AT-SPI accessibility bus ourselves so it inherits this run's
-# private XDG_RUNTIME_DIR (a D-Bus-activated launcher would inherit the outer
-# one and could collide with a desktop session's bus).
-AT_SPI_LAUNCHER=
-for candidate in /usr/libexec/at-spi-bus-launcher /usr/lib/at-spi2-core/at-spi-bus-launcher; do
-    if [ -x "$candidate" ]; then AT_SPI_LAUNCHER=$candidate; break; fi
-done
-if [ -z "$AT_SPI_LAUNCHER" ] && command -v at-spi-bus-launcher >/dev/null 2>&1; then
-    AT_SPI_LAUNCHER=$(command -v at-spi-bus-launcher)
-fi
-if [ -n "$AT_SPI_LAUNCHER" ]; then
-    "$AT_SPI_LAUNCHER" --launch-immediately >"$WORK/at-spi-bus.log" 2>&1 &
-    PIDS+=("$!")
-else
-    echo "note: at-spi-bus-launcher not found; relying on D-Bus activation" >&2
-fi
+atspi_program() {
+    local candidate
+    for candidate in "/usr/libexec/$1" "/usr/lib/at-spi2-core/$1"; do
+        if [ -x "$candidate" ]; then echo "$candidate"; return; fi
+    done
+    command -v "$1" || { echo "FAIL: $1 is missing (install at-spi2-core)" >&2; return 1; }
+}
+AT_SPI_LAUNCHER=$(atspi_program at-spi-bus-launcher)
+AT_SPI_REGISTRY=$(atspi_program at-spi2-registryd)
+"$AT_SPI_LAUNCHER" --launch-immediately >"$WORK/at-spi-bus.log" 2>&1 &
+PIDS+=("$!")
 
 a11y_get_address() {
     if command -v gdbus >/dev/null 2>&1; then
@@ -175,6 +148,25 @@ if [ -z "$A11Y_BUS" ]; then
 fi
 export AT_SPI_BUS_ADDRESS="$A11Y_BUS"
 
+# With dbus-broker the normal registry activation requires a systemd user
+# manager. Run it directly and wait for ownership before AccessKit connects.
+"$AT_SPI_REGISTRY" >"$WORK/at-spi-registry.log" 2>&1 &
+REGISTRY_PID=$!
+PIDS+=("$REGISTRY_PID")
+registry_ready() {
+    dbus-send --bus="$AT_SPI_BUS_ADDRESS" --print-reply --dest=org.freedesktop.DBus \
+        /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+        string:org.a11y.atspi.Registry | grep -q true
+}
+for ((i = 0; i < 100; ++i)); do
+    if registry_ready || ! kill -0 "$REGISTRY_PID" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+if ! registry_ready; then
+    echo 'FAIL: AT-SPI registry did not register on the private accessibility bus' >&2
+    exit 1
+fi
+
 mkdir -p "$WORK/Portable App"
 (cd "$WORK/Portable App" && "$IMAGE" --appimage-extract >/dev/null)
 APPDIR_TEST="$WORK/Portable App/squashfs-root"
@@ -195,6 +187,8 @@ for i, frequency in enumerate(frequencies):
 Path(sys.argv[1]).write_text('\n'.join(lines) + '\n')
 PY
 
+# Verify the default packaged renderer releases the native window on X11.
+unset SLINT_BACKEND SLINT_DESTROY_WINDOW_ON_HIDE
 "$APPDIR_TEST/AppRun" >"$WORK/app.log" 2>&1 &
 APP_PID=$!
 PIDS+=("$APP_PID")
@@ -241,4 +235,24 @@ case "$ENABLED" in
         ;;
 esac
 
+python3 "$SCRIPT_DIR/test-atspi.py"
+
+# A background session can outlive its native window. Leave the accessibility
+# bus enabled across Close/Open, then exercise the new tree and its actions.
+xdotool windowactivate --sync "$WINDOW_ID" key Escape
+xdotool key alt+F4
+window_visible() {
+    xdotool search --onlyvisible --class 'io.github.sauucee.SauceFX' >/dev/null 2>&1
+}
+for ((i = 0; i < 100; ++i)); do window_visible || break; sleep 0.05; done
+if window_visible; then
+    echo 'FAIL: SauceFX did not close' >&2
+    exit 1
+fi
+kill -0 "$APP_PID"
+python3 "$SCRIPT_DIR/test-atspi.py" --closed "$APP_PID"
+timeout 10 "$APPDIR_TEST/AppRun"
+for ((i = 0; i < 100; ++i)); do if window_visible; then break; fi; sleep 0.05; done
+window_visible || { echo 'FAIL: SauceFX did not reopen' >&2; exit 1; }
+kill -0 "$APP_PID"
 python3 "$SCRIPT_DIR/test-atspi.py"

@@ -94,26 +94,10 @@ int PT_DECLSPEC qntIToRInit(PT_HANDLE **hpp_qnt, CSlout *hp_slout,
         return(NOT_OKAY);
   }
     
-  /* Allocate the handle */
-  cast_handle = (struct qntHdlType *)calloc(1,
-						sizeof(struct qntHdlType));
-  if (cast_handle == NULL)
-	return(NOT_OKAY);
+	cast_handle = qntPrepare(hpp_qnt, hp_slout, QNT_INT_TO_REAL, i_input_min, array_size);
+	if (!cast_handle)
+		return NOT_OKAY;
 
-  cast_handle->slout_hdl = hp_slout;
-  cast_handle->in_out_mode = QNT_INT_TO_REAL;
-  cast_handle->min_int_input = i_input_min;
-  cast_handle->int_array = NULL;
-  cast_handle->long_array = NULL;
-  cast_handle->i_force_value_index = 0; /* Init index to legal value */
-    
-  /* Allocate the array of reals */
-  cast_handle->array_size = array_size;
-  cast_handle->real_array = (realtype *)calloc(cast_handle->array_size,
-				               sizeof(realtype));
-  if (cast_handle->real_array == NULL)
-	return(NOT_OKAY);   
-		
   if ( (i_response_type == QNT_RESPONSE_LINEAR ) || (i_response_type == QNT_RESPONSE_LINEAR_NO_ROUND) )
   {	
     /* Set value for actual number of output values */

@@ -52,6 +52,30 @@ int PT_DECLSPEC sosSetSection(PT_HANDLE *hp_sos, int i_section_num, int i_set_fr
 	if (i_section_num >= cast_handle->num_allocated_sections)
 	   return(NOT_OKAY);
 	   
+	// At thousands of samples per cycle, 1 + a1 + a2 is only a few
+	// float ULPs at unity. Compute this sum and b0 - 1 from the centre
+	// frequency and gain instead of subtracting rounded coefficients.
+	auto &section = cast_handle->sections[i_section_num];
+	const bool low = i_filt_type == SOS_PARA && filt->section_on_flag &&
+		filt->r_center_freq * 3200.0f < filt->r_samp_freq;
+	if (low != (section.pole_sum != 0)) {
+		// The low-frequency form stores s1 + s2 in place of s2. Convert
+		// live history if a frequency edit switches between the two forms.
+		const float sign = low ? 1.0f : -1.0f;
+		section.state2 += sign * section.state1;
+		section.state4 += sign * section.state3;
+		for (int channel = 0; channel < 8; ++channel)
+			section.state_2[channel] += sign * section.state_1[channel];
+	}
+	if (low) {
+		const double half_angle = 3.141592653589793 * filt->r_center_freq / filt->r_samp_freq;
+		const double sine = sin(half_angle);
+		section.pole_sum = (realtype)(2 * (1.0 + filt->a2) * sine * sine);
+		section.gain_delta = (realtype)(0.5 * (1.0 - filt->a2) * (pow(10.0, filt->boost / 20.0) - 1.0));
+	} else {
+		section.pole_sum = 0;
+	}
+
 	/* Update old values */
  	((cast_handle->sections)[i_section_num]).a1_old = ((cast_handle->sections)[i_section_num]).a1; 
  	((cast_handle->sections)[i_section_num]).a2_old = ((cast_handle->sections)[i_section_num]).a2; 
@@ -108,7 +132,12 @@ int PT_DECLSPEC sosSetSectionUnityGain(PT_HANDLE *hp_sos, int i_section_num, int
    if( sosSetSection(hp_sos, i_section_num, i_init_freq,
                       &filt, SOS_GENERIC) != OKAY )
 		return(NOT_OKAY);
-		
+
+	/* sosSetSection already records boost 0 (sos_center_freq_response)
+	 * and section_on_flag = IS_FALSE from the filt above, so a
+	 * sample-rate re-derivation (GraphicEqReCalcAllBandCoeffs) cannot
+	 * resurrect a stale non-zero boost for a band that has gone unity. */
+
 	return(OKAY);
 }
 

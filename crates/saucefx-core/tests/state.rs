@@ -25,7 +25,17 @@ fn defaults_pin_effects_frequencies_flat_eq_and_power_on() {
 fn out_of_range_edits_are_refused_and_keep_prior_state() {
     let mut state = UiState::new();
     assert!(state.set_effect(0, 4.0).is_ok());
+    assert_eq!(
+        state.effect(0),
+        Some(4.0),
+        "an accepted edit applies immediately"
+    );
     assert!(state.set_eq_gain(3, 2.0).is_ok());
+    assert_eq!(
+        state.eq_gain(3),
+        Some(2.0),
+        "an accepted gain applies immediately"
+    );
 
     assert_eq!(
         state.set_effect(0, 10.5),
@@ -37,6 +47,7 @@ fn out_of_range_edits_are_refused_and_keep_prior_state() {
     assert_eq!(state.effect(1), Some(0.0));
 
     assert!(state.set_effect(2, 0.0).is_ok());
+    assert_eq!(state.effect(2), Some(0.0), "0.0 is allowed");
     assert!(state.set_effect(2, 10.0).is_ok());
     assert_eq!(state.effect(2), Some(10.0), "10.0 itself is allowed");
 
@@ -69,7 +80,17 @@ fn out_of_range_edits_are_refused_and_keep_prior_state() {
 fn non_finite_edits_are_refused_and_keep_prior_state() {
     let mut state = UiState::new();
     assert!(state.set_effect(0, 3.0).is_ok());
+    assert_eq!(
+        state.effect(0),
+        Some(3.0),
+        "an accepted edit applies immediately"
+    );
     assert!(state.set_eq_gain(0, -1.5).is_ok());
+    assert_eq!(
+        state.eq_gain(0),
+        Some(-1.5),
+        "an accepted gain applies immediately"
+    );
 
     assert_eq!(
         state.set_effect(0, f32::NAN),
@@ -117,10 +138,15 @@ fn edited_tracks_the_applied_baseline_and_output_updates_change_nothing_else() {
     assert!(!state.edited(), "a fresh state matches its baseline");
 
     assert!(state.set_effect(2, 4.0).is_ok());
+    assert_eq!(
+        state.effect(2),
+        Some(4.0),
+        "an accepted edit applies immediately"
+    );
     assert!(state.edited(), "changing an effect marks the state edited");
-    assert!(state.effect(2) == Some(4.0));
 
     assert!(state.set_effect(2, 0.0).is_ok());
+    assert_eq!(state.effect(2), Some(0.0), "restoring the baseline applies");
     assert!(
         !state.edited(),
         "restoring the baseline clears the edited flag"

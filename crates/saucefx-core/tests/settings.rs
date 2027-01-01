@@ -5,7 +5,7 @@ fn blank_input_yields_the_startup_defaults() {
     let expected = GuiSettings {
         theme: saucefx_core::settings::ThemeMode::Dark,
         custom_accent: false,
-        accent: 0xffe6_3462,
+        accent: 0xfff2_486f,
         // Start at login is ON by default (owner decision 2026-11-19);
         // the JUCE source defaulted it off.
         autostart: true,
@@ -96,7 +96,7 @@ fn invalid_values_fall_back_and_names_keep_their_identity() {
         !invalid.custom_accent,
         "a five-digit accent is ignored rather than reinterpreted"
     );
-    assert_eq!(invalid.accent, 0xffe6_3462);
+    assert_eq!(invalid.accent, 0xfff2_486f);
 
     let case_insensitive = saucefx_core::settings::parse_settings(
         "theme=LIGHT\nautostart=OFF\noutput=SAUCEFX\naccent=#Zz0011\n",
@@ -121,9 +121,63 @@ fn invalid_values_fall_back_and_names_keep_their_identity() {
         "the value after = is kept verbatim, including leading spaces"
     );
     assert_eq!(
-        names.output_port, "analog-output-headphones",
-        "trailing spaces go with the line trim"
+        names.output_port, "analog-output-headphones  ",
+        "trailing spaces are preserved too: the writer stores names verbatim, \
+         and a device or port name may legitimately end with a space"
     );
+}
+
+#[test]
+fn an_unusable_output_falls_back_to_automatic_without_losing_other_settings() {
+    use saucefx_core::settings::{ThemeMode, encode_settings, parse_settings};
+
+    let long_device = "é".repeat(256);
+    let long_port = "é".repeat(128);
+    for (device, port) in [
+        ("bad\0usb", "headphones"),
+        ("bad\rdevice", ""),
+        ("usb", "bad\0port"),
+        ("usb", "bad\rport"),
+        ("SauceFX", "headphones"),
+        ("auto_null", ""),
+        ("auto_null.2", ""),
+        (&long_device, ""),
+        ("usb", &long_port),
+        ("", "orphan-port"),
+    ] {
+        for (mode, routed) in [("system", false), ("saucefx", true)] {
+            let text = format!(
+                "theme=light\nautostart=off\noutput={mode}\noutput-device={device}\noutput-port={port}\nhinted=on\n"
+            );
+            let saved = parse_settings(&text);
+            assert_eq!(
+                saved,
+                GuiSettings {
+                    theme: ThemeMode::Light,
+                    autostart: false,
+                    output_routed: routed,
+                    first_listen_hinted: true,
+                    ..GuiSettings::default()
+                },
+                "{text:?}"
+            );
+            assert_eq!(parse_settings(&encode_settings(&saved).unwrap()), saved);
+        }
+    }
+}
+
+#[test]
+fn valid_disconnected_outputs_survive_even_at_the_engine_size_limits() {
+    use saucefx_core::settings::{encode_settings, parse_settings};
+
+    let device = format!("{}x", "é".repeat(255));
+    let port = format!("{}y", "é".repeat(127));
+    let saved = parse_settings(&format!(
+        "output-device=auto_null\noutput-port={port}\noutput-device={device}\n"
+    ));
+    assert_eq!(saved.output_device, device);
+    assert_eq!(saved.output_port, port);
+    assert_eq!(parse_settings(&encode_settings(&saved).unwrap()), saved);
 }
 
 #[test]
@@ -326,6 +380,30 @@ fn a_missing_or_unusable_accent_swatch_decodes_to_none() {
     assert_eq!(both.accent, 0xff1a_2b3c);
     let reencoded = encode_settings(&both).expect("representable");
     assert!(!reencoded.contains("accent-swatch"));
+}
+
+#[test]
+fn an_invalid_accent_swatch_line_keeps_the_last_valid_one() {
+    use saucefx_core::settings::parse_settings;
+
+    // "last valid line wins": an invalid line after a valid one must not
+    // reset the field to None.
+    assert_eq!(
+        parse_settings("accent-swatch=2\naccent-swatch=abc\n").selected_accent,
+        Some(2),
+        "a trailing invalid line keeps the previously parsed swatch"
+    );
+    assert_eq!(
+        parse_settings("accent-swatch=2\naccent-swatch=\n").selected_accent,
+        Some(2),
+        "an empty trailing line keeps the previously parsed swatch"
+    );
+    // An invalid line alone still decodes to None.
+    assert_eq!(
+        parse_settings("accent-swatch=abc\n").selected_accent,
+        None,
+        "an invalid line with no prior valid one decodes to None"
+    );
 }
 
 #[test]

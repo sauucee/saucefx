@@ -85,6 +85,16 @@ DfxDspPrivate::DfxDspPrivate()
 		//return(NOT_OKAY);
 	}
 
+	// The controller owns the editable EQ. Preallocate a second, independent
+	// set of filter states before the first callback so the audio thread can
+	// always process with the last complete settings while an edit is busy.
+	auto *handle = (dfxpHdlType *)dfxp_handle_;
+	if (handle && GraphicEqNew(&handle->eq.audio_eq, DFXP_GRAPHIC_EQ_NUM_BANDS, 0, slout1_) != OKAY)
+		GraphicEqFreeUp(&handle->eq.audio_eq);
+	// Restore the saved EQ before exposing the controls to the host.
+	if (handle && handle->eq.audio_eq && eqUpdateFromRegistry() == OKAY)
+		update_from_registry_.store(false, std::memory_order_relaxed);
+
 	// From dfxg_InitStaticQnts() in dfxgQnt.cpp
 	/*
 	* Initalize the qnt handle for calculating the real value based
@@ -120,7 +130,7 @@ DfxDspPrivate::DfxDspPrivate()
 DfxDspPrivate::~DfxDspPrivate()
 {
 	// So the thread/timer will not attempt to use this object while it's being destroyed.
-	being_destroyed_ = true;
+	being_destroyed_.store(true, std::memory_order_release);
 	
 	// Free the prelst
 	if (preset_list_handle_ != NULL)
@@ -145,7 +155,7 @@ DfxDspPrivate::~DfxDspPrivate()
 
 	// Free dfxp handle
 	dfxpFreeAll();
-	free(dfxp_handle_);
+	delete (dfxpHdlType *)dfxp_handle_;
 	//*dfxp_handle_ = NULL;
 
 	// Free the slout handle
@@ -158,40 +168,109 @@ dfxg_UpdateFromRegistryAllSettings()
 **/
 void DfxDspPrivate::processTimer()
 {
-	bool anything_changed = false;
-	int i_eq_changed = IS_FALSE;
+	if (!refresh_audio_eq_ && !update_from_registry_.load(std::memory_order_acquire) &&
+	    !update_effects_.load(std::memory_order_acquire))
+		return;
 
-	if (update_from_registry_.load(std::memory_order_acquire))
-	{
-		/* Never make the real-time audio callback wait for a GUI-side EQ
-		 * update or preset load. If control state is being changed, leave the
-		 * flag set and retry the registry poll on the next audio buffer. */
-		std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
-		if (!lock.owns_lock())
-			return;
-		if (update_from_registry_.load(std::memory_order_relaxed))
-		{
-			eqUpdateFromRegistry(&i_eq_changed);
+	// A persistently failing step (corrupt engine state, dead registry
+	// mirror) would otherwise be retried on every audio buffer. The
+	// try-lock only bounds contention, not persistent failure. Back off
+	// exponentially -- 1, 2, 4, ... up to 64 buffers -- and reset on any
+	// pass that clears its flags. Still a skip, never a wait: a pending
+	// request waits at most the capped window, never loses its flag.
+	if (timer_defer_ > 0) {
+		--timer_defer_;
+		return;
+	}
+
+	// Never wait for UI controls, and never switch to dry audio on contention.
+	// The live filters and effect parameters are owned by this thread only.
+	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
+	if (!lock.owns_lock())
+		return;
+	auto *handle = (dfxpHdlType *)dfxp_handle_;
+	bool failed = false;
+	if (update_from_registry_.load(std::memory_order_relaxed)) {
+		if (eqUpdateFromRegistry() == OKAY) {
+			refresh_audio_eq_ = true;
 			update_from_registry_.store(false, std::memory_order_release);
+		} else {
+			failed = true;
 		}
 	}
-
-	if (i_eq_changed)
-	{
-		anything_changed = true;
+	if (refresh_audio_eq_) {
+		if (GraphicEqCopySettings(handle->eq.graphicEq_hdl, handle->eq.audio_eq, handle->sampling_freq) == OKAY)
+			refresh_audio_eq_ = false;
+		else
+			failed = true;
 	}
+	if (update_effects_.load(std::memory_order_relaxed)) {
+		if (dfxpCommunicateAllNonFixed(dfxp_handle_, IS_FALSE) == OKAY) {
+			// A callback may have consumed the graph reset while the controller
+			// was still busy. Flush once more when the power edit takes effect.
+			if (reset_on_power_change_) {
+				resetAudioHistory();
+				reset_on_power_change_ = false;
+			}
+			update_effects_.store(false, std::memory_order_release);
+		} else {
+			failed = true;
+		}
+	}
+	if (failed) {
+		if (timer_fail_streak_ < 7)
+			++timer_fail_streak_;
+		timer_defer_ = 1 << (timer_fail_streak_ - 1); // 1, 2, 4, ..., 64 buffers
+	} else {
+		timer_fail_streak_ = 0;
+	}
+}
 
-	/* If any settings have been changed, communicate all the changes to the DSP module */
-	// NOTE: I find that without this if condition and call dfxpCOmmunicateAll() repeatedly will mess up the audio.
-	if (anything_changed)
-	{
-		dfxpCommunicateAll(dfxp_handle_);
+void DfxDspPrivate::resetAudioHistory()
+{
+	// Control changes can arrive while processing. Only the audio thread
+	// may touch the delay lines, even when power cycles between buffers.
+	reset_history_.store(true, std::memory_order_release);
+}
+
+void DfxDspPrivate::advanceSilence(int frames)
+{
+	// Coalesce gate skips into a single decay on wake. After one minute
+	// even at the highest rate the remaining detector power is negligible.
+	const int limit = 60 * (int)DFXP_MAX_SAMPLING_FREQ;
+	if (frames > 0)
+		skipped_frames_ += frames < limit - skipped_frames_ ? frames : limit - skipped_frames_;
+}
+
+void DfxDspPrivate::setSpectrumEnabled(bool enabled)
+{
+	auto *handle = (dfxpHdlType *)dfxp_handle_;
+	if (!handle || handle->spectrum.enabled == enabled)
+		return;
+	handle->spectrum.enabled = enabled;
+	// Leave playback filters and effect tails untouched. The next visible
+	// block will publish a fresh meter frame instead of replaying history.
+	if (!enabled && handle->spectrum.spectrum_hdl) {
+		handle->spectrum.sample_sets_since_last_spectrum_save = 0;
+		spectrumReset(handle->spectrum.spectrum_hdl);
 	}
 }
 
 int DfxDspPrivate::processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers)
 {
+	auto *handle = (dfxpHdlType *)dfxp_handle_;
+	if (!handle || !handle->eq.audio_eq || handle->universal.last_called_bps <= 0 ||
+	    i_num_sample_sets < 0 || (i_num_sample_sets > 0 && (!si_input_samples || !si_output_samples)))
+		return NOT_OKAY;
+	if (i_num_sample_sets == 0)
+		return OKAY;
 	processTimer();
+	if (reset_history_.exchange(false, std::memory_order_acq_rel)) {
+		if (dfxpClearPreviousBufferedAudio(dfxp_handle_) != OKAY)
+			return NOT_OKAY;
+	} else if (skipped_frames_ && dfxp_AdvanceSilence(dfxp_handle_, skipped_frames_) != OKAY)
+		return NOT_OKAY;
+	skipped_frames_ = 0;
 	// Apply DFX processing here using data and format vars above. Format will always be 32 bit floating point.
 	if (dfxpUniversalModifySamples(dfxp_handle_, si_input_samples, si_output_samples, i_num_sample_sets, i_check_for_duplicate_buffers) != OKAY)
 		return(NOT_OKAY);
@@ -201,6 +280,11 @@ int DfxDspPrivate::processAudio(short int *si_input_samples, short int *si_outpu
 
 int DfxDspPrivate::setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits)
 {
+	auto *handle = (dfxpHdlType *)dfxp_handle_;
+	if (!handle || !handle->eq.audio_eq)
+		return NOT_OKAY;
+	if (i_srate != handle->universal.last_called_srate)
+		refresh_audio_eq_ = true;
 	if (dfxpUniversalSetSignalFormat(dfxp_handle_, i_bps, i_nch, i_srate, i_valid_bits) != OKAY)
 		return(NOT_OKAY);
 
@@ -210,18 +294,12 @@ int DfxDspPrivate::setSignalFormat(int i_bps, int i_nch, int i_srate, int i_vali
 
 void DfxDspPrivate::powerOnUnlocked(bool on)
 {
-	if (on)
-	{
-		if (dfxpSetButtonValue(dfxp_handle_, DFX_UI_BUTTON_BYPASS, 0) != OKAY)
-		{
-		}
+	if (!on) {
+		reset_on_power_change_ = true;
+		resetAudioHistory();
 	}
-	else
-	{
-		if (dfxpSetButtonValue(dfxp_handle_, DFX_UI_BUTTON_BYPASS, 1) != OKAY)
-		{
-		}
-	}
+	dfxp_SessionWriteIntegerValue(dfxp_handle_, DFXP_REGISTRY_BYPASS_ALL_WIDE, !on);
+	update_effects_.store(true, std::memory_order_release);
 }
 
 void DfxDspPrivate::powerOn(bool on)
@@ -246,18 +324,8 @@ bool DfxDspPrivate::tryPowerOn(bool on)
 bool DfxDspPrivate::isPowerOn()
 {
 	std::lock_guard<std::mutex> lock(eq_control_mutex_);
-
-	int value;
-	
-	dfxpGetButtonValue(dfxp_handle_, DFX_UI_BUTTON_BYPASS, &value);
-	if (value != 0)
-	{
-		return true;
-	}
-	else
-	{
-		return false;
-	}
+	int bypass = IS_TRUE;
+	return dfxpGetButtonValue(dfxp_handle_, DFX_UI_BUTTON_BYPASS, &bypass) == OKAY && !bypass;
 }
 
 float DfxDspPrivate::getEffectValue(DfxDsp::Effect effect)
@@ -283,57 +351,68 @@ float DfxDspPrivate::getEffectValue(DfxDsp::Effect effect)
 	return -1.0f;
 }
 
-void DfxDspPrivate::setEffectValueUnlocked(DfxDsp::Effect effect, float value)
+int DfxDspPrivate::setEffectValueUnlocked(DfxDsp::Effect effect, float value)
 {
-	int button;
-	int knob;
+	const wchar_t *button;
+	const wchar_t *knob;
+	dfxg_section_type *section;
 
 	switch (effect)
 	{
 	case DfxDsp::Effect::Fidelity:
-		button = DFX_UI_BUTTON_FIDELITY;
-		knob = DFX_UI_KNOB_FIDELITY;
-		fidelity_.value = (realtype)value / (realtype)10.0;
+		button = DFXP_REGISTRY_BYPASS_FIDELITY_WIDE;
+		knob = DFXP_REGISTRY_VALUE_FIDELITY_WIDE;
+		section = &fidelity_;
 		break;
 
 	case DfxDsp::Effect::Ambience:
-		button = DFX_UI_BUTTON_AMBIENCE;
-		knob = DFX_UI_KNOB_AMBIENCE;
-		ambience_.value = (realtype)value / (realtype)10.0;
+		button = DFXP_REGISTRY_BYPASS_AMBIENCE_WIDE;
+		knob = DFXP_REGISTRY_VALUE_AMBIENCE_WIDE;
+		section = &ambience_;
 		break;
 
 	case DfxDsp::Effect::Surround:
-		button = DFX_UI_BUTTON_SURROUND;
-		knob = DFX_UI_KNOB_SURROUND;
-		surround_.value = (realtype)value / (realtype)10.0;
+		button = DFXP_REGISTRY_BYPASS_SURROUND_WIDE;
+		knob = DFXP_REGISTRY_VALUE_SURROUND_WIDE;
+		section = &surround_;
 		break;
 
 	case DfxDsp::Effect::DynamicBoost:
-		button = DFX_UI_BUTTON_DYNAMIC_BOOST;
-		knob = DFX_UI_KNOB_DYNAMIC_BOOST;
-		dynamic_boost_.value = (realtype)value / (realtype)10.0;
+		button = DFXP_REGISTRY_BYPASS_DYNAMIC_BOOST_WIDE;
+		knob = DFXP_REGISTRY_VALUE_DYNAMIC_BOOST_WIDE;
+		section = &dynamic_boost_;
 		break;
 
 	case DfxDsp::Effect::Bass:
-		button = DFX_UI_BUTTON_BASS_BOOST;
-		knob = DFX_UI_KNOB_BASS_BOOST;
-		bass_boost_.value = (realtype)value / (realtype)10.0;
+		button = DFXP_REGISTRY_BYPASS_BASS_BOOST_WIDE;
+		knob = DFXP_REGISTRY_VALUE_BASS_BOOST_WIDE;
+		section = &bass_boost_;
 		break;
 
 	default:
-		return;
+		return(NOT_OKAY);
 	}
 
-	if (value != 0.0)
-	{
-		dfxpSetButtonValue(dfxp_handle_, button, 1);
-	}
-	else
-	{
-		dfxpSetButtonValue(dfxp_handle_, button, 0);
-	}
-
-	dfxpSetKnobValue(dfxp_handle_, knob, (realtype)value / (realtype)10.0, false);
+	// Write both registry values first, then stage the in-memory section:
+	// if the second write fails, the section still matches what the audio
+	// thread last saw instead of holding half-staged values. Legacy dfxpSet*
+	// calls also write directly into running effects, unsafe from the UI
+	// thread.
+	int midi;
+	int bypass = value == 0;
+	auto *handle = (dfxpHdlType *)dfxp_handle_;
+	if (!handle || !(value >= 0 && value <= 10) ||
+	    qntRToICalc(handle->real_to_midi_qnt_hdl, value / 10.0f, &midi) != OKAY)
+		return(NOT_OKAY);
+	if (dfxp_SessionWriteIntegerValue(dfxp_handle_, button, bypass) != OKAY ||
+	    dfxp_SessionWriteIntegerValue(dfxp_handle_, knob, midi) != OKAY)
+		return(NOT_OKAY);
+	section->value = value / 10.0f;
+	section->bypass = bypass;
+	// Defer communication with the engine until the audio thread
+	// can apply the changes without blocking.
+	update_effects_.store(true, std::memory_order_release);
+	return(OKAY);
 }
 
 void DfxDspPrivate::setEffectValue(DfxDsp::Effect effect, float value)
@@ -343,15 +422,15 @@ void DfxDspPrivate::setEffectValue(DfxDsp::Effect effect, float value)
 }
 
 /* Real-time-safe effect setter. Returns false and leaves the engine
- * untouched when eq_control_mutex_ is busy, so the caller can defer and
- * retry on the next audio buffer (the processTimer contract). */
+ * untouched when eq_control_mutex_ is busy OR the underlying registry
+ * write fails, so the caller can defer and retry on the next audio buffer
+ * (the processTimer contract). */
 bool DfxDspPrivate::trySetEffectValue(DfxDsp::Effect effect, float value)
 {
 	std::unique_lock<std::mutex> lock(eq_control_mutex_, std::try_to_lock);
 	if (!lock.owns_lock())
 		return false;
-	setEffectValueUnlocked(effect, value);
-	return true;
+	return setEffectValueUnlocked(effect, value) == OKAY;
 }
 
 unsigned long DfxDspPrivate::getTotalAudioProcessedTime()
@@ -563,6 +642,8 @@ int DfxDspPrivate::dfxpFreeAll()
 	}
 
 	// Free EQ handle
+	if (cast_handle->eq.audio_eq != NULL)
+		GraphicEqFreeUp(&cast_handle->eq.audio_eq);
 	if (cast_handle->eq.graphicEq_hdl != NULL)
 	{
 		if (GraphicEqFreeUp(&(cast_handle->eq.graphicEq_hdl)) != OKAY)
@@ -605,7 +686,9 @@ void DfxDspPrivate::getSpectrumBandValues(float* rp_band_values, int i_array_siz
     if (rp_band_values == NULL || i_array_size <= 0)
         return;
 
-    if (dfxpSpectrumGetBandValues(dfxp_handle_, rp_band_values, i_array_size) != OKAY)
+    // A disconnected graph may not get another callback for a long time.
+    if (reset_history_.load(std::memory_order_acquire) ||
+        dfxpSpectrumGetBandValues(dfxp_handle_, rp_band_values, i_array_size) != OKAY)
     {
         for (int index = 0; index < i_array_size; index++)
             rp_band_values[index] = 0.0f;

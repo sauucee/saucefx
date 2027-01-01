@@ -5,6 +5,7 @@
 # pin a real source and checksum).
 pkgname=saucefx
 pkgver=0.3.10
+_upstream_ver=0.3.10
 pkgrel=1
 pkgdesc="Sound EQ and audio enhancement for Linux (native Rust/Slint UI)"
 arch=('x86_64')
@@ -14,18 +15,18 @@ depends=(pipewire pipewire-pulse libpulse zenity fontconfig freetype2
          libxkbcommon libglvnd hicolor-icon-theme)
 makedepends=(rust clang ninja pkgconf pipewire libpulse libxkbcommon
              fontconfig freetype2 libglvnd)
-source=("saucefx-$pkgver.tar.gz")
+source=("saucefx-$_upstream_ver.tar.gz")
 sha256sums=('SKIP')
 
 build() {
-    cd "saucefx-$pkgver"
+    cd "saucefx-$_upstream_ver"
     make -C src rt -j2
     CARGO_BUILD_JOBS=2 cargo build --release -p saucefx-host \
         --no-default-features --features renderer-skia
 }
 
 package() {
-    cd "saucefx-$pkgver"
+    cd "saucefx-$_upstream_ver"
     install -Dm0755 target/release/saucefx "$pkgdir/usr/bin/SauceFX"
     install -d "$pkgdir/usr/share/saucefx"
     cp -a presets "$pkgdir/usr/share/saucefx/presets"
@@ -37,4 +38,6 @@ package() {
         "$pkgdir/usr/share/icons/hicolor/512x512/apps/io.github.sauucee.SauceFX.png"
     install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm0644 assets/Fonts/OFL.txt "$pkgdir/usr/share/licenses/$pkgname/Figtree-OFL.txt"
+    install -Dm0644 third-party/accesskit_unix/LICENSE-MIT \
+        "$pkgdir/usr/share/licenses/$pkgname/accesskit_unix-MIT.txt"
 }

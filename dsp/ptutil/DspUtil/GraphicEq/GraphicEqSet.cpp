@@ -35,6 +35,45 @@ namespace
 	constexpr float kVolumeLevelingMaxTargetRms = 0.5f;
 }
 
+// Called at a block boundary with the control model stable. Copy parameters
+// only. The live filter and level detector histories belong to the audio
+// thread and must survive changes to other bands.
+int PT_DECLSPEC GraphicEqCopySettings(PT_HANDLE *controls, PT_HANDLE *audio, realtype sample_rate)
+{
+	auto *src = (GraphicEqHdlType *)controls;
+	auto *dst = (GraphicEqHdlType *)audio;
+	if (!src || !dst || !src->sos_hdl || !dst->sos_hdl)
+		return NOT_OKAY;
+	if (src->num_bands != dst->num_bands) {
+		if (sosSetNumActiveSections(dst->sos_hdl, src->num_bands) != OKAY)
+			return NOT_OKAY;
+		dst->num_bands = src->num_bands;
+	}
+	if (src->balance != dst->balance) GraphicEqSetBalance(audio, src->balance);
+	if (src->master_gain != dst->master_gain) GraphicEqSetMasterGain(audio, src->master_gain);
+	if (src->normalization_gain != dst->normalization_gain) GraphicEqSetNormalization(audio, src->normalization_gain);
+	if (src->volume_leveling_gain_db != dst->volume_leveling_gain_db)
+		GraphicEqSetVolumeLeveling(audio, src->volume_leveling_gain_db);
+	const bool changed_rate = dst->sampling_freq != sample_rate;
+	const bool recalc = changed_rate || dst->Q != src->Q;
+	if (changed_rate && GraphicEqResetHistory(audio) != OKAY)
+		return NOT_OKAY;
+	dst->sampling_freq = sample_rate;
+	dst->Q = src->Q;
+	realtype *freq, *gain, *prev_freq;
+	if (sosGetCenterFreqArray(src->sos_hdl, &freq) != OKAY ||
+	    sosGetCenterFreqResponseArray(src->sos_hdl, &gain) != OKAY ||
+	    sosGetCenterFreqArray(dst->sos_hdl, &prev_freq) != OKAY)
+		return NOT_OKAY;
+	for (int i = 0; i < src->num_bands; ++i) {
+		if ((recalc || freq[i] != prev_freq[i]) && GraphicEqSetBandFreq(audio, i + 1, freq[i]) != OKAY)
+			return NOT_OKAY;
+		if (GraphicEqSetBandBoostCut(audio, i + 1, gain[i]) != OKAY)
+			return NOT_OKAY;
+	}
+	return OKAY;
+}
+
 void PT_DECLSPEC GraphicEqSetBalance(PT_HANDLE* hp_GraphicEq, float balance_db)
 {
 	struct GraphicEqHdlType* cast_handle;

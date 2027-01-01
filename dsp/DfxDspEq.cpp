@@ -28,6 +28,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "reg.h"
 #include "mth.h"
 #include "ptutil/dfxp/u_dfxp.h"
+#include <cmath>
+#ifdef __linux__
+#include "../src/shims/reg_linux.h"
+#endif
 
 int DFXP_GRAPHIC_EQ_NUM_BANDS = 31;
 
@@ -45,41 +49,45 @@ int DFXP_GRAPHIC_EQ_NUM_BANDS = 31;
 * In the XP case these calls are implemented directly in dfxpCommunicateAllNonFixed and the calls in that function must be
 * kept up to date with any change in calls in this function.
 */
-int DfxDspPrivate::eqUpdateFromRegistry(int *ip_eq_changed)
+int DfxDspPrivate::eqUpdateFromRegistry()
 {
 	int i_band_num;
 	realtype r_boost_cut_from_processing;
 	realtype r_boost_cut_from_registry;
-	wchar_t wcp_boost_cut_from_processing[PT_MAX_GENERIC_STRLEN];
-	wchar_t wcp_boost_cut_from_registry[PT_MAX_GENERIC_STRLEN];
 	int i_eq_on_state_from_memory;
 	int i_eq_on_state_from_registry;
-
-	*ip_eq_changed = IS_FALSE;
 
 	/* Check if the on/off state has changed */
 	if (dfxpEqGetProcessingOn(dfxp_handle_, DFXP_STORAGE_TYPE_MEMORY, &i_eq_on_state_from_memory) != OKAY)
 		return(NOT_OKAY);
+#ifdef __linux__
+	auto *handle = (dfxpHdlType *)dfxp_handle_;
+	if (!handle || !handle->eq.graphicEq_hdl)
+		return(NOT_OKAY);
+	i_eq_on_state_from_registry = regShimEqOn();
+#else
 	if (dfxpEqGetProcessingOn(dfxp_handle_, DFXP_STORAGE_TYPE_REGISTRY, &i_eq_on_state_from_registry) != OKAY)
 		return(NOT_OKAY);
+#endif
 	if (i_eq_on_state_from_memory != i_eq_on_state_from_registry)
 	{
-		*ip_eq_changed = IS_TRUE;
-
 		/* Store the new setting in memory */
 		if (dfxpEqSetProcessingOn(dfxp_handle_, DFXP_STORAGE_TYPE_MEMORY, i_eq_on_state_from_registry) != OKAY)
 			return(NOT_OKAY);
-
-		/* If eq has been turned off, then turn Hyperbass off */
-		if (i_eq_on_state_from_registry == IS_FALSE)
-		{
-			if (dfxpSetButtonValue(dfxp_handle_, DFX_UI_BUTTON_BASS_BOOST, IS_FALSE) != OKAY)
-				return(NOT_OKAY);
-		}
 	}
 
 	for (i_band_num = 1; i_band_num <= DFXP_GRAPHIC_EQ_NUM_BANDS; i_band_num++)
 	{
+#ifdef __linux__
+		// Edits repoll all bands on the audio thread. Even malformed saved
+		// text must stay on the lock-free path through the parsed mirror.
+		if (GraphicEqGetBandBoostCut(handle->eq.graphicEq_hdl, i_band_num, &r_boost_cut_from_processing) != OKAY)
+			return(NOT_OKAY);
+		r_boost_cut_from_registry = regShimEqBand(i_band_num, r_boost_cut_from_processing);
+		if (r_boost_cut_from_processing != r_boost_cut_from_registry)
+#else
+		wchar_t wcp_boost_cut_from_processing[PT_MAX_GENERIC_STRLEN];
+		wchar_t wcp_boost_cut_from_registry[PT_MAX_GENERIC_STRLEN];
 		/* Get the currently utilized eq setting */
 		if (dfxpEqGetBandBoostCut_FromProcessing(dfxp_handle_, i_band_num, &r_boost_cut_from_processing, wcp_boost_cut_from_processing) != OKAY)
 			return(NOT_OKAY);
@@ -93,9 +101,8 @@ int DfxDspPrivate::eqUpdateFromRegistry(int *ip_eq_changed)
 		* NOTE: Since we are comparing real values we must compare their string equivalents as they would be stored in the registry.
 		*/
 		if (wcscmp(wcp_boost_cut_from_processing, wcp_boost_cut_from_registry))
+#endif
 		{
-			*ip_eq_changed = IS_TRUE;
-
 			/* Set the new value */
 			if (dfxpEqSetBandBoostCut(dfxp_handle_, DFXP_STORAGE_TYPE_MEMORY, i_band_num, r_boost_cut_from_registry) != OKAY)
 				return(NOT_OKAY);
@@ -171,7 +178,7 @@ int DfxDspPrivate::getGraphicEqInfoFromVals(PT_HANDLE *hp_vals)
 		//  - Interpolation/selection of gain only if nBands not equal to graphic_eq_num_bands.
 		//  - Band frequencies from the preset are applied only when the band count matches;
 		//    interpolating frequency across differing band counts previously produced
-		//    incorrect/overlapping ranges, so a band-count mismatch keeps the live fixed
+		//    incorrect/overlapping ranges, so a band-count mismatch restores the fixed
 		//    (ISO or generic log-spaced) frequency table and only interpolates gain.
 		// ====================================================================================
 		int nBands;
@@ -189,6 +196,12 @@ int DfxDspPrivate::getGraphicEqInfoFromVals(PT_HANDLE *hp_vals)
 		// ---------------------------------------------------------- Interpolate values if the number of bands is different
 		if (nBands != graphic_eq_num_bands)
 		{
+			// A previous matching-size preset may have replaced the ISO centres.
+			// Always put the interpolated gains on the same grid as a fresh load.
+			if (GraphicEqReSetAllBandFreqs(graphic_eq_handle, GRAPHIC_EQ_DEFAULT_FIRST_BAND_FREQ,
+			                               GRAPHIC_EQ_DEFAULT_LAST_BAND_FREQ) != OKAY)
+				return(NOT_OKAY);
+
 			if (nBands < graphic_eq_num_bands)
 			{
 				// -------------------------------------------------- Increase number of bands (linear interpolation)
@@ -468,15 +481,17 @@ float DfxDspPrivate::getEqBandFrequency(int band_num)
 	return band_freq;
 }
 
-void DfxDspPrivate::setEqBandFrequencyUnlocked(int band_num, float freq)
+int DfxDspPrivate::setEqBandFrequencyUnlocked(int band_num, float freq)
 {
-    PT_HANDLE* graphic_eq_handle;
+    PT_HANDLE* graphic_eq_handle = NULL;
+
+    if (dfxpEqGetGraphicEqHdl(dfxp_handle_, &graphic_eq_handle) != OKAY ||
+        graphic_eq_handle == NULL ||
+        GraphicEqSetBandFreq(graphic_eq_handle, band_num + 1, freq) != OKAY)
+        return(NOT_OKAY);
 
 	update_from_registry_.store(true, std::memory_order_release);
-
-    dfxpEqGetGraphicEqHdl(dfxp_handle_, &graphic_eq_handle);
-
-    GraphicEqSetBandFreq(graphic_eq_handle, band_num + 1, freq);
+	return(OKAY);
 }
 
 void DfxDspPrivate::setEqBandFrequency(int band_num, float freq)
@@ -510,15 +525,25 @@ float DfxDspPrivate::getEqBandBoostCut(int band_num)
 	return band_boost_cut;
 }
 
-void DfxDspPrivate::setEqBandBoostCutUnlocked(int band_num, float boost)
+int DfxDspPrivate::setEqBandBoostCutUnlocked(int band_num, float boost)
 {
-	update_from_registry_.store(true, std::memory_order_release);
+	if (dfxpEqSetBandBoostCut(dfxp_handle_, DFXP_STORAGE_TYPE_ALL, band_num + 1, boost) != OKAY)
+		return(NOT_OKAY);
 
-	dfxpEqSetBandBoostCut(dfxp_handle_, DFXP_STORAGE_TYPE_ALL, band_num + 1, boost);
+	update_from_registry_.store(true, std::memory_order_release);
+	return(OKAY);
 }
 
 void DfxDspPrivate::setEqBandBoostCut(int band_num, float boost)
 {
 	std::lock_guard<std::mutex> lock(eq_control_mutex_);
+	const float previous = std::round(getEqBandBoostCut(band_num) * 100);
 	setEqBandBoostCutUnlocked(band_num, boost);
+	// Only a user edit should reactivate a disabled EQ. Presets use the
+	// unlocked setter, and session restores can resend the same dB value.
+	const float current = std::round(getEqBandBoostCut(band_num) * 100);
+	int on = IS_TRUE;
+	if (current != 0 && current != previous &&
+		dfxpEqGetProcessingOn(dfxp_handle_, DFXP_STORAGE_TYPE_REGISTRY, &on) == OKAY && !on)
+		eqSetProcessingOn(DFXP_STORAGE_TYPE_ALL, IS_TRUE);
 }

@@ -20,6 +20,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 /* Standard includes */
 #include <stdlib.h> 
 #include <stdio.h>
+#include <wchar.h>
 
 #include "slout.h"
  
@@ -122,7 +123,15 @@ int CSlout::Display_Wide(int i_linenum, wchar_t *wcp_msg)
    return(OKAY);      
 }
 
-#if defined( WIN32 ) // Wide char functions only supported in WIN32 builds.
+#if defined( WIN32 ) || defined( __linux__ )
+
+// The Linux DSP declares these virtual methods too. Keep the prefix and
+// message within the log buffer, including the terminating wide character.
+static void formatWideLine(wchar_t *out, const wchar_t *prefix, const wchar_t *text)
+{
+   int remaining = SLOUT_MAX_MSG_STRLEN - 1 - (int)wcslen(prefix);
+   swprintf(out, L"%ls%.*ls", prefix, remaining, text);
+}
 
 /*
  * FUNCTION: Error_Wide()
@@ -132,12 +141,12 @@ int CSlout::Error_Wide(int i_linetype, wchar_t *wcp_msg)
 {
    if (i_linetype == FIRST_LINE)
    {
-      swprintf(m_wcp_msg, L"Error: %ls", wcp_msg);
+      formatWideLine(m_wcp_msg, L"Error: ", wcp_msg);
       m_linenum = 1;
    }
    else
    {
-      swprintf(m_wcp_msg, L"   %ls", wcp_msg);
+      formatWideLine(m_wcp_msg, L"   ", wcp_msg);
       m_linenum++;
    }
    
@@ -154,16 +163,16 @@ int CSlout::Warning_Wide(int i_linetype, wchar_t *wcp_msg)
 {
    if (i_linetype == FIRST_LINE)
    {
-      swprintf(m_wcp_msg, L"Warning: %ls", wcp_msg);
+      formatWideLine(m_wcp_msg, L"Warning: ", wcp_msg);
       m_linenum = 1;
    }
    else
    {
-      swprintf(m_wcp_msg, L"   %ls", wcp_msg);
+      formatWideLine(m_wcp_msg, L"   ", wcp_msg);
       m_linenum++;
    }
    
-   Display_Wide(m_linenum, wcp_msg);
+   Display_Wide(m_linenum, m_wcp_msg);
      
    return(OKAY);      
 }   
@@ -179,10 +188,10 @@ int CSlout::Message_Wide(int i_linetype, wchar_t *wcp_msg)
    else 
       m_linenum++;
    
-   swprintf(m_wcp_msg, L"%ls", wcp_msg);
+   formatWideLine(m_wcp_msg, L"", wcp_msg);
    Display_Wide(m_linenum, m_wcp_msg);
      
    return(OKAY);      
 }
 
-#endif //Wide char functions only supported in WIN32 builds.
+#endif

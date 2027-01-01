@@ -1,13 +1,17 @@
-//! Safe FFI for the fxpw C API (`src/pwbridge/fxpw.h`). The handle is
-//! deliberately not `Send`: every call happens on the Slint event-loop
-//! thread, matching the fxpw threading contract (GUI thread controls, no
-//! concurrent fxpw_* calls).
+//! Safe FFI for the fxpw C API (`src/pwbridge/fxpw.h`). The handle
+//! stays on the event-loop thread after startup. Only a newly initialized,
+//! exclusively owned engine may move from the startup worker to that thread.
 
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_longlong, c_ulonglong, c_void};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// Linux `wchar_t` is 32-bit UTF-32. fxpw is a Linux-only bridge, so the
 /// type is defined here instead of pulling in libc.
@@ -22,22 +26,16 @@ const SPECTRUM_BANDS: usize = 10;
 const OUTPUT_NAME_LEN: usize = 512;
 const OUTPUT_PORT_LEN: usize = 256;
 const START_ERROR_LEN: usize = 512;
-const PRESET_NAME_LEN: usize = 256;
 
-/// Engine-start retry budget: at login the session audio stack (PipeWire,
-/// pipewire-pulse) can lag the app by seconds, and the bridge's sink wait
-/// blocks the whole process before any window exists. The retry keeps the
-/// autostarted app alive until the stack is up instead of leaving a
-/// windowless process behind.
+/// Login may precede the audio server. Share one retry budget across a
+/// headless login and a subsequent Open while startup is still pending.
 pub const ENGINE_START_MAX_ATTEMPTS: u32 = 30;
 pub const ENGINE_START_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Runs `attempt` up to `max_attempts` times, waiting
 /// `ENGINE_START_RETRY_DELAY` after every failed attempt, and returns the
 /// first success. None ends the budget: either every attempt failed, or the
-/// injected `sleep` returned true to abort it early — the headless login
-/// wait aborts when a deliberate Open asks to see the window. The `sleep`
-/// callback keeps the policy testable without real waiting.
+/// injected delay was interrupted by shutdown.
 pub fn start_with_retry<T>(
     mut attempt: impl FnMut() -> Result<T, String>,
     max_attempts: u32,
@@ -57,16 +55,15 @@ pub fn start_with_retry<T>(
     None
 }
 
-/// The outputs the menu should list: only devices that are actually
-/// available right now. Unplugged ports and PipeWire's automatic fallback
-/// sinks (`auto_null`, `auto_null.2`, ...) stay in the engine's routing
-/// list but must not appear as menu entries — a device belongs in the
-/// output menu only while it is connected.
+/// The outputs the menu should list: every real device, available or
+/// not. Unplugged ports and PipeWire's automatic fallback
+/// Unavailable devices are kept (flagged via `available`) so the menu
+/// can list them as disabled "Not connected" rows, matching the React
+/// reference; only `auto_null` fallback sinks are excluded.
 pub fn listable_outputs(entries: &[OutputEntry]) -> Vec<OutputEntry> {
     entries
         .iter()
-        .filter(|entry| entry.available)
-        .filter(|entry| !entry.device.starts_with("auto_null"))
+        .filter(|entry| entry.device != "auto_null" && !entry.device.starts_with("auto_null."))
         .cloned()
         .collect()
 }
@@ -103,6 +100,8 @@ struct FxpwOutputStateRaw {
 // save dialog and a status readout later.
 #[allow(dead_code)]
 unsafe extern "C" {
+    fn regShimBeginWriteBatch();
+    fn regShimEndWriteBatch();
     fn fxpw_start(
         sink_name: *const c_char,
         preset_path: *const c_wchar_t,
@@ -136,12 +135,6 @@ unsafe extern "C" {
     fn fxpw_get_eq_band_freq(handle: *mut c_void, band: c_int) -> f32;
     fn fxpw_get_eq_band_boostcut(handle: *mut c_void, band: c_int) -> f32;
     fn fxpw_set_eq_band(handle: *mut c_void, band: c_int, freq: f32, gain: f32);
-    fn fxpw_preset_name(
-        handle: *mut c_void,
-        path: *const c_wchar_t,
-        out: *mut c_char,
-        outsz: usize,
-    ) -> c_int;
     fn fxpw_save_preset(
         handle: *mut c_void,
         name: *const c_wchar_t,
@@ -149,11 +142,14 @@ unsafe extern "C" {
     ) -> c_int;
     fn fxpw_set_output(handle: *mut c_void, name: *const c_char, port: *const c_char) -> c_int;
     fn fxpw_route_default(handle: *mut c_void, on: c_int) -> c_int;
+    fn fxpw_output_pending(handle: *mut c_void) -> c_int;
     fn fxpw_is_routed_default(handle: *mut c_void) -> c_int;
     fn fxpw_is_connected(handle: *mut c_void) -> c_int;
+    fn fxpw_take_outputs_changed(handle: *mut c_void) -> c_int;
     fn fxpw_get_outputs(handle: *mut c_void, outputs: *mut FxpwOutputRaw, capacity: usize)
     -> usize;
     fn fxpw_get_output_state(handle: *mut c_void, state: *mut FxpwOutputStateRaw);
+    fn fxpw_spectrum_active(handle: *mut c_void) -> c_int;
     fn fxpw_get_spectrum(handle: *mut c_void, bands: *mut f32, count: c_int);
     fn fxpw_get_stats(
         handle: *mut c_void,
@@ -165,6 +161,75 @@ unsafe extern "C" {
         state: *mut c_int,
         ring_frames: *mut c_int,
     );
+    fn fxpw_get_gap_stats(
+        handle: *mut c_void,
+        underrun_max_shortfall: *mut c_ulonglong,
+        underrun_last_capture_age_frames: *mut c_ulonglong,
+        underrun_max_capture_age_frames: *mut c_ulonglong,
+        underrun_last_capture_age_ms: *mut c_ulonglong,
+        underrun_max_capture_age_ms: *mut c_ulonglong,
+        invalid_empty: *mut c_ulonglong,
+        invalid_corrupted: *mut c_ulonglong,
+        discard_stale_events: *mut c_ulonglong,
+        discard_stale_frames: *mut c_ulonglong,
+        trim_backlog_events: *mut c_ulonglong,
+        trim_backlog_frames: *mut c_ulonglong,
+        discard_before_events: *mut c_ulonglong,
+        discard_before_frames: *mut c_ulonglong,
+        ring_flush_events: *mut c_ulonglong,
+        ring_flush_frames: *mut c_ulonglong,
+        invalidate_events: *mut c_ulonglong,
+        consuming_skips: *mut c_ulonglong,
+    );
+}
+
+/// Gap diagnostics from the bridge's audio-thread counters. An underrun
+/// with a large `underrun_*_capture_age_*` points at a capture stall;
+/// discard counters point at render-side loss; `consuming_skips` counts
+/// render blocks dropped while capture held the ring.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GapStats {
+    pub running: bool,
+    pub frames: i64,
+    pub dropped: i64,
+    pub underruns: i64,
+    pub rate: i32,
+    pub channels: i32,
+    pub state: i32,
+    pub ring_frames: i32,
+    pub underrun_max_shortfall: u64,
+    pub underrun_last_capture_age_frames: u64,
+    pub underrun_max_capture_age_frames: u64,
+    pub underrun_last_capture_age_ms: u64,
+    pub underrun_max_capture_age_ms: u64,
+    pub invalid_empty: u64,
+    pub invalid_corrupted: u64,
+    pub discard_stale_events: u64,
+    pub discard_stale_frames: u64,
+    pub trim_backlog_events: u64,
+    pub trim_backlog_frames: u64,
+    pub discard_before_events: u64,
+    pub discard_before_frames: u64,
+    pub ring_flush_events: u64,
+    pub ring_flush_frames: u64,
+    pub invalidate_events: u64,
+    pub consuming_skips: u64,
+}
+
+/// Restore the preset and all unsaved edits as one registry write. This
+/// synchronously runs on the host thread, never on the audio callback.
+pub fn with_control_batch<T>(apply: impl FnOnce() -> T) -> T {
+    struct Batch;
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            // SAFETY: the guard cannot escape this synchronous scope.
+            unsafe { regShimEndWriteBatch() };
+        }
+    }
+    // SAFETY: the matching end runs on this thread even during unwinding.
+    unsafe { regShimBeginWriteBatch() };
+    let _batch = Batch;
+    apply()
 }
 
 /// Linux `wchar_t` is 32-bit UTF-32, so a Rust string converts code unit by
@@ -189,53 +254,122 @@ fn narrow(raw: &[c_char]) -> String {
 /// the binding's Engine sink; every caller stays on the main thread.
 pub struct FxpwEngine {
     handle: *mut c_void,
-    /// The engine's fixed EQ band frequencies, read once at startup and
-    /// reused for every gain push.
+    /// Active band centres can change when a preset is loaded.
     band_freqs: Vec<f32>,
+    /// The bridge accepted the last request but needs to retry it after an outage.
+    output_pending: bool,
+    /// Delay feedback until Pulse has had time to confirm a submitted change.
+    check_output_after: Option<Instant>,
 }
 
-/// Cancel hook for `fxpw_start_cancellable`: true while the desktop Quit
-/// request file exists. Only stats the path; the poll sites still consume
-/// the marker and decide the outcome.
-extern "C" fn quit_request_pending(ctx: *mut c_void) -> c_int {
-    use std::os::unix::ffi::OsStrExt;
-    let Some(path) = (unsafe { (ctx as *const CString).as_ref() }) else {
-        return 0;
-    };
-    let os = std::ffi::OsStr::from_bytes(path.as_bytes());
-    std::path::Path::new(os).exists() as c_int
+/// Only constructed on the startup worker, handed off once via join().
+struct FreshEngine(FxpwEngine);
+
+// SAFETY: fxpw's native worker owns its loop. The control handle has no
+// thread affinity but may only have one caller at a time. There are no
+// other references before join(), and Rc/RefCell are created only afterwards.
+unsafe impl Send for FreshEngine {}
+
+pub struct Startup {
+    cancelled: Arc<AtomicBool>,
+    worker: Option<JoinHandle<Result<FreshEngine, String>>>,
+    spawn_error: Option<String>,
+}
+
+impl Startup {
+    pub fn new() -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let worker = thread::Builder::new()
+            .name("audio-startup".into())
+            .spawn(move || {
+                let mut last_error = String::new();
+                start_with_retry(
+                    || {
+                        FxpwEngine::start_inner(&stop)
+                            .map(FreshEngine)
+                            .inspect_err(|err| {
+                                if !stop.load(Ordering::Acquire) {
+                                    eprintln!("saucefx: {err}; retrying the audio engine");
+                                }
+                                last_error.clone_from(err);
+                            })
+                    },
+                    ENGINE_START_MAX_ATTEMPTS,
+                    &mut |delay| {
+                        let deadline = Instant::now() + delay;
+                        while !stop.load(Ordering::Acquire) {
+                            let Some(remaining) = deadline.checked_duration_since(Instant::now())
+                            else {
+                                return false;
+                            };
+                            thread::park_timeout(remaining);
+                        }
+                        true
+                    },
+                )
+                .ok_or(last_error)
+            });
+        match worker {
+            Ok(worker) => Self {
+                cancelled,
+                worker: Some(worker),
+                spawn_error: None,
+            },
+            Err(e) => Self {
+                cancelled,
+                worker: None,
+                spawn_error: Some(format!("Could not start the audio worker. {e}")),
+            },
+        }
+    }
+
+    /// Poll without blocking the window or the desktop's Open/Quit actions.
+    pub fn poll(&mut self) -> Option<Result<Rc<RefCell<FxpwEngine>>, String>> {
+        if let Some(error) = self.spawn_error.take() {
+            return Some(Err(error));
+        }
+        if !self.worker.as_ref()?.is_finished() {
+            return None;
+        }
+        let result = self
+            .worker
+            .take()?
+            .join()
+            .unwrap_or_else(|_| Err("The audio worker stopped unexpectedly.".into()));
+        Some(result.map(|engine| Rc::new(RefCell::new(engine.0))))
+    }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.cancelled.store(true, Ordering::Release);
+            worker.thread().unpark();
+            // If the engine won the race with close, dropping it here stops
+            // the worker and removes its sink before releasing the app lock.
+            let _ = worker.join();
+        }
+    }
+}
+
+extern "C" fn startup_cancelled(ctx: *mut c_void) -> c_int {
+    // fxpw checks the flag synchronously and never retains the context.
+    let stop = unsafe { &*ctx.cast::<AtomicBool>() };
+    stop.load(Ordering::Acquire) as c_int
 }
 
 impl FxpwEngine {
-    /// Bring up the "SauceFX" virtual sink and the capture/render streams.
-    /// Blocks until the pipeline started or failed (fxpw contract).
-    pub fn start() -> Result<Rc<RefCell<FxpwEngine>>, String> {
-        Self::start_inner(None, std::ptr::null_mut())
+    #[cfg(test)]
+    fn start() -> Result<Rc<RefCell<Self>>, String> {
+        Self::start_inner(&AtomicBool::new(false)).map(|engine| Rc::new(RefCell::new(engine)))
     }
 
-    /// Like `start`, but aborts the blocking wait when a desktop Quit
-    /// request file appears in `state_dir` (a half-alive audio server can
-    /// hold the start call for up to ~15 s).
-    pub fn start_cancellable(state_dir: &Path) -> Result<Rc<RefCell<FxpwEngine>>, String> {
-        let quit = crate::single_instance::quit_request_file(state_dir);
-        let quit_c = CString::new(quit.to_string_lossy().as_bytes())
-            .map_err(|_| "invalid quit request path".to_string())?;
-        // The callback reads the CString object itself, not its byte pointer.
-        Self::start_inner(
-            Some(quit_request_pending),
-            &quit_c as *const CString as *mut c_void,
-        )
-    }
-
-    fn start_inner(
-        cancel: Option<extern "C" fn(*mut c_void) -> c_int>,
-        ctx: *mut c_void,
-    ) -> Result<Rc<RefCell<FxpwEngine>>, String> {
+    fn start_inner(stop: &AtomicBool) -> Result<Self, String> {
         let mut err = vec![0 as c_char; START_ERROR_LEN];
-        let sink = CString::new("SauceFX").expect("fixed sink name");
         let handle = unsafe {
             fxpw_start_cancellable(
-                sink.as_ptr(),
+                c"SauceFX".as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
@@ -244,8 +378,8 @@ impl FxpwEngine {
                 1,
                 err.as_mut_ptr(),
                 err.len(),
-                cancel,
-                ctx,
+                Some(startup_cancelled),
+                std::ptr::from_ref(stop).cast_mut().cast(),
             )
         };
         if handle.is_null() {
@@ -261,12 +395,18 @@ impl FxpwEngine {
         let mut engine = Self {
             handle,
             band_freqs: Vec::new(),
+            output_pending: false,
+            check_output_after: None,
         };
-        let bands = unsafe { fxpw_get_num_eq_bands(handle) };
-        engine.band_freqs = (0..bands)
-            .map(|band| unsafe { fxpw_get_eq_band_freq(handle, band) })
+        engine.refresh_band_freqs();
+        Ok(engine)
+    }
+
+    fn refresh_band_freqs(&mut self) {
+        let bands = unsafe { fxpw_get_num_eq_bands(self.handle) };
+        self.band_freqs = (0..bands)
+            .map(|band| unsafe { fxpw_get_eq_band_freq(self.handle, band) })
             .collect();
-        Ok(Rc::new(RefCell::new(engine)))
     }
 
     /// Clean shutdown; joining the worker and unloading the sink module.
@@ -275,6 +415,11 @@ impl FxpwEngine {
             unsafe { fxpw_stop(self.handle) };
             self.handle = std::ptr::null_mut();
         }
+    }
+
+    /// Check for playback without requesting samples or restarting the analyzer.
+    pub fn spectrum_active(&self) -> bool {
+        !self.handle.is_null() && unsafe { fxpw_spectrum_active(self.handle) != 0 }
     }
 
     /// Linear spectrum magnitudes for the view's ten bands.
@@ -286,14 +431,42 @@ impl FxpwEngine {
         bands
     }
 
+    /// Notify once if the latest request still has no confirmation. An
+    /// immediate rejection at submission was already reported by the binding.
+    pub fn output_delayed(&mut self) -> bool {
+        if self.handle.is_null() || self.check_output_after.is_none_or(|at| Instant::now() < at) {
+            return false;
+        }
+        self.check_output_after = None;
+        unsafe { fxpw_output_pending(self.handle) != 0 }
+    }
+
+    /// Only the menu consumes the change flag. Take it before reading the
+    /// snapshot so a hotplug mid-read still schedules the next refresh.
+    pub fn take_outputs_changed(&self) -> bool {
+        !self.handle.is_null() && unsafe { fxpw_take_outputs_changed(self.handle) != 0 }
+    }
+
     /// Physical outputs currently visible to the engine.
     pub fn outputs(&self) -> Vec<OutputEntry> {
         if self.handle.is_null() {
             return Vec::new();
         }
         let capacity = unsafe { fxpw_get_outputs(self.handle, std::ptr::null_mut(), 0) };
+        // The count crosses the C boundary; clamp it so a corrupt or
+        // pathological snapshot cannot drive an unbounded allocation. A real
+        // system exposes at most a few dozen ports.
+        const MAX_OUTPUTS: usize = 512;
+        if capacity > MAX_OUTPUTS {
+            // Never expected: a real system exposes at most a few dozen
+            // ports. Loud, because a silent truncate would hide a bridge
+            // bug behind a menu that simply looks short.
+            eprintln!(
+                "saucefx: output snapshot claims {capacity} ports; clipping to {MAX_OUTPUTS}"
+            );
+        }
         let mut buffer: Vec<FxpwOutputRaw> = Vec::new();
-        buffer.resize_with(capacity, || unsafe { std::mem::zeroed() });
+        buffer.resize_with(capacity.min(MAX_OUTPUTS), || unsafe { std::mem::zeroed() });
         let count = unsafe { fxpw_get_outputs(self.handle, buffer.as_mut_ptr(), buffer.len()) };
         buffer
             .into_iter()
@@ -324,29 +497,16 @@ impl FxpwEngine {
         )
     }
 
-    /// Display name from a .fac file, for the preset list.
-    pub fn preset_display_name(&self, path: &Path) -> Option<String> {
+    /// The device currently carrying audio (name, port), or empty
+    /// strings when no device is active. Drives the Automatic row
+    /// caption; distinct from the saved preference in `output_state`.
+    pub fn active_output(&self) -> (String, String) {
+        let mut state: FxpwOutputStateRaw = unsafe { std::mem::zeroed() };
         if self.handle.is_null() {
-            return None;
+            return (String::new(), String::new());
         }
-        let wide = wide(&path.to_string_lossy());
-        let mut buffer = vec![0 as c_char; PRESET_NAME_LEN];
-        let ok = unsafe {
-            fxpw_preset_name(
-                self.handle,
-                wide.as_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-            )
-        } == 0;
-        if !ok {
-            return None;
-        }
-        let name = unsafe { CStr::from_ptr(buffer.as_ptr()) }
-            .to_string_lossy()
-            .trim()
-            .to_string();
-        if name.is_empty() { None } else { Some(name) }
+        unsafe { fxpw_get_output_state(self.handle, &mut state) };
+        (narrow(&state.active_name), narrow(&state.active_port))
     }
 
     /// Write the live engine state as `<name>.fac` into `dir`.
@@ -360,7 +520,7 @@ impl FxpwEngine {
         saved == 0
     }
 
-    /// The engine's fixed EQ band frequencies (one per band, hertz).
+    /// The current EQ band frequencies (one per band, hertz).
     pub fn band_freqs(&self) -> &[f32] {
         &self.band_freqs
     }
@@ -371,37 +531,128 @@ impl FxpwEngine {
         !self.handle.is_null() && unsafe { fxpw_is_connected(self.handle) != 0 }
     }
 
-    /// Pipeline state for diagnostics: (running, frames, underruns, rate).
+    /// Pipeline state plus gap diagnostics for status displays.
     #[allow(dead_code)]
-    pub fn stats(&self) -> (bool, i64, i64, i32) {
+    pub fn stats(&self) -> GapStats {
         if self.handle.is_null() {
-            return (false, 0, 0, 0);
+            return GapStats::default();
         }
-        let mut frames = 0 as c_longlong;
+        let mut stats = GapStats::default();
         let mut dropped = 0 as c_longlong;
-        let mut underruns = 0 as c_longlong;
-        let mut rate = 0 as c_int;
-        let mut channels = 0 as c_int;
-        let mut state = 0 as c_int;
-        let mut ring_frames = 0 as c_int;
         unsafe {
             fxpw_get_stats(
                 self.handle,
-                &mut frames,
+                &mut stats.frames,
                 &mut dropped,
-                &mut underruns,
-                &mut rate,
-                &mut channels,
-                &mut state,
-                &mut ring_frames,
-            )
+                &mut stats.underruns,
+                &mut stats.rate,
+                &mut stats.channels,
+                &mut stats.state,
+                &mut stats.ring_frames,
+            );
+            fxpw_get_gap_stats(
+                self.handle,
+                &mut stats.underrun_max_shortfall,
+                &mut stats.underrun_last_capture_age_frames,
+                &mut stats.underrun_max_capture_age_frames,
+                &mut stats.underrun_last_capture_age_ms,
+                &mut stats.underrun_max_capture_age_ms,
+                &mut stats.invalid_empty,
+                &mut stats.invalid_corrupted,
+                &mut stats.discard_stale_events,
+                &mut stats.discard_stale_frames,
+                &mut stats.trim_backlog_events,
+                &mut stats.trim_backlog_frames,
+                &mut stats.discard_before_events,
+                &mut stats.discard_before_frames,
+                &mut stats.ring_flush_events,
+                &mut stats.ring_flush_frames,
+                &mut stats.invalidate_events,
+                &mut stats.consuming_skips,
+            );
+        }
+        stats.dropped = dropped;
+        stats.running = stats.state == 4; // FXPW_STATE_RUN
+        stats
+    }
+}
+
+impl Drop for FxpwEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Engine for FxpwEngine {
+    fn apply_power(&mut self, on: bool) {
+        if !self.handle.is_null() {
+            unsafe { fxpw_set_power(self.handle, on as c_int) };
+        }
+    }
+
+    fn apply_effect(&mut self, index: usize, value: f32) {
+        if !self.handle.is_null() {
+            unsafe { fxpw_set_effect_value(self.handle, index as c_int, value) };
+        }
+    }
+
+    fn apply_eq_band(&mut self, index: usize, hz: f32, gain: f32) {
+        if !self.handle.is_null()
+            && let Some(freq) = self.band_freqs.get_mut(index)
+        {
+            unsafe { fxpw_set_eq_band(self.handle, index as c_int, hz, gain) };
+            *freq = hz;
+        }
+    }
+
+    fn set_output_preference(&mut self, name: &str, port: &str) -> bool {
+        if self.handle.is_null() {
+            return false;
+        }
+        let (Ok(name), Ok(port)) = (CString::new(name), CString::new(port)) else {
+            return false;
         };
-        (
-            state == 4, // FXPW_STATE_RUN
-            frames,
-            underruns,
-            rate,
-        )
+        unsafe { fxpw_set_output(self.handle, name.as_ptr(), port.as_ptr()) == 0 }
+    }
+
+    fn apply_output(&mut self, name: &str, port: &str, routed: bool) -> bool {
+        if self.handle.is_null() || (routed && !self.set_output_preference(name, port)) {
+            return false;
+        }
+        // Direct keeps the remembered physical output. Once the preference is
+        // accepted the worker retries a failed default switch on reconnect.
+        self.output_pending = unsafe { fxpw_route_default(self.handle, routed as c_int) != 0 };
+        self.check_output_after =
+            (!self.output_pending).then(|| Instant::now() + Duration::from_millis(750));
+        true
+    }
+
+    fn output_pending(&self) -> bool {
+        self.output_pending
+    }
+
+    fn band_freqs(&self) -> &[f32] {
+        &self.band_freqs
+    }
+
+    fn load_preset(&mut self, path: &str) -> Option<([f32; EFFECT_COUNT], [f32; BAND_COUNT])> {
+        if self.handle.is_null() {
+            return None;
+        }
+        let wide = wide(path);
+        if unsafe { fxpw_load_preset(self.handle, wide.as_ptr()) } != 0 {
+            return None;
+        }
+        self.refresh_band_freqs();
+        let mut effects = [0.0; EFFECT_COUNT];
+        for (index, value) in effects.iter_mut().enumerate() {
+            *value = unsafe { fxpw_get_effect_value(self.handle, index as c_int) };
+        }
+        let mut eq = [0.0; BAND_COUNT];
+        for (index, gain) in eq.iter_mut().enumerate() {
+            *gain = unsafe { fxpw_get_eq_band_boostcut(self.handle, index as c_int) };
+        }
+        Some((effects, eq))
     }
 }
 
@@ -411,15 +662,12 @@ mod tests {
     use saucefx_ui::binding::UiBinding;
 
     #[test]
-    fn quit_request_callback_tracks_file_presence_without_consuming() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = crate::single_instance::quit_request_file(dir.path());
-        let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        let ctx = &c as *const CString as *mut c_void;
-        assert_eq!(quit_request_pending(ctx), 0);
-        std::fs::write(&path, b"quit\n").unwrap();
-        assert_eq!(quit_request_pending(ctx), 1);
-        assert!(path.exists(), "the callback must not delete the request");
+    fn native_startup_observes_cancellation_before_connecting() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            FxpwEngine::start_inner(&stop).err().as_deref(),
+            Some("startup cancelled")
+        );
     }
 
     #[test]
@@ -481,8 +729,7 @@ mod tests {
 
     #[test]
     fn engine_start_retry_aborts_when_the_wait_says_to() {
-        // The headless login wait aborts the budget when a deliberate Open
-        // arrives: the user asked to see the window, not for more retries.
+        // Quit interrupts the delay without another startup attempt.
         let attempts = std::cell::Cell::new(0u32);
         let started = start_with_retry(
             || {
@@ -515,7 +762,9 @@ mod tests {
         let entries = vec![
             output_entry("alsa_output.pci-1.analog-stereo", "Built-in Audio", true),
             output_entry("alsa_output.pci-1.hdmi-stereo", "HDMI Audio", false),
+            output_entry("auto_null", "Dummy Output", true),
             output_entry("auto_null.2", "Dummy Output", true),
+            output_entry("auto_null_custom", "User-defined output", true),
             output_entry("bluez_output.a1_b2_c3", "Headphones", true),
         ];
         let listed = listable_outputs(&entries);
@@ -529,11 +778,18 @@ mod tests {
             "the connected headset is listed: {devices:?}"
         );
         assert!(
-            !devices.contains(&"alsa_output.pci-1.hdmi-stereo"),
-            "an unplugged port is not listed: {devices:?}"
+            listed
+                .iter()
+                .find(|e| e.device == "alsa_output.pci-1.hdmi-stereo")
+                .is_some_and(|e| !e.available),
+            "an unplugged port is listed but flagged unavailable: {devices:?}"
         );
         assert!(
-            !devices.contains(&"auto_null.2"),
+            devices.contains(&"auto_null_custom"),
+            "a similarly named user sink must be selectable"
+        );
+        assert!(
+            !devices.contains(&"auto_null.2") && !devices.contains(&"auto_null"),
             "PipeWire fallback sinks are not listed: {devices:?}"
         );
     }
@@ -614,30 +870,44 @@ mod tests {
         );
     }
 
-    struct TestSink(String);
+    fn wait_for_default(expected: &str) {
+        let (seen, _) = retry_on_failure(Duration::from_secs(8), || {
+            let name = pactl(&["get-default-sink"]);
+            if name == expected { Ok(()) } else { Err(name) }
+        });
+        assert_eq!(seen, Ok(()), "default did not settle on {expected}");
+    }
+
+    struct TestSink {
+        module: Option<String>,
+    }
 
     impl TestSink {
         fn create(name: &str, priority: &str) -> Self {
-            Self(pactl(&[
+            let module = pactl(&[
                 "load-module",
                 "module-null-sink",
                 &format!("sink_name={name}"),
                 &format!("sink_properties=device.description={name} priority.session={priority}"),
-            ]))
+            ]);
+            Self {
+                module: Some(module),
+            }
         }
     }
 
     impl Drop for TestSink {
         fn drop(&mut self) {
+            let Some(module) = &self.module else { return };
             let _ = Command::new("pactl")
                 .env("PULSE_PROP", "media.category=Manager")
-                .args(["unload-module", &self.0])
+                .args(["unload-module", module])
                 .status();
         }
     }
 
     #[test]
-    #[ignore = "requires the private PipeWire session in test-direct-output.sh"]
+    #[ignore = "requires a private PipeWire session (packaging/native harnesses run it with --ignored)"]
     fn direct_playback_startup_restores_the_saved_engine_output() {
         assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
         let _saved = TestSink::create("RestoreSavedOutput", "1000");
@@ -661,31 +931,31 @@ mod tests {
         binding.set_engine(Rc::clone(&engine) as Rc<RefCell<dyn Engine>>);
         binding.restore_output("RestoreSavedOutput", "", false);
         let restored = engine.borrow().output_state();
-        let default_output = pactl(&["get-default-sink"]);
+        wait_for_default("RestoreSavedOutput");
         engine.borrow_mut().stop();
         assert_eq!(
             restored,
             ("RestoreSavedOutput".to_string(), String::new(), false)
         );
-        assert_eq!(
-            default_output, "RestoreSavedOutput",
-            "direct playback must restore the saved physical device"
-        );
+        wait_for_default("RestoreSavedOutput");
     }
 
     #[test]
-    #[ignore = "requires the private PipeWire session in test-pulse-restart.sh"]
+    #[ignore = "requires a private PipeWire session (packaging/native harnesses run it with --ignored)"]
     fn engine_reconnects_after_pulse_restart() {
         assert_eq!(std::env::var("SAUCEFX_TEST_ISOLATED").as_deref(), Ok("1"));
-        let _saved = TestSink::create("RestartPhysicalOutput", "3000");
+        let mut original = TestSink::create("RestartPhysicalOutput", "3000");
         let engine = FxpwEngine::start().expect("start engine");
         // Route the default through SauceFX (the same call the UI makes).
-        engine.borrow_mut().apply_output("", "");
-        assert_eq!(pactl(&["get-default-sink"]), "SauceFX");
+        assert!(engine.borrow_mut().apply_output("", "", true));
+        wait_for_default("SauceFX");
 
         // Restart only the pulse server (helper written by the harness).
         let restart = std::env::var("SAUCEFX_TEST_RESTART_PULSE")
             .expect("harness sets SAUCEFX_TEST_RESTART_PULSE");
+        // Module IDs belong to one Pulse server. The replacement can reuse
+        // this ID for a different sink, even if the helper fails partway.
+        original.module = None;
         let status = std::process::Command::new("sh")
             .arg("-c")
             .arg(&restart)
@@ -733,79 +1003,17 @@ mod tests {
             "stop restores the saved physical device"
         );
     }
-}
 
-impl Drop for FxpwEngine {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-impl Engine for FxpwEngine {
-    fn apply_power(&mut self, on: bool) {
-        if !self.handle.is_null() {
-            unsafe { fxpw_set_power(self.handle, on as c_int) };
-        }
-    }
-
-    fn apply_effect(&mut self, index: usize, value: f32) {
-        if !self.handle.is_null() {
-            unsafe { fxpw_set_effect_value(self.handle, index as c_int, value) };
-        }
-    }
-
-    fn apply_eq_gain(&mut self, index: usize, gain: f32) {
-        if !self.handle.is_null() {
-            let freq = self.band_freqs.get(index).copied().unwrap_or(0.0);
-            unsafe { fxpw_set_eq_band(self.handle, index as c_int, freq, gain) };
-        }
-    }
-
-    fn set_output_preference(&mut self, name: &str, port: &str) {
-        if self.handle.is_null() {
-            return;
-        }
-        let name = CString::new(name).unwrap_or_default();
-        let port = CString::new(port).unwrap_or_default();
-        let (name, port) = if name.as_bytes().is_empty() {
-            (std::ptr::null(), std::ptr::null())
-        } else {
-            (name.as_ptr(), port.as_ptr())
+    #[test]
+    fn stats_without_a_handle_reports_zero_gap_counters() {
+        let engine = FxpwEngine {
+            handle: std::ptr::null_mut(),
+            band_freqs: Vec::new(),
+            output_pending: false,
+            check_output_after: None,
         };
-        unsafe { fxpw_set_output(self.handle, name, port) };
-    }
-
-    fn apply_output(&mut self, name: &str, port: &str) {
-        if self.handle.is_null() {
-            return;
-        }
-        // Main.cpp webSetOutput: "direct" unroutes the system default;
-        // automatic (empty) clears the preferred device; otherwise select
-        // the device and route the default through the sink.
-        if name == "direct" {
-            unsafe { fxpw_route_default(self.handle, 0) };
-            return;
-        }
-        self.set_output_preference(name, port);
-        unsafe { fxpw_route_default(self.handle, 1) };
-    }
-
-    fn load_preset(&mut self, path: &str) -> Option<([f32; EFFECT_COUNT], [f32; BAND_COUNT])> {
-        if self.handle.is_null() {
-            return None;
-        }
-        let wide = wide(path);
-        if unsafe { fxpw_load_preset(self.handle, wide.as_ptr()) } != 0 {
-            return None;
-        }
-        let mut effects = [0.0; EFFECT_COUNT];
-        for (index, value) in effects.iter_mut().enumerate() {
-            *value = unsafe { fxpw_get_effect_value(self.handle, index as c_int) };
-        }
-        let mut eq = [0.0; BAND_COUNT];
-        for (index, gain) in eq.iter_mut().enumerate() {
-            *gain = unsafe { fxpw_get_eq_band_boostcut(self.handle, index as c_int) };
-        }
-        Some((effects, eq))
+        let stats = engine.stats();
+        assert!(!stats.running);
+        assert_eq!(stats, GapStats::default());
     }
 }

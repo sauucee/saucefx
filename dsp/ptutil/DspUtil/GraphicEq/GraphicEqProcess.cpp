@@ -25,6 +25,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "GraphicEq.h"
 #include "u_GraphicEq.h"
 
+int PT_DECLSPEC GraphicEqResetHistory(PT_HANDLE *hp_GraphicEq)
+{
+	auto *eq = (struct GraphicEqHdlType *)hp_GraphicEq;
+	return eq ? sosZeroStateAllSections((PT_HANDLE *)eq->sos_hdl) : NOT_OKAY;
+}
+
 /*
  * FUNCTION: GraphicEqProcess()
  * DESCRIPTION:
@@ -48,6 +54,8 @@ int PT_DECLSPEC GraphicEqProcess(PT_HANDLE *hp_GraphicEq,
 	/* If the sampling frequency has changed recalc all filter coeffs */
 	if( r_samp_freq != cast_handle->sampling_freq )
 	{
+		if (GraphicEqResetHistory(hp_GraphicEq) != OKAY)
+			return(NOT_OKAY);
 		cast_handle->sampling_freq = r_samp_freq;
 		if( GraphicEqReCalcAllBandCoeffs( hp_GraphicEq ) != OKAY )
 			return(NOT_OKAY);
@@ -89,7 +97,15 @@ int PT_DECLSPEC GraphicEqProcess_MasterGainOnly(PT_HANDLE* hp_GraphicEq,
 	if (cast_handle == NULL)
 		return(NOT_OKAY);
 
-	/* If the sampling frequency has changed recalc all filter coeffs */
+	/* If the sampling frequency has changed recalc all filter coeffs.
+	 * No history reset is needed here (GraphicEqProcess resets first):
+	 * this path only applies MASTER_GAIN via sosProcessBuffer_MasterGainOnly
+	 * (SosProcess.cpp:522-538), which is a pure per-sample scalar multiply
+	 * and never reads or writes any sosSectionType state (state1..state4).
+	 * Recalculated coefficients cannot therefore meet stale section state.
+	 * If this function ever grows a filtering path, add
+	 * GraphicEqResetHistory(hp_GraphicEq) before the recalc like
+	 * GraphicEqProcess does (GraphicEqProcess.cpp:55-62). */
 	if (r_samp_freq != cast_handle->sampling_freq)
 	{
 		cast_handle->sampling_freq = r_samp_freq;

@@ -264,6 +264,20 @@ fn encode_keeps_paths_identity_power_and_signed_values() {
 }
 
 #[test]
+fn saved_eq_round_trips_distinct_low_centres_and_fractional_gains() {
+    use saucefx_core::session::encode_session;
+
+    let mut session = session_with_bands(2);
+    session.eq_freqs[2..].fill(0.0);
+    session.eq_freqs[0] = 10.0000105;
+    session.eq_freqs[1] = 10.00001;
+    session.eq_gains[0] = 1.1234567;
+    session.eq_gains[1] = -0.234_567_9;
+    let text = encode_session(&session).unwrap();
+    assert_eq!(parse_session(&text).unwrap(), session);
+}
+
+#[test]
 fn preset_paths_keep_trailing_spaces_across_a_restart() {
     use saucefx_core::session::encode_session;
 

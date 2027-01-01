@@ -53,7 +53,11 @@ impl Default for GuiSettings {
         Self {
             theme: ThemeMode::Dark,
             custom_accent: false,
-            accent: 0xffe6_3462,
+            // Rose — the same value as the binding's ACCENT_ROSE and the
+            // first shipped swatch. This default is a sentinel: the host
+            // only applies `accent` to the binding when custom_accent is
+            // set, so a fresh profile draws the swatch, not this hex.
+            accent: 0xfff2_486f,
             selected_accent: None,
             autostart: true,
             output_routed: false,
@@ -74,7 +78,15 @@ pub fn parse_settings(text: &str) -> GuiSettings {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut settings = GuiSettings::default();
     for raw in text.lines() {
-        let line = raw.trim();
+        // Trim only the leading whitespace, the way `session.rs` does: the
+        // writer stores device and port names verbatim, and a sink name may
+        // legitimately end with a space, so the value side must survive intact.
+        // A trailing `\r` is a CRLF line-ending artifact, not part of any
+        // value, so it is stripped before the value is compared or stored.
+        let line = raw.strip_suffix('\r').unwrap_or(raw).trim_start();
+        if line.is_empty() {
+            continue;
+        }
         if let Some(value) = line.strip_prefix("theme=") {
             settings.theme = if value.trim().eq_ignore_ascii_case("light") {
                 ThemeMode::Light
@@ -84,10 +96,13 @@ pub fn parse_settings(text: &str) -> GuiSettings {
         } else if let Some(value) = line.strip_prefix("accent=") {
             apply_accent(&mut settings, value.trim());
         } else if let Some(value) = line.strip_prefix("accent-swatch=") {
-            // A missing, non-numeric or out-of-`usize`-range value leaves the
-            // field at its `None` default; the last valid line wins, like
-            // every other key here.
-            settings.selected_accent = value.trim().parse().ok();
+            // A missing, non-numeric or out-of-`usize`-range value leaves
+            // the field at its `None` default; the last valid line wins,
+            // like every other key here, so an invalid line must not reset
+            // an already-parsed swatch.
+            if let Ok(index) = value.trim().parse() {
+                settings.selected_accent = Some(index);
+            }
         } else if let Some(value) = line.strip_prefix("autostart=") {
             settings.autostart = !value.trim().eq_ignore_ascii_case("off");
         } else if let Some(value) = line.strip_prefix("output=") {
@@ -99,6 +114,21 @@ pub fn parse_settings(text: &str) -> GuiSettings {
         } else if let Some(value) = line.strip_prefix("hinted=") {
             settings.first_listen_hinted = value.trim().eq_ignore_ascii_case("on");
         }
+    }
+    // Match fxpw_set_output and the NUL-terminated FXPWOutputState buffers.
+    // A rejected identity would prevent restoring the route and can also
+    // block subsequent settings saves. Keep valid unplugged devices intact.
+    let device = settings.output_device.as_str();
+    let port = settings.output_port.as_str();
+    if matches!(device, "" | "SauceFX" | "auto_null")
+        || device.starts_with("auto_null.")
+        || device.len() >= 512
+        || port.len() >= 256
+        || !is_single_line(device)
+        || !is_single_line(port)
+    {
+        settings.output_device.clear();
+        settings.output_port.clear();
     }
     settings
 }

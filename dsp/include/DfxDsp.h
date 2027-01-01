@@ -48,6 +48,18 @@ public:
 	~DfxDsp();
 
 	int setSignalFormat(int i_bps, int i_nch, int i_srate, int i_valid_bits);
+	// Request a fresh graph without discarding controls or reallocating filters.
+	void resetAudioHistory();
+	// Audio thread only, after delay and reverb tails have settled.
+	void advanceSilence(int frames);
+	// Audio thread only. Disable display analysis while there is no viewer.
+	void setSpectrumEnabled(bool enabled);
+	// Preserve 36 dB of float headroom. Reject NaN, infinity and corrupt
+	// finite values before they overflow detectors or poison filter state.
+	static float sanitizeSample(float sample) noexcept
+	{
+		return sample >= -64.0f && sample <= 64.0f ? sample : 0.0f;
+	}
 	int processAudio(short int *si_input_samples, short int *si_output_samples, int i_num_sample_sets, int i_check_for_duplicate_buffers);
 	int loadPreset(std::wstring preset_file_full_path);
 	DfxPresetSnapshot *prefetchPreset(const std::wstring &preset_file_full_path);
@@ -82,6 +94,12 @@ public:
 	float getEffectValue(Effect effect);
 	void setEffectValue(Effect effect, float value);
 	DfxPreset getPresetInfo(std::wstring preset_file_full_path);
+	/* Checked variant: returns OKAY only when the .fac was read and its
+	 * name extracted, and leaves *out untouched otherwise, so callers can
+	 * tell "no comment / unreadable file" from a real preset name. The
+	 * by-value form above is kept for existing callers and cannot
+	 * distinguish the two. */
+	int getPresetInfo(std::wstring preset_file_full_path, DfxPreset *out);
 	unsigned long getTotalAudioProcessedTime();
 	void resetTotalAudioProcessedTime();
     void getSpectrumBandValues(float* rp_band_values, int i_array_size);

@@ -22,7 +22,7 @@ export component GlyphButton inherits Rectangle {
 
     focus := FocusScope {
         accessible-role: button;
-        accessible-label: root.glyph == "gear" ? "Settings" : root.glyph == "minus" ? "Minimize" : "Close window";
+        accessible-label: root.glyph == "gear" ? "Settings" : root.glyph == "minus" ? "Minimize" : "Close";
         accessible-action-default => { if (root.keyboard-enabled) { root.clicked(); } }
         private property <bool> keyboard-visible: false;
         enabled: root.keyboard-enabled;
@@ -135,7 +135,7 @@ export component PowerPill inherits Rectangle {
 
     pill-focus := FocusScope {
         accessible-role: AccessibleRole.switch;
-        accessible-label: "Audio effects";
+        accessible-label: "Enable audio processing";
         accessible-checkable: true;
         accessible-checked: root.on;
         accessible-action-default => { if (root.keyboard-enabled) { root.toggled(); } }

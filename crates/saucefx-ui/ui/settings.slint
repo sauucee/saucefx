@@ -117,7 +117,7 @@ export component SettingsDialog inherits Rectangle {
     callback focus-changed(string);
     in property <int> refocus-count: 0;
 
-    out property <bool> modal-focused: fs.has-focus;
+    out property <bool> modal-focused: fs.has-focus || hex-input.has-focus;
     // The switch's accessibility contract, read back through the TouchArea so
     // the view test asserts what assistive tech actually sees.
     out property <string> autostart-switch-label: autostart-switch-ta.accessible-label;
@@ -137,10 +137,11 @@ export component SettingsDialog inherits Rectangle {
         if (root.update-busy && root.focus-index == 15) { root.focus-index = 10; }
     }
     changed visible => { if (self.visible) { root.select(0); } }
-    // Re-edits that the host rejected (or canonicalised) restore the bound
-    // text, because the first typed edit breaks the `text:` binding on the
-    // input below.
-    changed custom-hex-text => { hex-input.text = root.custom-hex-text; }
+    // Keep an unfinished edit local until the field loses focus. The binding
+    // retains the last complete color and supplies the canonical spelling.
+    changed custom-hex-text => {
+        if (!hex-input.has-focus) { hex-input.text = root.custom-hex-text; }
+    }
     width: 604px;
     height: content.preferred-height;
     border-radius: 14px;
@@ -170,14 +171,7 @@ export component SettingsDialog inherits Rectangle {
         width: parent.width;
         height: parent.height;
         key-pressed(event) => {
-            if (event.text == "\u{0009}" && !event.modifiers.shift) {
-                root.focus-index = root.next-focus(root.focus-index);
-                return accept;
-            }
-            if (event.text == "\u{0019}" || (event.text == "\u{0009}" && event.modifiers.shift)) {
-                root.focus-index = root.prev-focus(root.focus-index);
-                return accept;
-            }
+            if (root.handle-modal-key(event.text, event.modifiers.shift)) { return accept; }
             // Arrow keys move focus inside the theme and accent radio groups
             // without activating: the theme/accent only changes on Enter,
             // Space or a click. Slint delivers arrows as U+F700..U+F703, not
@@ -199,36 +193,25 @@ export component SettingsDialog inherits Rectangle {
                 root.activate(root.focus-index);
                 return accept;
             }
-            if (event.text == "\u{001b}") {
-                root.closed();
-                return accept;
-            }
-            reject
-        }
-
-        // Capture runs window -> focused item before key-pressed. It handles
-        // the modal navigation keys only (Escape/Tab/Backtab), so an embedded
-        // text field cannot consume them, while Enter/Space still reach the
-        // focused control first and keep their normal meaning there.
-        capture-key-pressed(event) => {
-            if (event.text == "\u{0009}" && !event.modifiers.shift) {
-                root.focus-index = root.next-focus(root.focus-index);
-                return accept;
-            }
-            if (event.text == "\u{0019}" || (event.text == "\u{0009}" && event.modifiers.shift)) {
-                root.focus-index = root.prev-focus(root.focus-index);
-                return accept;
-            }
-            if (event.text == "\u{001b}") {
-                root.closed();
-                return accept;
-            }
             reject
         }
     }
 
+    function handle-modal-key(text: string, shift: bool) -> bool {
+        if (text == Key.Tab || text == "\u{0019}") {
+            let index = hex-input.has-focus ? 16 : root.focus-index;
+            root.select(shift || text == "\u{0019}" ? root.prev-focus(index) : root.next-focus(index));
+            return true;
+        }
+        if (text == Key.Escape) {
+            root.closed();
+            return true;
+        }
+        return false;
+    }
+
     // Traversal follows the SettingsDialog DOM: Close(0), Dark(1), Light(2),
-    // accents(3-8), custom(9), Import(11), Export(12), Save preset(13),
+    // accents(3-8), custom(9), hex when active(16), Import(11), Export(12), Save preset(13),
     // Start at login(10), Update(15), Quit(14). Action IDs stay fixed so the
     // existing Start and Quit references remain compatible.
     //
@@ -241,7 +224,8 @@ export component SettingsDialog inherits Rectangle {
         if index == 1 { return 2; }
         if index == 2 { return root.custom-accent ? 3 : 3 + root.accent-index; }
         if index >= 3 && index <= 8 { return 9; }
-        if index == 9 { return 11; }
+        if index == 9 { return root.custom-accent ? 16 : 11; }
+        if index == 16 { return 11; }
         if index == 11 { return 12; }
         if index == 12 { return 13; }
         if index == 13 { return 10; }
@@ -257,7 +241,8 @@ export component SettingsDialog inherits Rectangle {
         if index == 10 { return 13; }
         if index == 13 { return 12; }
         if index == 12 { return 11; }
-        if index == 11 { return 9; }
+        if index == 11 { return root.custom-accent ? 16 : 9; }
+        if index == 16 { return 9; }
         if index == 9 { return root.custom-accent ? 3 : 3 + root.accent-index; }
         if index >= 3 && index <= 8 { return 2; }
         if index == 2 { return 1; }
@@ -297,13 +282,18 @@ export component SettingsDialog inherits Rectangle {
     // following Enter repeats that action instead of hitting Close.
     public function select(index: int) {
         root.focus-index = index;
-        fs.focus();
+        if (index == 16) {
+            hex-input.focus();
+            hex-input.select-all();
+        } else {
+            fs.focus();
+        }
     }
 
     // Computed from the live focus scope, so a test never depends on event
     // ordering when a dialog becomes visible.
     public pure function report() -> string {
-        return fs.has-focus ? "settings:" + focus-index : "settings:none";
+        return hex-input.has-focus ? "settings:16" : (fs.has-focus ? "settings:" + focus-index : "settings:none");
     }
 
     public function activate(index: int) {
@@ -556,7 +546,7 @@ export component SettingsDialog inherits Rectangle {
                         // which top-aligned the 24px swatches in the 35px row.
                         cross-axis-self-alignment: center;
                         for swatch[i] in [
-                            { n: 0, c: #ff2e57, l: "Red" },
+                            { n: 0, c: #f2486f, l: "Rose" },
                             { n: 1, c: #3b82f6, l: "Blue" },
                             { n: 2, c: #2fa572, l: "Green" },
                             { n: 3, c: #12a8a0, l: "Teal" },
@@ -612,9 +602,18 @@ export component SettingsDialog inherits Rectangle {
                                     vertical-alignment: center;
                                     accessible-label: "Custom accent color";
                                     text: root.custom-hex-text;
+                                    single-line: true;
+                                    key-pressed(event) => {
+                                        if (root.handle-modal-key(event.text, event.modifiers.shift)) { return accept; }
+                                        reject
+                                    }
                                     color: Palette.text;
                                     font-family: Typography.family;
                                     font-size: 10.5px;
+                                    changed has-focus => {
+                                        if (self.has-focus) { root.focus-index = 16; }
+                                        else { self.text = root.custom-hex-text; }
+                                    }
                                     edited => { root.custom-accent-text-changed(self.text); }
                                     accepted => { root.custom-accent-text-changed(self.text); }
                                 }

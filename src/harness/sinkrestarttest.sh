@@ -24,6 +24,14 @@ SINK="SauceFXRestartTest-$$"
 LOG1=$(mktemp)
 LOG2=$(mktemp)
 ENGINE_PID=
+PEER_PID=
+
+# Unload failures are fatal in CI so a leaked fixture is reported instead of
+# silently masking the next run; local runs stay tolerant of a racing daemon.
+STRICT=0
+if [ -n "${GITHUB_ACTIONS:-}" ] || [ "${SAUCEFX_HARNESS_STRICT:-}" = "1" ]; then
+    STRICT=1
+fi
 
 sink_rows()
 {
@@ -39,6 +47,10 @@ count_sinks()
 
 cleanup()
 {
+    if [ -n "$PEER_PID" ]; then
+        kill -KILL "$PEER_PID" 2>/dev/null || true
+        wait "$PEER_PID" 2>/dev/null || true
+    fi
     if [ -n "${ENGINE_PID:-}" ]; then
         kill -KILL "$ENGINE_PID" 2>/dev/null || true
         wait "$ENGINE_PID" 2>/dev/null || true
@@ -48,7 +60,14 @@ cleanup()
         for idx in $(pactl list short modules 2>/dev/null |
                 awk -v name="sink_name=$SINK " \
                     'index($0, name) && $2 == "module-null-sink" { print $1 }'); do
-            pactl unload-module "$idx" 2>/dev/null || true
+            if [ "$STRICT" -eq 1 ]; then
+                pactl unload-module "$idx" || {
+                    echo "error: failed to unload leftover module $idx ($SINK)" >&2
+                    exit 1
+                }
+            else
+                pactl unload-module "$idx" 2>/dev/null || true
+            fi
         done
     fi
     rm -f "$LOG1" "$LOG2"
@@ -155,5 +174,19 @@ if [ -z "$new_rows" ]; then
     exit 1
 fi
 
-stop_engine
 echo "PASS: restart reaped the stale sink and left exactly one $SINK sink"
+
+# A sibling in another PID namespace can have our PID but a different
+# start time. Its module must not be treated as a previous incarnation.
+PEER_PID=$ENGINE_PID
+ENGINE_PID=
+: > "$LOG1"
+start_engine "$LOG1"
+wait_ready "$ENGINE_PID" "$LOG1"
+if ! sink_rows | grep -Fqx -- "$new_rows" || [ "$(count_sinks)" -ne 2 ]; then
+    echo "FAIL: a live sibling in another PID namespace lost its sink" >&2
+    sink_rows >&2
+    exit 1
+fi
+stop_engine
+echo "PASS: a live sibling in another PID namespace kept its sink"

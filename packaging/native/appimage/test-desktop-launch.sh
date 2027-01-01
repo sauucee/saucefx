@@ -13,6 +13,8 @@
 #   3. The process owning that window is the AppImage (its /proc/PID/exe is
 #      inside an AppImage mount/extraction and its environment carries
 #      APPIMAGE=<image>), not a host-installed SauceFX.
+#   4. The login entry preserves extraction mode, and Show Window and Quit
+#      reach the original process from a new runtime extraction.
 #
 # This is the cheap proxy for the GNOME dock-click proof: it exercises the
 # desktop entry + desktop database + StartupWMClass path under Xvfb, without
@@ -25,26 +27,35 @@ fail() {
     exit 1
 }
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-ROOT=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
 IMAGE=$(realpath "${1:?pass the AppImage path}")
 if [ "${2:-}" != --isolated ]; then
-    exec dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" \
-        bash "$0" "$IMAGE" --isolated
+    exec "$SCRIPT_DIR/run-test-session.sh" x11 bash "$0" "$IMAGE" --isolated
 fi
 
 DESKTOP_ID=io.github.sauucee.SauceFX
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/saucefx-desktop-launch.XXXXXX")
 RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sfx-launch-run.XXXXXX")
 PIDS=()
+LAUNCH_PID=
+launch_appimage() {
+    # GIO exits after spawning the image. Give each launch its own process
+    # group so failed attempts and their children can be cleaned up together.
+    setsid "$@" &
+    LAUNCH_PID=$!
+}
+is_test_appimage() {
+    # Check membership before reading the environment of a window owner.
+    [ "$(ps -o sid= -p "${1##*/}" 2>/dev/null | tr -d ' ')" = "$LAUNCH_PID" ] &&
+        [ -r "$1/environ" ] &&
+        grep -zFxq "XDG_RUNTIME_DIR=$RUN_DIR" "$1/environ" 2>/dev/null &&
+        grep -zFxq "APPIMAGE=$IMAGE" "$1/environ" 2>/dev/null
+}
 kill_appimage() {
-    local proc_dir pid
-    for proc_dir in /proc/[0-9]*; do
-        pid=${proc_dir##*/}
-        [ -r "$proc_dir/environ" ] || continue
-        if tr '\0' '\n' <"$proc_dir/environ" 2>/dev/null | grep -Fxq "APPIMAGE=$IMAGE"; then
-            kill "$pid" 2>/dev/null || true
-        fi
-    done
+    if [ -n "$LAUNCH_PID" ]; then
+        kill -- "-$LAUNCH_PID" 2>/dev/null || true
+        wait "$LAUNCH_PID" 2>/dev/null || true
+        LAUNCH_PID=
+    fi
 }
 cleanup() {
     local result=$?
@@ -62,6 +73,7 @@ export HOME="$WORK/home" GIO_USE_VFS=local
 export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
 export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
 unset APPDIR APPIMAGE FXSOUND_REG_FILE PIPEWIRE_REMOTE PULSE_RUNTIME_PATH
+unset PIPEWIRE_CONFIG_DIR WIREPLUMBER_CONFIG_DIR
 # Avoid a FUSE dependency on CI runners: the runtime extracts and runs the
 # AppImage in place, still setting APPIMAGE and exposing the bundled binary.
 export APPIMAGE_EXTRACT_AND_RUN=1
@@ -86,41 +98,33 @@ pipewire-pulse >"$WORK/pulse.log" 2>&1 &
 PIDS+=("$!")
 wireplumber >"$WORK/wireplumber.log" 2>&1 &
 PIDS+=("$!")
-for ((i=0; i<100; ++i)); do if pactl info >/dev/null 2>&1; then break; fi; sleep 0.05; done
-pactl info >/dev/null 2>&1 || fail "pipewire-pulse never answered pactl"
-MODULE=
-for ((i=0; i<100; ++i)); do
-    if MODULE=$(env PULSE_PROP=media.category=Manager pactl load-module \
-        module-null-sink sink_name=AppImageTestOutput 2>"$WORK/setup.log"); then break; fi
-    sleep 0.1
-done
-[ -n "$MODULE" ] || fail "could not load the test null sink: $(cat "$WORK/setup.log" 2>/dev/null)"
-for ((i=0; i<100; ++i)); do
-    if env PULSE_PROP=media.category=Manager pactl set-default-sink AppImageTestOutput \
-        2>"$WORK/setup.log"; then break; fi
-    sleep 0.1
-done
-[ "$(pactl get-default-sink 2>/dev/null || true)" = AppImageTestOutput ] || \
-    fail "default sink is '$(pactl get-default-sink 2>/dev/null || true)', expected AppImageTestOutput"
+bash "$SCRIPT_DIR/setup-test-output.sh" "$PULSE_SERVER" 2>"$WORK/setup.log"
 
 openbox >"$WORK/wm.log" 2>&1 &
 PIDS+=("$!")
 
-# Install the shipped desktop entry into the private applications directory,
-# pointing Exec/TryExec at the AppImage under test.
-DESKTOP_SRC="$ROOT/packaging/linux/$DESKTOP_ID.desktop"
+# Extract the desktop entry after linuxdeploy and appimagetool have rewritten
+# it. A source-tree entry would miss broken or dropped packaged actions.
+(cd "$WORK" && env -u APPIMAGE_EXTRACT_AND_RUN "$IMAGE" --appimage-extract "$DESKTOP_ID.desktop" >/dev/null)
+DESKTOP_SRC="$WORK/squashfs-root/$DESKTOP_ID.desktop"
 DESKTOP_DIR="$XDG_DATA_HOME/applications"
 DESKTOP_FILE="$DESKTOP_DIR/$DESKTOP_ID.desktop"
 mkdir -p "$DESKTOP_DIR"
 python3 - "$DESKTOP_SRC" "$DESKTOP_FILE" "$IMAGE" <<'PY'
-import sys
+import configparser, sys
 src, dst, image = sys.argv[1:4]
+entry = configparser.ConfigParser(interpolation=None)
+entry.read(src)
+assert entry['Desktop Entry']['Exec'] == entry['Desktop Entry']['TryExec'] == 'AppRun'
+assert {'ShowWindow', 'Quit'} <= set(entry['Desktop Entry']['Actions'].split(';'))
+assert entry['Desktop Action ShowWindow']['Exec'] == 'AppRun'
+assert entry['Desktop Action Quit']['Exec'] == 'AppRun --quit'
 out = []
 for line in open(src):
     if line.startswith('Exec='):
         rest = line[len('Exec='):]
-        assert rest.startswith('SauceFX'), line
-        line = f'Exec="{image}"' + rest[len('SauceFX'):]
+        assert rest.startswith('AppRun'), line
+        line = f'Exec="{image}"' + rest[len('AppRun'):]
     elif line.startswith('TryExec='):
         line = f'TryExec={image}\n'
     out.append(line)
@@ -155,26 +159,20 @@ LAUNCH_METHOD=
 # Preferred: launch through the installed desktop entry via GIO's desktop
 # database lookup. gio launch returns after spawning the app.
 if command -v gio >/dev/null 2>&1; then
-    gio launch "$DESKTOP_FILE" >"$WORK/launch-gio.log" 2>&1 &
-    GIO_PID=$!
+    launch_appimage gio launch "$DESKTOP_FILE" >"$WORK/launch-gio.log" 2>&1
     if WIN_ID=$(wait_for_window 25); then
         LAUNCH_METHOD=gio
     else
-        kill "$GIO_PID" 2>/dev/null || true
-        wait "$GIO_PID" 2>/dev/null || true
         kill_appimage
         sleep 1
     fi
 fi
 # Fallback 1: gtk-launch resolves the desktop ID from XDG_DATA_HOME.
 if [ -z "$LAUNCH_METHOD" ] && command -v gtk-launch >/dev/null 2>&1; then
-    gtk-launch "$DESKTOP_ID" >"$WORK/launch-gtk.log" 2>&1 &
-    GTK_PID=$!
+    launch_appimage gtk-launch "$DESKTOP_ID" >"$WORK/launch-gtk.log" 2>&1
     if WIN_ID=$(wait_for_window 25); then
         LAUNCH_METHOD=gtk-launch
     else
-        kill "$GTK_PID" 2>/dev/null || true
-        wait "$GTK_PID" 2>/dev/null || true
         kill_appimage
         sleep 1
     fi
@@ -193,7 +191,7 @@ for line in open(sys.argv[1]):
 PY
 )
     test "${#EXEC_ARGV[@]}" -gt 0
-    "${EXEC_ARGV[@]}" >"$WORK/launch-exec.log" 2>&1 &
+    launch_appimage "${EXEC_ARGV[@]}" >"$WORK/launch-exec.log" 2>&1
     if WIN_ID=$(wait_for_window 30); then
         LAUNCH_METHOD=exec-parse
     fi
@@ -217,10 +215,9 @@ esac
 # Identify the process behind the window and prove it is the AppImage.
 WIN_PID=$(timeout 5 xdotool getwindowpid "$WIN_ID" 2>/dev/null || true)
 if [ -z "$WIN_PID" ] || [ "$WIN_PID" = 0 ]; then
-    for proc_dir in /proc/[0-9]*; do
-        [ -r "$proc_dir/environ" ] || continue
-        if tr '\0' '\n' <"$proc_dir/environ" 2>/dev/null | grep -Fxq "APPIMAGE=$IMAGE"; then
-            WIN_PID=${proc_dir##*/}
+    for pid in $(ps -o pid= --sid "$LAUNCH_PID"); do
+        if is_test_appimage "/proc/$pid"; then
+            WIN_PID=$pid
             break
         fi
     done
@@ -236,8 +233,42 @@ case "$EXE" in
         exit 1
         ;;
 esac
-tr '\0' '\n' <"/proc/$WIN_PID/environ" | grep -Fxq "APPIMAGE=$IMAGE" || {
-    echo "FAIL: window process does not carry APPIMAGE=$IMAGE" >&2
+is_test_appimage "/proc/$WIN_PID" || {
+    echo "FAIL: window process is outside the test AppImage or runtime" >&2
     exit 1
 }
-echo "PASS: desktop entry launched the AppImage via $LAUNCH_METHOD; window class $DESKTOP_ID mapped by $EXE (pid $WIN_PID)"
+# The next login won't inherit APPIMAGE_EXTRACT_AND_RUN. Verify that the
+# generated command can still start the portable image on a FUSE-less host.
+LOGIN_ENTRY="$XDG_CONFIG_HOME/autostart/saucefx.desktop"
+grep -Fxq "Exec=\"$IMAGE\" --appimage-extract-and-run --autostart" "$LOGIN_ENTRY" || \
+    fail 'login entry did not preserve the AppImage path and extraction mode'
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$LOGIN_ENTRY" || fail 'desktop-file-validate rejected the login entry'
+fi
+
+# Use both actions from the installed entry and ensure they address the
+# original window process across separate runtime extractions.
+desktop_action() {
+    python3 - "$DESKTOP_FILE" "$1" <<'PY'
+import configparser, shlex, subprocess, sys
+entry = configparser.ConfigParser(interpolation=None)
+entry.read(sys.argv[1])
+command = shlex.split(entry['Desktop Action ' + sys.argv[2]]['Exec'])
+subprocess.run(command, check=True, timeout=20)
+PY
+}
+xdotool windowminimize "$WIN_ID"
+for ((i=0; i<100; ++i)); do
+    if ! xdotool search --onlyvisible --class "$DESKTOP_ID" >/dev/null; then break; fi
+    sleep 0.1
+done
+if xdotool search --onlyvisible --class "$DESKTOP_ID" >/dev/null; then fail 'could not minimize the window'; fi
+desktop_action ShowWindow
+[ "$(wait_for_window 10)" = "$WIN_ID" ] || fail 'Show Window did not restore the original window'
+desktop_action Quit
+for ((i=0; i<100; ++i)); do
+    if ! is_test_appimage "/proc/$WIN_PID"; then break; fi
+    sleep 0.1
+done
+if is_test_appimage "/proc/$WIN_PID"; then fail 'Quit left the original instance running'; fi
+echo "PASS: desktop entry launched the AppImage via $LAUNCH_METHOD and restored and quit $EXE (pid $WIN_PID)"

@@ -79,7 +79,8 @@ DSP_FUNC_DEF int DSPS_WIDE_INIT(float *fp_params, float *fp_memory, long l_memsi
 
 	struct dspWideStructType *s = (struct dspWideStructType *)(COMM_MEM_OFFSET);
 
-	s->dsp_sampling_freq = r_samp_freq;
+	if (!(i_init_flag & DSPS_ZERO_MEMORY))
+		s->dsp_sampling_freq = r_samp_freq;
 
 	if( i_init_flag & DSPS_INIT_PARAMS )
 	{

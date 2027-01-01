@@ -20,6 +20,11 @@ finish-args:
   - --socket=pulseaudio
   - --device=dri
   - --filesystem=xdg-run/pipewire-0
+  # Preset import/export: zenity (primary chooser) and the portal fallback
+  # both return plain paths/URIs, then the app opens the file directly, so
+  # Downloads needs read for import and write for export. Keep this grant
+  # only if the chooser stays path-based; a fd-returning portal flow could
+  # drop it.
   - --filesystem=xdg-download
   - --filesystem=xdg-config/autostart:create
   # Verify the installed Flatpak origin/trusted key and reach the official
@@ -71,6 +76,8 @@ modules:
           /app/share/icons/hicolor/512x512/apps/io.github.sauucee.SauceFX.png
       - install -Dm0644 LICENSE /app/share/licenses/io.github.sauucee.SauceFX/LICENSE
       - install -Dm0644 assets/Fonts/OFL.txt /app/share/licenses/io.github.sauucee.SauceFX/Figtree-OFL.txt
+      - install -Dm0644 third-party/accesskit_unix/LICENSE-MIT
+          /app/share/licenses/io.github.sauucee.SauceFX/accesskit_unix-MIT.txt
     sources:
       - type: dir
         path: ../../..

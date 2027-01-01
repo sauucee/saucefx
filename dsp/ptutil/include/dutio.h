@@ -170,8 +170,10 @@ else\
 /* Only need to handle 32 bit float case. */
 #if defined(DSPSOFT_TARGET)
 #if (PT_DSP_BUILD == PT_DSP_DFX)
+/* The stereo flag occupies one 32-bit parameter slot. A Linux long also
+ * reads the adjacent mute control, making a mono buffer look stereo. */
 #define dutilGetInputsAndMeter(in1, in2, status)\
-if( *(volatile long *)(DSP_STEREO_IN_FLAG) )\
+if( *(volatile int *)(DSP_STEREO_IN_FLAG) )\
 {\
   in1 = ((float *)read_in_buf)[data_index];\
   in2 = ((float *)read_in_buf)[data_index + 1];\
@@ -413,7 +415,7 @@ else\
 /* Note that we only need to handle 32 float case. */
 #if defined(DSPSOFT_TARGET) & (PT_DSP_BUILD == PT_DSP_DFX)
 #define dutilPutOutputsAndMeter(r_val1, r_val2, status)\
-if( *(volatile long *)(DSP_STEREO_IN_FLAG) )\
+if( *(volatile int *)(DSP_STEREO_IN_FLAG) )\
 {\
 	 ((float *)read_out_buf)[data_index++] = r_val1;\
 	 ((float *)read_out_buf)[data_index++] = r_val2;\

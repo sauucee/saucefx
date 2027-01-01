@@ -202,7 +202,8 @@ int dfxp_InitDynamicQnts(PT_HANDLE *hp_dfxp)
 	if (cast_handle == NULL)
 		return(OKAY);
 
-	/* Initialize Dynamic qnts */
+	// The output ranges depend on sample rate but their sizes do not.
+	// Refill the existing tables, leaving them owned by the DSP until Quit.
 	if (dfxp_InitDynamicQnts_Aural(hp_dfxp) != OKAY)
 		return(NOT_OKAY);
 	if (dfxp_InitDynamicQnts_Lex(hp_dfxp) != OKAY)
@@ -238,22 +239,6 @@ int dfxp_InitDynamicQnts_Aural(PT_HANDLE *hp_dfxp)
 	omega_min = (realtype)TWO_PI * (realtype) DFXP_AURAL_CONTROL_HERTZ_MIN_VAL * cast_handle->internal_sampling_period;
 	omega_max = (realtype)TWO_PI * (realtype) DFXP_AURAL_CONTROL_HERTZ_MAX_VAL * cast_handle->internal_sampling_period;
 
-	if (cast_handle->midi_to_dsp.aural_filter_gain_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.aural_filter_gain_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-	if (cast_handle->midi_to_dsp.aural_filter_a1_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.aural_filter_a1_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-	if (cast_handle->midi_to_dsp.aural_filter_a0_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.aural_filter_a0_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-
 	if (qnt2ndOrderButterworthInit(&(cast_handle->midi_to_dsp.aural_filter_gain_qnt_hdl),
 												&(cast_handle->midi_to_dsp.aural_filter_a1_qnt_hdl),
 												&(cast_handle->midi_to_dsp.aural_filter_a0_qnt_hdl),
@@ -281,17 +266,12 @@ int dfxp_InitDynamicQnts_Lex(PT_HANDLE *hp_dfxp)
    realtype dsp_motion_rate_max_value;
    realtype dsp_motion_depth_max_value;
 
-   if (cast_handle->midi_to_dsp.screen_lex_main_knob3_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.screen_lex_main_knob3_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-
 	/* Note - this qnt handle is set up like the Lexicon plug-in knob3 screen
 	 * display qnt handle, to allow proper initialization of the
 	 * damping_bandwidth_qnt_hdl qnt handle.
 	 */
-	if (qntIToRInit(&(cast_handle->midi_to_dsp.screen_lex_main_knob3_qnt_hdl), cast_handle->slout1,
+	if (!cast_handle->midi_to_dsp.screen_lex_main_knob3_qnt_hdl &&
+	    qntIToRInit(&(cast_handle->midi_to_dsp.screen_lex_main_knob3_qnt_hdl), cast_handle->slout1,
 					    MIDI_MIN_VALUE, MIDI_MAX_VALUE,
 					    (realtype)LEX_HIGH_FREQ_ROLLOFF_MIN_VAL, 
 					    (realtype)LEX_HIGH_FREQ_ROLLOFF_MAX_VAL,
@@ -300,28 +280,17 @@ int dfxp_InitDynamicQnts_Lex(PT_HANDLE *hp_dfxp)
 					    IS_TRUE, QNT_RESPONSE_EXP) != OKAY)
       return(NOT_OKAY);
 
-	if (cast_handle->midi_to_dsp.damping_bandwidth_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.damping_bandwidth_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-
 	if (qntIToRSimpleLowpassInit(&(cast_handle->midi_to_dsp.damping_bandwidth_qnt_hdl),
 						cast_handle->midi_to_dsp.screen_lex_main_knob3_qnt_hdl, cast_handle->slout1,
 						cast_handle->internal_sampling_period, 1.0e3) != OKAY)
 		return(NOT_OKAY);
 
-   if (cast_handle->midi_to_dsp.screen_lex_main_knob4_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.screen_lex_main_knob4_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-
 	/* Note - this qnt handle is set up like the Lexicon plug-in knob4 screen
 	 * display qnt handle, to allow proper initialization of the
 	 * damping_bandwidth_qnt_hdl qnt handle.
 	 */
-	if (qntIToRInit(&(cast_handle->midi_to_dsp.screen_lex_main_knob4_qnt_hdl), cast_handle->slout1,
+	if (!cast_handle->midi_to_dsp.screen_lex_main_knob4_qnt_hdl &&
+	    qntIToRInit(&(cast_handle->midi_to_dsp.screen_lex_main_knob4_qnt_hdl), cast_handle->slout1,
 					  MIDI_MIN_VALUE, MIDI_MAX_VALUE,
 					  (realtype)LEX_HIGH_FREQ_DECAY_MIN_VAL, 
 					  (realtype)LEX_HIGH_FREQ_DECAY_MAX_VAL,
@@ -329,12 +298,6 @@ int dfxp_InitDynamicQnts_Lex(PT_HANDLE *hp_dfxp)
 					  IS_FALSE, (realtype)0.0,
 					  IS_TRUE, QNT_RESPONSE_EXP) != OKAY)
 		return(NOT_OKAY);
-
-	if (cast_handle->midi_to_dsp.rolloff_bandwidth_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.rolloff_bandwidth_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
 
 	if (qntIToRSimpleLowpassInit(&(cast_handle->midi_to_dsp.rolloff_bandwidth_qnt_hdl),
 						cast_handle->midi_to_dsp.screen_lex_main_knob4_qnt_hdl, cast_handle->slout1,
@@ -350,11 +313,6 @@ int dfxp_InitDynamicQnts_Lex(PT_HANDLE *hp_dfxp)
 		dsp_motion_rate_max_value = (realtype)(DSP_LEX_MOTION_RATE_MAX_VALUE) * tmp_r;
 	}
 
-	if (cast_handle->midi_to_dsp.motion_rate_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.motion_rate_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
 	if (qntIToRInit(&(cast_handle->midi_to_dsp.motion_rate_qnt_hdl), cast_handle->slout1,
 					  MIDI_MIN_VALUE, MIDI_MAX_VALUE,
 					  (realtype)dsp_motion_rate_min_value, 
@@ -366,11 +324,6 @@ int dfxp_InitDynamicQnts_Lex(PT_HANDLE *hp_dfxp)
 
 	dsp_motion_depth_max_value = (realtype)(LEX_MODULATION_DELAY_MAX_MS/1000.0) * cast_handle->internal_sampling_freq;
 
-	if (cast_handle->midi_to_dsp.motion_depth_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.motion_depth_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
 	if (qntIToRInit(&(cast_handle->midi_to_dsp.motion_depth_qnt_hdl), cast_handle->slout1,
 					  MIDI_MIN_VALUE, MIDI_MAX_VALUE,
 					  (realtype)0.0, 
@@ -396,17 +349,12 @@ int dfxp_InitDynamicQnts_Opt(PT_HANDLE *hp_dfxp)
 	if (cast_handle == NULL)
 		return(OKAY);
 
-   if (cast_handle->midi_to_dsp.screen_opt_main_knob3_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.screen_opt_main_knob3_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-   }
-
 	/* Note - this qnt handle is set up like the Optimizer plug-in knob3 screen
 	 * display qnt handle, to allow proper initialization of the
 	 * release_time_beta_qnt_hdl qnt handle.
 	 */
-	if (qntIToRInit(&(cast_handle->midi_to_dsp.screen_opt_main_knob3_qnt_hdl), cast_handle->slout1,
+	if (!cast_handle->midi_to_dsp.screen_opt_main_knob3_qnt_hdl &&
+	    qntIToRInit(&(cast_handle->midi_to_dsp.screen_opt_main_knob3_qnt_hdl), cast_handle->slout1,
 					    MIDI_MIN_VALUE, MIDI_MAX_VALUE,
 					    (realtype)MAXIMIZE_MIN_TIME_CONST, 
 					    (realtype)MAXIMIZE_MAX_TIME_CONST,
@@ -415,11 +363,6 @@ int dfxp_InitDynamicQnts_Opt(PT_HANDLE *hp_dfxp)
 					    IS_TRUE, QNT_RESPONSE_EXP) != OKAY)
       return(NOT_OKAY);
 
-	if (cast_handle->midi_to_dsp.release_time_beta_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.release_time_beta_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
 	/* Uses a qnt handle with desired settings in millisecs to create a qnt handle
 	 * with the corresponding exponential beta values.
 	 */
@@ -459,11 +402,6 @@ int dfxp_InitDynamicQnts_Wid(PT_HANDLE *hp_dfxp)
 	dsp_dispersion_max_value = 
 	   (long)((float)(WID_DISPERSION_MAX_MS * 0.001) * cast_handle->internal_sampling_freq);
 
-	if (cast_handle->midi_to_dsp.dispersion_delay_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.dispersion_delay_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
 	if (qntIToLInit(&(cast_handle->midi_to_dsp.dispersion_delay_qnt_hdl), cast_handle->slout1,
 					  MIDI_MIN_VALUE, MIDI_MAX_VALUE,
 					  dsp_dispersion_min_value, 
@@ -480,22 +418,6 @@ int dfxp_InitDynamicQnts_Wid(PT_HANDLE *hp_dfxp)
 	/* This feeds the highpass filter with the -3db point in normalized radian frequency */
 	omega_min = (realtype)TWO_PI * (realtype) WID_FREQ_THRESHOLD_MIN * cast_handle->internal_sampling_period;
 	omega_max = (realtype)TWO_PI * (realtype) WID_FREQ_THRESHOLD_MAX * cast_handle->internal_sampling_period;
-
-	if (cast_handle->midi_to_dsp.wid_filter_gain_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.wid_filter_gain_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-	if (cast_handle->midi_to_dsp.wid_filter_a1_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.wid_filter_a1_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-	if (cast_handle->midi_to_dsp.wid_filter_a0_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.wid_filter_a0_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
 
 	if (qnt2ndOrderButterworthInit(&(cast_handle->midi_to_dsp.wid_filter_gain_qnt_hdl),
 												&(cast_handle->midi_to_dsp.wid_filter_a1_qnt_hdl),
@@ -519,12 +441,6 @@ int dfxp_InitDynamicQnts_Play(PT_HANDLE *hp_dfxp)
 
 	if (cast_handle == NULL)
 		return(OKAY);
-
-	if (cast_handle->midi_to_dsp.bass_boost_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.bass_boost_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
 
 	/* Bass Boost component of Play dsp function */
 	if (qntIToBoostCutInit(&(cast_handle->midi_to_dsp.bass_boost_qnt_hdl), cast_handle->slout1,
@@ -562,12 +478,6 @@ int dfxp_InitDynamicQnts_Delay(PT_HANDLE *hp_dfxp)
    max_total_dly_secs = (max_total_dly_msecs) / (realtype) 1000.0;
    dsp_delay_max_value = (long)((cast_handle->internal_sampling_freq)*(max_total_dly_secs));
    
-	if (cast_handle->midi_to_dsp.dly_qnt_hdl != NULL)
-	{
-	   if (qntFreeUp(&(cast_handle->midi_to_dsp.dly_qnt_hdl)) != OKAY)
-	      return(NOT_OKAY);
-	}
-
    if (qntRToLInit(&(cast_handle->midi_to_dsp.dly_qnt_hdl), cast_handle->slout1,
 					  0, max_total_dly_msecs,
 					  DSP_DELAY_MIN_VALUE, dsp_delay_max_value,

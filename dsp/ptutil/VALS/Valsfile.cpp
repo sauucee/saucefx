@@ -26,19 +26,26 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <stdlib.h>
 #include <limits.h>
 #include <time.h>
-#include <wctype.h>
+#include <ctype.h>
+#include <errno.h>
+#include <memory>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <locale.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "slout.h"
 #include "File.h"
 #include "mry.h"
 #include "vals.h"
-#include "pstr.h"
+#include "midi.h"
+#include "dfxpDefs.h"
 #include "pt_defs.h"
 #include "U_vals.h"
 #include "GraphicEq.h"
 #include "sos.h"
-
-#define LINE_LENGTH 128
 
 /*
  * Sanity bounds for the counts read from a .fac file. The format has no
@@ -50,66 +57,168 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #define VALS_MAX_NUM_APP_DEPEND_COUNTS 1024
 #define VALS_MAX_FILE_VERSION          100.0
 
-/*
- * Helpers for valsRead(): each consumes one line and requires both the
- * fgetws() and the swscanf() to succeed before the caller uses the value.
- * A truncated file therefore bails to cleanup instead of feeding an
- * uninitialised or stale value into the handle, an allocation size or a
- * loop bound. "%d"/"%g" without the old trailing "\n" parse the same lines
- * identically (the newline is only trailing whitespace).
- */
-/* After the numeric value the line must hold only whitespace and the
- * "value: label" separator. Every numeric line written by valsSave() is
- * "<value>: <label>", so requiring the ':' also rejects trailing junk such
- * as "1x:" and mid-line truncated values such as "11: Integer[0]" cut to
- * "1" that swscanf() would otherwise silently truncate to a value.
- * CRLF lines still pass: the check stops at the ':' before the label. */
-static int valsLineEndsAfterValue(const wchar_t *wcp_buf, int consumed)
-{
-	const wchar_t *p = wcp_buf + consumed;
+namespace {
 
-	while (*p != L'\0' && iswspace(*p))
-		p++;
-	return(*p == L':');
+/* The file uses UTF-8 and a decimal point regardless of the desktop locale.
+ * Only switch the calling thread, never the audio thread or the process. */
+#ifndef _WIN32
+struct PresetLocale {
+	locale_t locale = newlocale(LC_CTYPE_MASK | LC_NUMERIC_MASK, "C.UTF-8", nullptr);
+	locale_t previous = locale ? uselocale(locale) : nullptr;
+	~PresetLocale()
+	{
+		if (previous)
+			uselocale(previous);
+		if (locale)
+			freelocale(locale);
+	}
+};
+#endif
+
+static FILE *openPreset(wchar_t *path, bool writing, CSlout *slout)
+{
+#ifdef _WIN32
+	return fileOpen_Wide(path, writing ? L"w" : L"r", slout);
+#else
+	/* Reject truncated paths, FIFOs and oversized input before parsing. Check
+	 * the actual descriptor so replacing the path cannot race the check. */
+	char file_path[PATH_MAX];
+	if (wcstombs(nullptr, path, 0) >= sizeof(file_path) ||
+	    wcstombs(file_path, path, sizeof(file_path)) >= sizeof(file_path))
+		return nullptr;
+	const int flags = writing ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY;
+	const int fd = open(file_path, flags | O_CLOEXEC | O_NONBLOCK, 0666);
+	if (fd < 0)
+		return nullptr;
+	struct stat info;
+	if (!writing && (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size > 1024 * 1024))
+	{
+		close(fd);
+		return nullptr;
+	}
+	FILE *stream = fdopen(fd, writing ? "w" : "r");
+	if (!stream)
+		close(fd);
+	return stream;
+#endif
 }
 
-static int valsReadIntLine(FILE *stream, wchar_t *wcp_buf, int *ip_val)
-{
-	int consumed = 0;
-	long l_val = 0;
+/* A line is a complete field. Never accept a truncated prefix as the field,
+ * or let a long name spill into the next control. Support both LF and CRLF. */
+class PresetReader {
+	FILE *stream;
+	char line[PT_MAX_GENERIC_STRLEN];
 
-	if (fgetws(wcp_buf, LINE_LENGTH, stream) == NULL)
-		return(NOT_OKAY);
-	/* Scan into long so an overflowing %d cannot silently wrap into
-	 * range; anything outside int rejects. */
-	if (swscanf(wcp_buf, L"%ld%n", &l_val, &consumed) != 1)
-		return(NOT_OKAY);
-	if (l_val < INT_MIN || l_val > INT_MAX)
-		return(NOT_OKAY);
-	if (!valsLineEndsAfterValue(wcp_buf, consumed))
-		return(NOT_OKAY);
-	*ip_val = (int)l_val;
-	return(OKAY);
-}
+	bool readLine()
+	{
+		size_t length = 0;
+		for (;;)
+		{
+			int c = fgetc(stream);
+			if (c == EOF && (length == 0 || ferror(stream)))
+				return false;
+			if (c == '\r')
+			{
+				if (fgetc(stream) != '\n')
+					return false;
+				break;
+			}
+			if (c == '\n' || c == EOF)
+				break;
+			if (c == 0 || length >= sizeof(line) - 1)
+				return false;
+			line[length++] = static_cast<char>(c);
+		}
+		line[length] = '\0';
+		return true;
+	}
 
-static int valsReadRealLine(FILE *stream, wchar_t *wcp_buf, realtype *rp_val)
-{
-	int consumed = 0;
-	realtype r_val = 0;
+	static const char *skipSpace(const char *p)
+	{
+		while (isspace(static_cast<unsigned char>(*p)))
+			++p;
+		return p;
+	}
 
-	if (fgetws(wcp_buf, LINE_LENGTH, stream) == NULL)
-		return(NOT_OKAY);
-	if (swscanf(wcp_buf, L"%g%n", &r_val, &consumed) != 1)
-		return(NOT_OKAY);
-	/* %g accepts nan, inf and overflowing forms like 1e999; none are
-	 * valid presets and non-finite values would poison the DSP state. */
-	if (!isfinite((double)r_val))
-		return(NOT_OKAY);
-	if (!valsLineEndsAfterValue(wcp_buf, consumed))
-		return(NOT_OKAY);
-	*rp_val = r_val;
-	return(OKAY);
-}
+	static bool matches(const char *text, const char *label, int index)
+	{
+		char expected[64];
+		if (index >= 0)
+		{
+			snprintf(expected, sizeof(expected), label, index);
+			label = expected;
+		}
+		text = skipSpace(text);
+		const size_t length = strlen(label);
+		return strncmp(text, label, length) == 0 && *skipSpace(text + length) == '\0';
+	}
+
+	bool field(const char *end, const char *label, int index) const
+	{
+		if (end == line)
+			return false;
+		end = skipSpace(end);
+		return *end == ':' && matches(end + 1, label, index);
+	}
+
+public:
+	explicit PresetReader(FILE *input) : stream(input) {}
+
+	bool header(const char *label, int index = -1)
+	{
+		return readLine() && matches(line, label, index);
+	}
+
+	bool integer(int &value, const char *label, int index = -1)
+	{
+		if (!readLine())
+			return false;
+		char *end;
+		errno = 0;
+		const long parsed = strtol(line, &end, 10);
+		if (errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX || !field(end, label, index))
+			return false;
+		value = static_cast<int>(parsed);
+		return true;
+	}
+
+	bool midi(int &value, const char *label, int index)
+	{
+		return integer(value, label, index) && value >= MIDI_MIN_VALUE && value <= MIDI_MAX_VALUE;
+	}
+
+	bool flag(int &value, const char *label)
+	{
+		return integer(value, label) && (value == IS_FALSE || value == IS_TRUE);
+	}
+
+	bool real(realtype &value, const char *label, int index = -1)
+	{
+		if (!readLine())
+			return false;
+		char *end;
+		value = strtof(line, &end);
+		return isfinite(value) && field(end, label, index);
+	}
+
+	bool text(wchar_t (&value)[PT_MAX_GENERIC_STRLEN])
+	{
+		return readLine() && mbstowcs(value, line, PT_MAX_GENERIC_STRLEN) < PT_MAX_GENERIC_STRLEN;
+	}
+
+	bool finished()
+	{
+		int c;
+		while ((c = fgetc(stream)) != EOF)
+		{
+			if (ungetc(c, stream) == EOF || !readLine() || *skipSpace(line))
+				return false;
+		}
+		return !ferror(stream);
+	}
+};
+
+} // namespace
 
 /*
  * FUNCTION: valsSave()
@@ -123,8 +232,6 @@ int PT_DECLSPEC valsSave(PT_HANDLE *hp_vals, wchar_t *wcp_dir_path, wchar_t *wcp
 	int param_index;
 	int element_index;
 	int index;
-	int i_cp_string_utf8_length;
-	char *cp_string_utf8;
 	wchar_t fullpath_str[PT_MAX_PATH_STRLEN];
 	int i_num_bands;
 	realtype r_center_freq;
@@ -136,7 +243,8 @@ int PT_DECLSPEC valsSave(PT_HANDLE *hp_vals, wchar_t *wcp_dir_path, wchar_t *wcp
 	if (cast_handle == NULL)
 		return(NOT_OKAY);
 
-	if (wcp_dir_path == NULL)
+	if (!wcp_dir_path || !wcp_filename ||
+	    wcslen(wcp_dir_path) + wcslen(wcp_filename) + 2 > PT_MAX_PATH_STRLEN)
 		return(NOT_OKAY);
 
 	/* Construct the fullpath. The Windows build separates with a
@@ -145,95 +253,103 @@ int PT_DECLSPEC valsSave(PT_HANDLE *hp_vals, wchar_t *wcp_dir_path, wchar_t *wcp
 #ifdef _WIN32
 	swprintf(fullpath_str, L"%ls\\%ls", wcp_dir_path, wcp_filename);
 #else
+	PresetLocale locale;
 	swprintf(fullpath_str, L"%ls/%ls", wcp_dir_path, wcp_filename);
 #endif
 
 	/* Open the file for writing */
-	stream = fileOpen_Wide(fullpath_str, L"w", cast_handle->slout_hdl);
+	stream = openPreset(fullpath_str, true, cast_handle->slout_hdl);
 	if (stream == NULL)
 		return(NOT_OKAY);
 
-	fwprintf(stream, L"CLASS1 : Effect Type\n");
+	std::unique_ptr<FILE, int (*)(FILE *)> owner(stream, fclose);
+	bool failed = false;
+	auto writeLine = [&](const wchar_t *format, auto... args) {
+		if (!failed && fwprintf(stream, format, args...) < 0)
+			failed = true;
+	};
 
-	fwprintf(stream, L"%g: Version\n", cast_handle->file_version);
+	writeLine(L"CLASS1 : Effect Type\n");
+
+	writeLine(L"%g: Version\n", cast_handle->file_version);
 
 	/* Write the comment (preset name) with the same wide orientation
 	 * as the rest of the file. Mixing fwprintf() and fprintf() on one
 	 * stream is undefined (glibc drops the narrow write), which used
 	 * to silently omit the preset name on Linux. */
 	if (cast_handle->wcp_comment == NULL)
-		fwprintf(stream, L"\n");
+		writeLine(L"\n");
 	else
-		fwprintf(stream, L"%ls\n", cast_handle->wcp_comment);
+		writeLine(L"%ls\n", cast_handle->wcp_comment);
 
     /* Write the double params flags. (Old presets don't have it) */
     if (cast_handle->file_version > 1.0)
     {
-       fwprintf(stream, L"%d: Double Params Flag\n", cast_handle->double_params);
+       writeLine(L"%d: Double Params Flag\n", cast_handle->double_params);
     }
 
-	fwprintf(stream, L"%d: Total number of elements\n", cast_handle->total_num_elements);
+	writeLine(L"%d: Total number of elements\n", cast_handle->total_num_elements);
 
 	/* Write the main params */
 	for (param_index = 0; param_index < VALS_NUM_MAIN_PARAMS; param_index++)
 	{
-	   fwprintf(stream, L"%d: Main %d\n", cast_handle->main_params[param_index], 
-	                                    param_index); 
+	   writeLine(L"%d: Main %d\n", cast_handle->main_params[param_index],
+	                                    param_index);
 	   if (cast_handle->double_params)
 	   {
-	      fwprintf(stream, L"%d: Main_2 %d\n", cast_handle->main_params_2[param_index], 
-	                                       param_index); 
+	      writeLine(L"%d: Main_2 %d\n", cast_handle->main_params_2[param_index],
+	                                       param_index);
 	   }
 	}
-	
+
 	/* Write the element params */
-	for (element_index = 0; element_index < cast_handle->total_num_elements; 
+	for (element_index = 0; element_index < cast_handle->total_num_elements;
 	     element_index++)
 	{
-	    fwprintf(stream, L"%d: Element Number\n", element_index);
-		
+	    writeLine(L"%d: Element Number\n", element_index);
+
 		for (param_index = 0; param_index < VALS_NUM_ELEMENT_PARAMS; param_index++)
 	    {
-	       fwprintf(stream, L"   %d: Param %d\n", 
+	       writeLine(L"   %d: Param %d\n",
 	               cast_handle->element_params[element_index][param_index], param_index);
-           
+
            if (cast_handle->double_params)
            {
-              fwprintf(stream, L"   %d: Param_2 %d\n", 
-	                  cast_handle->element_params_2[element_index][param_index], 
+              writeLine(L"   %d: Param_2 %d\n",
+	                  cast_handle->element_params_2[element_index][param_index],
 	                  param_index);
            }
 	    }
 	}
-	
+
 	/* Write the application dependent info */
-	fwprintf(stream, L"%d: Number of Application Dependent Integers\n", 
+	writeLine(L"%d: Number of Application Dependent Integers\n",
 	        cast_handle->app_depend.num_ints);
-	fwprintf(stream, L"%d: Number of Application Dependent Reals\n", 
+	writeLine(L"%d: Number of Application Dependent Reals\n",
 	        cast_handle->app_depend.num_reals);
-	fwprintf(stream, L"%d: Number of Application Dependent Strings\n", 
+	writeLine(L"%d: Number of Application Dependent Strings\n",
 	        cast_handle->app_depend.num_strings);
-    
+
     for (index = 0; index < cast_handle->app_depend.num_ints; index++)
     {
-		 fwprintf(stream, L"%d: Integer[%d]\n", 
+		 writeLine(L"%d: Integer[%d]\n",
                cast_handle->app_depend.int_vals[index], index);
     }
 
     for (index = 0; index < cast_handle->app_depend.num_reals; index++)
     {
-       fwprintf(stream, L"%g: Real[%d]\n", 
+       writeLine(L"%g: Real[%d]\n",
                cast_handle->app_depend.real_vals[index], index);
     }
 
     for (index = 0; index < cast_handle->app_depend.num_strings; index++)
     {
-       fwprintf(stream, L"String[%d]:\n", index);
+       writeLine(L"String[%d]:\n", index);
        if (cast_handle->app_depend.wcpp_strings[index] == NULL)
-          fwprintf(stream, L"\n");
+          writeLine(L"\n");
        else
-          fwprintf(stream, L"%ls\n", cast_handle->app_depend.wcpp_strings[index]);
-    }				
+          writeLine(L"%ls\n", cast_handle->app_depend.wcpp_strings[index]);
+    }
 
 	/* Write the Graphic EQ settings */
 	if (cast_handle->hp_graphicEq != NULL)
@@ -241,9 +357,9 @@ int PT_DECLSPEC valsSave(PT_HANDLE *hp_vals, wchar_t *wcp_dir_path, wchar_t *wcp
 		if (GraphicEqGetNumBands(cast_handle->hp_graphicEq, &i_num_bands) != OKAY)
 			return(NOT_OKAY);
 
-		fwprintf(stream, L"%d: Number of EQ Bands\n", i_num_bands);
+		writeLine(L"%d: Number of EQ Bands\n", i_num_bands);
 
-		fwprintf(stream, L"%d: On/Off Flag\n", cast_handle->i_eq_on);
+		writeLine(L"%d: On/Off Flag\n", cast_handle->i_eq_on);
 
 		for (i_band_num = 1; i_band_num <= i_num_bands; i_band_num++)
 		{
@@ -252,14 +368,19 @@ int PT_DECLSPEC valsSave(PT_HANDLE *hp_vals, wchar_t *wcp_dir_path, wchar_t *wcp
 			if (GraphicEqGetBandBoostCut(cast_handle->hp_graphicEq, i_band_num, &r_boost_cut) != OKAY)
 				return(NOT_OKAY);
 
-			fwprintf(stream, L"Band %d\n", i_band_num);
-			fwprintf(stream, L"   %g: CF\n", r_center_freq);
-			fwprintf(stream, L"   %g: Boost/Cut\n", r_boost_cut);
+			writeLine(L"Band %d\n", i_band_num);
+			// Nine significant digits round-trip a float. The default six can
+			// collapse distinct imported centres and lose a band's gain on restore.
+			writeLine(L"   %.9g: CF\n", r_center_freq);
+			writeLine(L"   %.9g: Boost/Cut\n", r_boost_cut);
 		}
 	}
 
-	fclose(stream);
-
+	/* Buffered writes can succeed until the last flush or close. */
+	if (fflush(stream) != 0 || ferror(stream))
+		failed = true;
+	if (fclose(owner.release()) != 0 || failed)
+		return(NOT_OKAY);
 	return(OKAY);
 }
 
@@ -335,343 +456,130 @@ int PT_DECLSPEC valsCalcDateStrings(wchar_t *wcp_filename, wchar_t *wcp_formatte
 	return(OKAY);
 }
 
-/*
- * FUNCTION: valsRead()
- * DESCRIPTION:
- *   Read in and allocate a new vals handle from the past file location.
- */
-int PT_DECLSPEC valsRead(wchar_t *wcp_file_path, int i_trace_mode, CSlout *hp_slout, PT_HANDLE **hpp_vals)
+/* Parse into a private handle. The caller publishes it only once all fields
+ * and the end of the file have been checked. */
+static bool readValues(PresetReader &reader, valsHdlType &vals)
 {
-	FILE *stream = NULL;
-	char cp_str_utf8[PT_MAX_GENERIC_STRLEN];
-	wchar_t wcp_str[PT_MAX_GENERIC_STRLEN];
-	wchar_t* wcp_utf8_comment = NULL;
-	int wcp_utf8_comment_length = 0;
-	struct valsHdlType *cast_handle;
-	int str_length = 0;
-	int param_index;
-	int element_index;
-	int read_num = 0;
-	int num_ints = 0;
-	int num_reals = 0;
-	int num_strings = 0;
-	int index;
-	int i_num_bands = 0;
-	realtype r_center_freq = 0;
-	realtype r_boost_cut = 0;
-	int i_band_num;
-    
-	if (hpp_vals == NULL)
-		return(NOT_OKAY);
+	auto *handle = reinterpret_cast<PT_HANDLE *>(&vals);
+	wchar_t text[PT_MAX_GENERIC_STRLEN];
+	if (!reader.header("CLASS1 : Effect Type") ||
+	    !reader.real(vals.file_version, "Version") ||
+	    vals.file_version < 0 || vals.file_version > VALS_MAX_FILE_VERSION ||
+	    !reader.text(text) || valsSetComment(handle, text) != OKAY)
+		return false;
 
-	/* Never leave the caller's pointer uninitialized on failure */
-	*hpp_vals = NULL;
-	if (wcp_file_path == NULL)
-		return(NOT_OKAY);
+	/* Files up to version 1 contain a single set without a flag. */
+	if (vals.file_version > 1 && !reader.flag(vals.double_params, "Double Params Flag"))
+		return false;
+	vals.param_set = VALS_PARAM_SET_1;
+	if (!reader.integer(vals.total_num_elements, "Total number of elements") ||
+	    vals.total_num_elements < 0 || vals.total_num_elements > VALS_MAX_NUM_ELEMENTS)
+		return false;
 
-	/* Allocate the handle */
-	cast_handle = (struct valsHdlType *)calloc(1,
-									 sizeof(struct valsHdlType));
-	if (cast_handle == NULL)
-		return(NOT_OKAY);
-
-	/* Initialize the handle */
-	cast_handle->slout_hdl = hp_slout;
-	cast_handle->i_trace_mode = i_trace_mode;
-
-	if (cast_handle->i_trace_mode)
+	for (int i = 0; i < VALS_NUM_MAIN_PARAMS; ++i)
 	{
-		swprintf(cast_handle->wcp_msg1, L"valsRead(): Entered, wcp_file_path = %ls", wcp_file_path);
-		(cast_handle->slout_hdl)->Message_Wide(FIRST_LINE, cast_handle->wcp_msg1);
+		if (!reader.midi(vals.main_params[i], "Main %d", i) ||
+		    (vals.double_params && !reader.midi(vals.main_params_2[i], "Main_2 %d", i)))
+			return false;
 	}
-
-	/* Open the file for reading */
-	stream = fileOpen_Wide(wcp_file_path, L"r", hp_slout);
-	if (stream == NULL)
-		goto cleanup;
-
-	/* Get the Effect Type */
-	if (fgetws(wcp_str, LINE_LENGTH, stream) == NULL)
-		goto cleanup;
-
-	/* Get the version number */
-	if (valsReadRealLine(stream, wcp_str, &(cast_handle->file_version)) != OKAY)
-		goto cleanup;
-	/* Reject NaN/Inf or a nonsense version: it selects the format branch. */
-	if (!(cast_handle->file_version >= 0.0) ||
-	    cast_handle->file_version > VALS_MAX_FILE_VERSION)
-		goto cleanup;
-
-	/* Get the Comment. The Comment can be Unicode encoded in UTF-8 so we can support
-	   international Preset names. */
-	if (fgets(cp_str_utf8, LINE_LENGTH, stream) == NULL)
-		goto cleanup;
-	if (pstrCovertUTF8StringToWideCharString_WithAlloc(cp_str_utf8, &wcp_utf8_comment, &wcp_utf8_comment_length) != OKAY)
-		goto cleanup;
-	swprintf(wcp_str, L"%ls", wcp_utf8_comment);
-	free(wcp_utf8_comment);
-	wcp_utf8_comment = NULL;
-
-	str_length = (int)wcslen(wcp_str);
-	if (str_length > 0)
+	for (int element = 0; element < vals.total_num_elements; ++element)
 	{
-		/* Get rid of the \n from the comment */
-		wcp_str[str_length - 1] = L'\0';
-
-		/* Save comment in structure */
-		cast_handle->wcp_comment = (wchar_t *)calloc(1, ((wcslen(wcp_str) + 1)*(sizeof(wchar_t))));
-		if (cast_handle->wcp_comment == NULL)
-			goto cleanup;
-		swprintf(cast_handle->wcp_comment, L"%ls", wcp_str);
-	}
-	else
-		cast_handle->wcp_comment = NULL;
-
-	/* 
-	 * Get the double param flag. 
-	 * Note: If it is an old vals handle, it will not be there.  We
-	 *       will therefore assume false.
-	 */
-	if (cast_handle->file_version > 1.0)
-    {
-	   if (valsReadIntLine(stream, wcp_str, &(cast_handle->double_params)) != OKAY)
-	      goto cleanup;
-	}
-    else
-    {    
-	   cast_handle->double_params = IS_FALSE;
-    }
-       
-    /* Set the param set */
-    cast_handle->param_set = VALS_PARAM_SET_1;   
-       
-	/* Get the total number of possible elements */
-	if (valsReadIntLine(stream, wcp_str, &(cast_handle->total_num_elements)) != OKAY)
-		goto cleanup;
-	/* The element arrays are fixed at VALS_MAX_NUM_ELEMENTS entries. */
-	if (cast_handle->total_num_elements < 0 ||
-	    cast_handle->total_num_elements > VALS_MAX_NUM_ELEMENTS)
-		goto cleanup;
-
-	/* Read the main parameters */
-	for (param_index = 0; param_index < VALS_NUM_MAIN_PARAMS; param_index++)
-	{
-	   if (valsReadIntLine(stream, wcp_str, &(cast_handle->main_params[param_index])) != OKAY)
-	      goto cleanup;
-	   
-	   if (cast_handle->double_params)
-	   {
-	      if (valsReadIntLine(stream, wcp_str, &(cast_handle->main_params_2[param_index])) != OKAY)
-	         goto cleanup;
-	   }
-	}
-	
-	/* Read the element params */
-	for (element_index = 0; element_index < cast_handle->total_num_elements; 
-	     element_index++)
-	{
-		/* Read the element number */
-		if (valsReadIntLine(stream, wcp_str, &read_num) != OKAY)
-			goto cleanup;
-		
-		if (read_num != element_index)
-			goto cleanup;
-
-		for (param_index = 0; param_index < VALS_NUM_ELEMENT_PARAMS; param_index++)
+		int number;
+		if (!reader.integer(number, "Element Number") || number != element)
+			return false;
+		for (int i = 0; i < VALS_NUM_ELEMENT_PARAMS; ++i)
 		{
-			if (valsReadIntLine(stream, wcp_str, &(cast_handle->element_params[element_index][param_index])) != OKAY)
-				goto cleanup;
-	       
-			if (cast_handle->double_params)
-			{
-				if (valsReadIntLine(stream, wcp_str, &(cast_handle->element_params_2[element_index][param_index])) != OKAY)
-					goto cleanup;
-			}
-		}
-	} 
-	
-	/* Read number of application dependent variables */
-	if (valsReadIntLine(stream, wcp_str, &num_ints) != OKAY ||
-	    valsReadIntLine(stream, wcp_str, &num_reals) != OKAY ||
-	    valsReadIntLine(stream, wcp_str, &num_strings) != OKAY)
-		goto cleanup;
-
-	/* Clamp the counts before they size the allocations and the read loops. */
-	if (num_ints < 0 || num_ints > VALS_MAX_NUM_APP_DEPEND_COUNTS ||
-	    num_reals < 0 || num_reals > VALS_MAX_NUM_APP_DEPEND_COUNTS ||
-	    num_strings < 0 || num_strings > VALS_MAX_NUM_APP_DEPEND_COUNTS)
-		goto cleanup;
-    
-	/* Allocate the application dependent variables */
-	if (valsInitAppDependentInfo((PT_HANDLE *)cast_handle, num_ints, num_reals, 
-	                             num_strings) != OKAY)
-	   goto cleanup;
-    
-	/* Read the ints */
-	for (index = 0; index < num_ints; index++)
-	{
-		if (valsReadIntLine(stream, wcp_str, &(cast_handle->app_depend.int_vals[index])) != OKAY)
-			goto cleanup;
-	} 
-    
-	/* Read the reals */
-	for (index = 0; index < num_reals; index++)
-	{
-		if (valsReadRealLine(stream, wcp_str, &(cast_handle->app_depend.real_vals[index])) != OKAY)
-			goto cleanup;
-	} 
-    
-	/* Read the strings */
-	for (index = 0; index < num_strings; index++)
-	{
-		/* Get the string, (Note: We skip the line which says the index) */
-		if (fgetws(wcp_str, LINE_LENGTH, stream) == NULL)
-			goto cleanup;
-		if (fgetws(wcp_str, LINE_LENGTH, stream) == NULL)
-			goto cleanup;
-		str_length = (int)wcslen(wcp_str);
-	   if (str_length > 0)
-	   {
-			/* Get rid of the \n from the string */
-			wcp_str[str_length - 1] = L'\0';
-
-			/* Store the string */          
-	      if (valsSetAppDependentString((PT_HANDLE *)cast_handle, index, 
-	                                    wcp_str) != OKAY)
-				goto cleanup;
-		}
-		else
-	      cast_handle->app_depend.wcpp_strings[index] = NULL;
-	}     
-    
-	/* Read the Graphic EQ settings */
-	if (cast_handle->file_version >= 9)
-	{
-		/* Free up the old graphicEq in handle if it exists */
-		if (cast_handle->hp_graphicEq != NULL)
-		{
-			if (cast_handle->i_trace_mode)
-			{
-				swprintf(cast_handle->wcp_msg1, L"valsRead(): Calling GraphicEqFreeUp()");
-				(cast_handle->slout_hdl)->Message_Wide(FIRST_LINE, cast_handle->wcp_msg1);
-			}
-
-			if (GraphicEqFreeUp(&cast_handle->hp_graphicEq) != OKAY)
-				goto cleanup;
-		}
-
-		/* Read the number of bands */
-		if (valsReadIntLine(stream, wcp_str, &i_num_bands) != OKAY)
-			goto cleanup;
-		/* GraphicEqNew() accepts 1..SOS_MAX_NUM_SOS_SECTIONS; check before
-		 * the band loop and handle allocation rely on it. */
-		if (i_num_bands < 1 || i_num_bands > SOS_MAX_NUM_SOS_SECTIONS)
-			goto cleanup;
-
-		/* Read the eq on/off flag */
-		if (valsReadIntLine(stream, wcp_str, &(cast_handle->i_eq_on)) != OKAY)
-			goto cleanup;
-
-		/* Create the graphicEq handle */
-		if (GraphicEqNew(&cast_handle->hp_graphicEq, i_num_bands, i_trace_mode, hp_slout) != OKAY)
-			goto cleanup;
-
-		/* Read all the bands */
-		for (i_band_num = 1; i_band_num <= i_num_bands; i_band_num++)
-		{
-			/* Skip the band number line */
-			if (fgetws(wcp_str, LINE_LENGTH, stream) == NULL)
-				goto cleanup;
-
-			/* Read the center freq */
-			if (valsReadRealLine(stream, wcp_str, &r_center_freq) != OKAY)
-				goto cleanup;
-
-			/* Read the boost/cut */
-			if (valsReadRealLine(stream, wcp_str, &r_boost_cut) != OKAY)
-				goto cleanup;
-
-			/* Store the band settings */
-			if (GraphicEqSetBandBoostCut(cast_handle->hp_graphicEq, i_band_num, r_boost_cut) != OKAY)
-				goto cleanup;
-			if (GraphicEqSetBandFreq(cast_handle->hp_graphicEq, i_band_num, r_center_freq) != OKAY)
-				goto cleanup;
+			if (!reader.integer(vals.element_params[element][i], "Param %d", i) ||
+			    (vals.double_params && !reader.integer(vals.element_params_2[element][i], "Param_2 %d", i)))
+				return false;
 		}
 	}
 
-	fclose(stream);
-	stream = NULL;
-
-	*hpp_vals = (PT_HANDLE *)cast_handle;
-
-	return(OKAY);
-
-cleanup:
-	if (stream != NULL)
-		fclose(stream);
-	if (wcp_utf8_comment != NULL)
-		free(wcp_utf8_comment);
+	int integers, reals, strings;
+	auto count = [&](int &value, const char *label) {
+		return reader.integer(value, label) && value >= 0 && value <= VALS_MAX_NUM_APP_DEPEND_COUNTS;
+	};
+	if (!count(integers, "Number of Application Dependent Integers") ||
+	    !count(reals, "Number of Application Dependent Reals") ||
+	    !count(strings, "Number of Application Dependent Strings") ||
+	    valsInitAppDependentInfo(handle, integers, reals, strings) != OKAY)
+		return false;
+	for (int i = 0; i < integers; ++i)
+		if (!reader.integer(vals.app_depend.int_vals[i], "Integer[%d]", i))
+			return false;
+	for (int i = 0; i < reals; ++i)
+		if (!reader.real(vals.app_depend.real_vals[i], "Real[%d]", i))
+			return false;
+	for (int i = 0; i < strings; ++i)
 	{
-		PT_HANDLE *hdl_tmp = (PT_HANDLE *)cast_handle;
-		valsFreeUp(&hdl_tmp);
+		if (!reader.header("String[%d]:", i) || !reader.text(text) ||
+		    valsSetAppDependentString(handle, i, text) != OKAY)
+			return false;
 	}
-	*hpp_vals = NULL;
 
-	return(NOT_OKAY);
+	if (vals.file_version >= 9)
+	{
+		int bands;
+		if (!reader.integer(bands, "Number of EQ Bands") || bands < 1 ||
+		    bands > SOS_MAX_NUM_SOS_SECTIONS || !reader.flag(vals.i_eq_on, "On/Off Flag") ||
+		    GraphicEqNew(&vals.hp_graphicEq, bands, vals.i_trace_mode, vals.slout_hdl) != OKAY)
+			return false;
+		for (int i = 1; i <= bands; ++i)
+		{
+			realtype frequency, gain;
+			if (!reader.header("Band %d", i) || !reader.real(frequency, "CF") ||
+			    frequency < GRAPHIC_EQ_MIN_BAND_FREQ || frequency > GRAPHIC_EQ_MAX_BAND_FREQ ||
+			    !reader.real(gain, "Boost/Cut") || gain < DFXP_GRAPHIC_EQ_MIN_BOOST_OR_CUT_DB ||
+			    gain > DFXP_GRAPHIC_EQ_MAX_BOOST_OR_CUT_DB ||
+			    GraphicEqSetBandBoostCut(vals.hp_graphicEq, i, gain) != OKAY ||
+			    GraphicEqSetBandFreq(vals.hp_graphicEq, i, frequency) != OKAY)
+				return false;
+		}
+	}
+	return reader.finished();
 }
 
-/*
- * FUNCTION: valsCheckFileType()
- * DESCRIPTION:
- *   Checks if the passed file is the proper type of effect file.
- */
-int PT_DECLSPEC valsCheckFileType(wchar_t *wcp_file_path, int *ip_proper_type, CSlout *hp_slout)
+int PT_DECLSPEC valsRead(wchar_t *path, int trace, CSlout *slout, PT_HANDLE **result)
 {
-	FILE *stream;
-	wchar_t wcp_line_str[PT_MAX_GENERIC_STRLEN];
-	wchar_t wcp_type_str[PT_MAX_GENERIC_STRLEN];
-	int exists;
-
-	*ip_proper_type = IS_FALSE;
-
-	if (wcp_file_path == NULL)
+	if (!result)
 		return(NOT_OKAY);
-                          
-    /* Make sure the file exists */
-    if (fileExist_Wide(wcp_file_path, &exists) != OKAY)
-       return(NOT_OKAY);
-    if (!exists)
-       return(OKAY);                     
-                          
-	/* Open the file for reading */
-	stream = fileOpen_Wide(wcp_file_path, L"r", hp_slout);
-	if (stream == NULL)
-		return(OKAY);
-
-	/* Get the Effect Type */
-	fgetws(wcp_line_str, LINE_LENGTH, stream);
-
-	if (wcslen(wcp_line_str) <= 0)
+	*result = nullptr;
+	if (!path)
+		return(NOT_OKAY);
+#ifndef _WIN32
+	PresetLocale locale;
+#endif
+	std::unique_ptr<FILE, int (*)(FILE *)> stream(openPreset(path, false, slout), fclose);
+	if (!stream)
+		return(NOT_OKAY);
+	auto *vals = static_cast<valsHdlType *>(calloc(1, sizeof(valsHdlType)));
+	if (!vals)
+		return(NOT_OKAY);
+	vals->slout_hdl = slout;
+	vals->i_trace_mode = trace && slout;
+	PresetReader reader(stream.get());
+	auto *handle = reinterpret_cast<PT_HANDLE *>(vals);
+	if (!readValues(reader, *vals) || fclose(stream.release()) != 0)
 	{
-		fclose(stream);
-		return(OKAY);
+		valsFreeUp(&handle);
+		return(NOT_OKAY);
 	}
+	*result = handle;
+	return(OKAY);
+}
 
-	swscanf(wcp_line_str, L"%ls\n", wcp_type_str);
-
-	if (wcslen(wcp_type_str) <= 0)
-	{
-		fclose(stream);
-		return(OKAY);
-	}
-
-	if (!(wcscmp(wcp_type_str, L"CLASS1")))
-	{
-		*ip_proper_type = IS_TRUE;
-		fclose(stream);
-	}
-
-	fclose(stream);
-
+int PT_DECLSPEC valsCheckFileType(wchar_t *path, int *proper_type, CSlout *slout)
+{
+	if (!proper_type)
+		return(NOT_OKAY);
+	*proper_type = IS_FALSE;
+	if (!path)
+		return(NOT_OKAY);
+#ifndef _WIN32
+	PresetLocale locale;
+#endif
+	std::unique_ptr<FILE, int (*)(FILE *)> stream(openPreset(path, false, slout), fclose);
+	if (stream && PresetReader(stream.get()).header("CLASS1 : Effect Type"))
+		*proper_type = IS_TRUE;
 	return(OKAY);
 }

@@ -4,8 +4,9 @@
 # and its C++ build is what makes CI worthwhile — the local machine cannot
 # spare the RAM for skia-bindings.
 #
-# The host binary is NOT built here: it links the prebuilt DSP archives in
-# src/build/, which are deliberately not in git (protected audio baseline).
+# The host binary needs the DSP archives in src/build/ (not in git), so
+# the test step builds them first with `make -C src rt`, as
+# native-packages.yml does, before running the whole workspace.
 
 name: rust-ui
 
@@ -13,7 +14,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [rust-native-ui]
+    branches: [main, rust-native-ui]
   workflow_dispatch:
 
 jobs:
@@ -31,15 +32,27 @@ jobs:
       - name: Install build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 xvfb imagemagick x11-apps
+          # libpipewire/libpulse dev headers: the host crate links against
+          # them via pkg-config once the workspace test includes it.
+          sudo apt-get install -y ninja-build pkg-config libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-0 xvfb imagemagick x11-apps libpipewire-0.3-dev libpulse-dev
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             .
 
-      - name: Test (core + ui, host needs untracked DSP archives)
-        run: xvfb-run -a cargo test --locked -p saucefx-core -p saucefx-ui -- --test-threads=1
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # saucefx-host links the DSP archives in src/build/ (not in git);
+      # build them from src/ first, as native-packages.yml does.
+      - name: Build DSP archives for the host crate
+        run: make -C src -j2 rt
+
+      - name: Test workspace
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: xvfb-run -a cargo test --locked --workspace -- --test-threads=1
 
       - name: Build release (skia, default)
         run: |
@@ -57,6 +70,12 @@ jobs:
           for scene in settings updates-busy updates-error updates-restart updates-light; do
             target/release/capture "$scene" "updater-scenes/$scene.png"
           done
+          # A missing or uniform-black capture must fail, not upload.
+          for f in updater-scenes/*.png; do
+            [ -s "$f" ] || { echo "missing/empty capture: $f" >&2; exit 1; }
+            mean=$(identify -format '%[fx:mean]' "$f" 2>/dev/null || echo 0)
+            awk -v m="$mean" 'BEGIN { exit !(m > 0.001) }' || { echo "uniform-black capture: $f (mean $mean)" >&2; exit 1; }
+          done
 
       - name: Upload update-state captures
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -71,6 +90,11 @@ jobs:
           mkdir -p boot-scenes
           for scene in boot-waiting boot-failed; do
             target/release/capture "$scene" "boot-scenes/$scene.png"
+          done
+          for f in boot-scenes/*.png; do
+            [ -s "$f" ] || { echo "missing/empty capture: $f" >&2; exit 1; }
+            mean=$(identify -format '%[fx:mean]' "$f" 2>/dev/null || echo 0)
+            awk -v m="$mean" 'BEGIN { exit !(m > 0.001) }' || { echo "uniform-black capture: $f (mean $mean)" >&2; exit 1; }
           done
 
       - name: Upload boot-state captures
@@ -99,6 +123,11 @@ jobs:
               sleep 3
               xwd -root -display :99 -silent | convert xwd:- "eq-scenes/$name.png"
             fi
+            # A still-small or uniform-black frame means the window never
+            # drew; fail the job instead of uploading a blank.
+            [ -s "eq-scenes/$name.png" ] || { echo "missing/empty capture: eq-scenes/$name.png" >&2; exit 1; }
+            mean=$(identify -format '%[fx:mean]' "eq-scenes/$name.png" 2>/dev/null || echo 0)
+            awk -v m="$mean" 'BEGIN { exit !(m > 0.001) }' || { echo "uniform-black capture: eq-scenes/$name.png (mean $mean)" >&2; exit 1; }
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
           }
@@ -111,6 +140,9 @@ jobs:
           # dispatch is deterministic there), so the pointer-following guide
           # line is verified against real pixels in the same gallery.
           target/release/capture eq-hover eq-scenes/eq-hover.png
+          [ -s eq-scenes/eq-hover.png ] || { echo "missing/empty capture: eq-scenes/eq-hover.png" >&2; exit 1; }
+          mean=$(identify -format '%[fx:mean]' eq-scenes/eq-hover.png 2>/dev/null || echo 0)
+          awk -v m="$mean" 'BEGIN { exit !(m > 0.001) }' || { echo "uniform-black capture: eq-scenes/eq-hover.png (mean $mean)" >&2; exit 1; }
 
       - name: Upload EQ Skia captures
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -172,6 +204,11 @@ jobs:
               sleep 3
               xwd -root -display :99 -silent | convert xwd:- "gallery/$name.png" || true
             fi
+            # After the retry, a missing or uniform-black frame must fail
+            # the job instead of uploading a blank gallery entry.
+            [ -s "gallery/$name.png" ] || { echo "missing/empty capture: gallery/$name.png" >&2; exit 1; }
+            mean=$(identify -format '%[fx:mean]' "gallery/$name.png" 2>/dev/null || echo 0)
+            awk -v m="$mean" 'BEGIN { exit !(m > 0.001) }' || { echo "uniform-black capture: gallery/$name.png (mean $mean)" >&2; exit 1; }
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
           }

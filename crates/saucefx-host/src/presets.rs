@@ -32,263 +32,258 @@ pub fn library_dir(root: Option<&Path>, exe: Option<&Path>) -> PathBuf {
         .join("Factsoft")
 }
 
-/// One scanned .fac file with the directory kind it came from.
-/// Reads one `<int>: <label>` line at `lines[index]`, advancing the index.
-fn labeled_int(lines: &[&str], index: &mut usize, label: &str) -> Result<usize, &'static str> {
-    let line = *lines.get(*index).ok_or("preset ends early")?;
-    let Some((value, seen)) = line.rsplit_once(':') else {
-        return Err("expected a '<value>: <label>' line");
-    };
-    if seen.trim() != label {
+/// Read a complete value and its expected field label. The native reader
+/// stores integers as signed 32-bit values and reals as single precision.
+fn labeled_value<T: std::str::FromStr>(
+    lines: &mut std::str::Lines<'_>,
+    label: &str,
+) -> Result<T, &'static str> {
+    let line = lines.next().ok_or("preset ends early")?;
+    let (value, seen) = line.split_once(':').ok_or("missing preset field label")?;
+    if seen.trim_ascii() != label {
         return Err("unexpected line in the preset structure");
     }
-    let parsed = value
-        .trim()
-        .parse::<usize>()
-        .map_err(|_| "expected an integer value")?;
-    *index += 1;
-    Ok(parsed)
-}
-
-/// Reads one `<int>: <expected label>` line.
-fn indexed_int(lines: &[&str], index: &mut usize, expected: &str) -> Result<(), &'static str> {
-    let line = *lines.get(*index).ok_or("preset ends early")?;
-    let Some((value, seen)) = line.rsplit_once(':') else {
-        return Err("expected a '<value>: <label>' line");
-    };
-    if seen.trim() != expected {
-        return Err("preset value lines are shifted or out of order");
-    }
     value
-        .trim()
-        .parse::<usize>()
-        .map_err(|_| "expected an integer value")?;
-    *index += 1;
-    Ok(())
+        .trim_ascii()
+        .parse()
+        .map_err(|_| "invalid preset value")
 }
 
-/// Structural validation for a `.fac` preset (the CLASS1 text format the
-/// engine writes and reads). The legacy engine parser accepts structurally
-/// malformed files — a band block with extra or missing lines shifts every
-/// later line and produced a wild +21 dB gain in diagnosis — so the Rust
-/// side rejects them before handing the file to the engine.
-pub fn validate_fac_structure(text: &str) -> Result<(), &'static str> {
-    let lines: Vec<&str> = text.lines().map(str::trim_start).collect();
-    let mut index = 0;
+fn bounded_int(
+    lines: &mut std::str::Lines<'_>,
+    label: &str,
+    range: std::ops::RangeInclusive<i32>,
+) -> Result<i32, &'static str> {
+    let value = labeled_value(lines, label)?;
+    if !range.contains(&value) {
+        return Err("preset integer is out of range");
+    }
+    Ok(value)
+}
 
-    if *lines.first().ok_or("preset is empty")? != "CLASS1 : Effect Type" {
+/// Keep limits in sync with Valsfile.cpp and DfxDspPreset.cpp. Validate
+/// before offering or importing a preset, including every field the engine
+/// needs to decode a complete effect and EQ snapshot.
+pub fn validate_fac_structure(text: &str) -> Result<(), &'static str> {
+    if text
+        .lines()
+        .any(|line| line.len() >= 512 || line.contains(['\0', '\r']))
+    {
+        return Err("preset line is too long or contains an invalid character");
+    }
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_ascii) != Some("CLASS1 : Effect Type") {
         return Err("the CLASS1 header line is missing");
     }
-    index += 1;
-    labeled_int(&lines, &mut index, "Version")?;
-    // The display name is free text: any single line.
-    if lines.get(index).is_none() {
-        return Err("preset name line is missing");
+    let version = labeled_value::<f32>(&mut lines, "Version")?;
+    if !(9.0..=100.0).contains(&version) {
+        return Err("unsupported preset version");
     }
-    index += 1;
-    labeled_int(&lines, &mut index, "Double Params Flag")?;
-
-    let elements = labeled_int(&lines, &mut index, "Total number of elements")?;
-    if elements > 8 {
-        // VALS_MAX_NUM_ELEMENTS (dsp/ptutil/include/vals.h): the engine fills
-        // a fixed [8][7] array from the file and does not clamp the claimed
-        // count, so a larger one would write past the allocation.
-        return Err("the element count exceeds the eight the format defines");
-    }
-    // The six Main parameter lines sit between the element count and the
-    // first element block (writer layout verified across the corpus).
+    lines.next().ok_or("preset name line is missing")?;
+    let double = bounded_int(&mut lines, "Double Params Flag", 0..=1)? == 1;
+    let elements = bounded_int(&mut lines, "Total number of elements", 0..=8)?;
     for main in 0..6 {
-        indexed_int(&lines, &mut index, &format!("Main {main}"))?;
+        bounded_int(&mut lines, &format!("Main {main}"), 0..=127)?;
+        if double {
+            bounded_int(&mut lines, &format!("Main_2 {main}"), 0..=127)?;
+        }
     }
     for element in 0..elements {
-        let number = labeled_int(&lines, &mut index, "Element Number")?;
-        if number != element {
-            return Err("element numbering is out of order");
-        }
+        bounded_int(&mut lines, "Element Number", element..=element)?;
         for param in 0..7 {
-            indexed_int(&lines, &mut index, &format!("Param {param}"))?;
+            labeled_value::<i32>(&mut lines, &format!("Param {param}"))?;
+            if double {
+                labeled_value::<i32>(&mut lines, &format!("Param_2 {param}"))?;
+            }
         }
     }
 
-    // The writer emits all three count lines consecutively, then the Integer
-    // value lines, then Real values, then String values.
-    let integers = labeled_int(
-        &lines,
-        &mut index,
+    // The first six integers store five effect switches and headphone mode.
+    let integers = bounded_int(
+        &mut lines,
         "Number of Application Dependent Integers",
+        6..=1024,
     )?;
-    let reals = labeled_int(&lines, &mut index, "Number of Application Dependent Reals")?;
-    let strings = labeled_int(
-        &lines,
-        &mut index,
+    let reals = bounded_int(
+        &mut lines,
+        "Number of Application Dependent Reals",
+        0..=1024,
+    )?;
+    let strings = bounded_int(
+        &mut lines,
         "Number of Application Dependent Strings",
+        0..=1024,
     )?;
     for integer in 0..integers {
-        // The writer brackets the Integer label ("Integer[0]") while Main and
-        // Param labels are plain ("Main 0", "Param 0").
-        indexed_int(&lines, &mut index, &format!("Integer[{integer}]"))?;
+        let value = labeled_value::<i32>(&mut lines, &format!("Integer[{integer}]"))?;
+        if integer < 6 && !matches!(value, 0 | 1) {
+            return Err("invalid preset switch");
+        }
     }
-    // No nonzero Reals/Strings section exists in the corpus, so their value
-    // lines are consumed as opaque: only the count is enforced.
-    index = index
-        .checked_add(reals)
-        .and_then(|n| n.checked_add(strings))
-        .filter(|n| *n < lines.len())
-        .ok_or("preset sections exceed the file length")?;
+    for real in 0..reals {
+        if !labeled_value::<f32>(&mut lines, &format!("Real[{real}]"))?.is_finite() {
+            return Err("invalid application real value");
+        }
+    }
+    for string in 0..strings {
+        if lines.next().ok_or("missing string header")?.trim_ascii() != format!("String[{string}]:")
+        {
+            return Err("unexpected string header");
+        }
+        lines.next().ok_or("missing string value")?;
+    }
 
-    let bands = labeled_int(&lines, &mut index, "Number of EQ Bands")?;
-    if lines
-        .get(index)
-        .is_some_and(|line| line.ends_with(": On/Off Flag"))
-    {
-        index += 1;
-    }
+    let bands = bounded_int(&mut lines, "Number of EQ Bands", 1..=32)?;
+    bounded_int(&mut lines, "On/Off Flag", 0..=1)?;
     for band in 1..=bands {
-        let header = *lines.get(index).ok_or("band section ends early")?;
-        if header != format!("Band {band}") {
+        if lines.next().ok_or("missing band header")?.trim_ascii() != format!("Band {band}") {
             return Err("band blocks do not match the declared count");
         }
-        let cf = lines.get(index + 1).ok_or("band block ends early")?;
-        let Some((cf_value, cf_label)) = cf.rsplit_once(':') else {
-            return Err("band block is missing a CF line");
-        };
-        if cf_label.trim() != "CF"
-            || !cf_value
-                .trim()
-                .parse::<f32>()
-                .is_ok_and(|f| f.is_finite() && f > 0.0)
-        {
-            return Err("band block is missing a numeric CF line");
+        let cf = labeled_value::<f32>(&mut lines, "CF")?;
+        let gain = labeled_value::<f32>(&mut lines, "Boost/Cut")?;
+        if !(10.0..=21000.0).contains(&cf) || !(-12.0..=12.0).contains(&gain) {
+            return Err("EQ band value is out of range");
         }
-        let gain = lines.get(index + 2).ok_or("band block ends early")?;
-        let Some((gain_value, gain_label)) = gain.rsplit_once(':') else {
-            return Err("band block is missing a Boost/Cut line");
-        };
-        if gain_label.trim() != "Boost/Cut"
-            || !gain_value
-                .trim()
-                .parse::<f32>()
-                .is_ok_and(|g| (-12.0..=12.0).contains(&g))
-        {
-            return Err("band block is missing a Boost/Cut value");
-        }
-        index += 3;
     }
-    // Nothing but blank lines may follow the last band block.
-    if lines[index..].iter().any(|line| !line.trim().is_empty()) {
+    if lines.any(|line| !line.trim_ascii().is_empty()) {
         return Err("unexpected lines at the end of the preset");
     }
     Ok(())
 }
 
-pub fn validated_display_name(path: &Path) -> Option<String> {
-    let text = read_preset(path)?;
-    validate_fac_structure(&text).ok()?;
-    Some(text.lines().nth(2)?.trim().to_owned())
-}
-
-fn read_preset(path: &Path) -> Option<String> {
+/// Keep the validated bytes so import and export can publish that same snapshot.
+pub fn read_validated_preset(path: &Path) -> Option<String> {
     use std::io::Read;
     const MAX: u64 = 1024 * 1024;
     let mut text = String::new();
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        // Refuse a symlink at the final path component: a link planted in a
+        // scanned or imported directory must not be followed to a
+        // valid-looking .fac elsewhere and copied under the link's name.
+        // O_NOFOLLOW makes the open fail (ELOOP) instead of chasing it.
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
         .ok()?;
+    // Check the opened handle, not a second lookup of the path.
     if !file.metadata().ok()?.is_file() {
         return None;
     }
     file.take(MAX + 1).read_to_string(&mut text).ok()?;
-    (text.len() as u64 <= MAX).then_some(text)
+    (text.len() as u64 <= MAX && validate_fac_structure(&text).is_ok()).then_some(text)
 }
 
-pub struct ScannedPreset {
-    pub path: PathBuf,
-    pub factory: bool,
+/// The preset name is the third line. Use the bytes we already validated
+/// for both the menu and import so neither requires a second DSP parse.
+fn display_name(path: &Path, text: &str) -> String {
+    let name = text.lines().nth(2).unwrap_or_default().trim();
+    if name.is_empty() {
+        path.file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        name.to_owned()
+    }
 }
 
-/// Scan one directory for .fac files sorted by file name (case-insensitive),
-/// like `findPresetsIn` in Main.cpp.
-fn scan_dir(dir: &Path, factory: bool) -> Vec<ScannedPreset> {
+fn fixture(path: &Path, factory: bool) -> Option<PresetFixture> {
+    if !path.extension()?.eq_ignore_ascii_case("fac") || !path.is_file() {
+        return None;
+    }
+    // A lossy UTF-8 conversion can select another file. A line break would
+    // prevent saving every later mixer edit in the line-based session file.
+    let Some(identity) = path.to_str().filter(|s| !s.contains(['\r', '\n', '\0'])) else {
+        eprintln!("saucefx: cannot restore preset path {path:?}. Rename the file or import it.");
+        return None;
+    };
+    let text = read_validated_preset(path)?;
+    // The engine loads the actual effect and EQ values on selection.
+    Some(PresetFixture {
+        label: display_name(path, &text),
+        factory,
+        effects: [0.0; EFFECT_COUNT],
+        eq: [0.0; BAND_COUNT],
+        path: identity.to_owned(),
+    })
+}
+
+fn scan_dir(dir: &Path, factory: bool) -> Vec<PresetFixture> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("fac"))
-            // A structurally invalid file is never offered: the legacy engine
-            // parser would misread it (wild gains demonstrated in diagnosis).
-            && read_preset(&path)
-                .is_some_and(|text| validate_fac_structure(&text).is_ok())
-        {
-            out.push(ScannedPreset { path, factory });
-        }
-    }
-    out.sort_by_key(|preset| {
-        preset
-            .path
+    out.extend(
+        entries
+            .flatten()
+            .filter_map(|entry| fixture(&entry.path(), factory)),
+    );
+    out.sort_by_cached_key(|preset| {
+        Path::new(&preset.path)
             .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
             .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
     });
     out
 }
 
 /// Factory library first, then the user's imported presets.
-pub fn scan(factory_dir: &Path, user_dir: &Path) -> Vec<ScannedPreset> {
+pub fn scan(factory_dir: &Path, user_dir: &Path) -> Vec<PresetFixture> {
     let mut out = scan_dir(factory_dir, true);
     out.extend(scan_dir(user_dir, false));
     out
 }
 
-/// Build menu fixtures from the scanned files. Display names come from the
-/// engine (`fxpw_preset_name`, falling back to the file stem); values stay
-/// zeroed because a selection loads the .fac through the engine.
-pub fn fixtures(engine: &super::fxpw::FxpwEngine, scanned: &[ScannedPreset]) -> Vec<PresetFixture> {
-    scanned
-        .iter()
-        .map(|preset| {
-            let stem = preset
-                .path
-                .file_stem()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let label = engine.preset_display_name(&preset.path).unwrap_or(stem);
-            PresetFixture {
-                label,
-                factory: preset.factory,
-                effects: [0.0; EFFECT_COUNT],
-                eq: [0.0; BAND_COUNT],
-                path: preset.path.to_string_lossy().into_owned(),
-            }
-        })
-        .collect()
+/// Keep factory relocation and the selected preset's reset baseline working
+/// without loading every imported preset for a background-only login.
+pub fn scan_for_login(
+    factory_dir: &Path,
+    user_dir: &Path,
+    selected: Option<&Path>,
+) -> Vec<PresetFixture> {
+    let mut out = scan_dir(factory_dir, true);
+    if out.is_empty() {
+        return scan_dir(user_dir, false);
+    }
+    if let Some(path) = selected
+        && path.parent() == Some(user_dir)
+        && let Some(row) = fixture(path, false)
+    {
+        out.push(row);
+    }
+    out
 }
 
-/// Sanitize a raw Save-dialog name into a safe .fac display name, mirroring
-/// `sanitizedPresetName` in Main.cpp: trim, replace filename-unsafe
-/// punctuation with `_`, control characters with spaces, cap at 80 chars,
-/// and reject `.` / `..`. Empty means "invalid".
+/// Fit the dialog's 80-character limit and the Linux filename limit,
+/// reserving space for the entire suffix and the extension before trimming.
+fn name_with_suffix(base: &str, suffix: &str) -> String {
+    let bytes = 255 - ".fac".len() - suffix.len();
+    let mut name = String::new();
+    for ch in base.chars().take(80 - suffix.chars().count()) {
+        if name.len() + ch.len_utf8() > bytes {
+            break;
+        }
+        name.push(ch);
+    }
+    name.truncate(name.trim_end().len());
+    name.push_str(suffix);
+    name
+}
+
+/// Sanitize Save, Import and Export filenames. An empty result means invalid.
 pub fn sanitized_preset_name(raw: &str) -> String {
-    let mut name = raw.trim().to_string();
-    if name.is_empty() {
-        return String::new();
-    }
-    for ch in ['/', '\\', ':', '*', '?', '"', '<', '>', '|'] {
-        name = name.replace(ch, "_");
-    }
-    name = name.replace(['\t', '\r', '\n'], " ");
-    name = name
+    let clean: String = raw
+        .trim()
         .chars()
-        .map(|c| if (c as u32) < 32 { ' ' } else { c })
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
         .collect();
-    name = name.chars().take(80).collect::<String>().trim().to_string();
+    let name = name_with_suffix(clean.trim(), "");
     if name == "." || name == ".." {
         return String::new();
     }
@@ -301,16 +296,20 @@ pub fn sanitized_preset_name(raw: &str) -> String {
 /// `" (2)"`…" (999)"` suffixes and a hex timestamp as the last resort.
 pub fn unique_custom_preset_name(base: &str, user_dir: &Path, display_labels: &[String]) -> String {
     let is_taken = |name: &str| -> bool {
-        user_dir.join(format!("{name}.fac")).is_file()
+        let lower = name.to_lowercase();
+        user_dir
+            .join(format!("{name}.fac"))
+            .symlink_metadata()
+            .is_ok()
             || display_labels
                 .iter()
-                .any(|label| label.eq_ignore_ascii_case(name))
+                .any(|label| label.trim().to_lowercase() == lower)
     };
     if !is_taken(base) {
         return base.to_string();
     }
     for n in 2..1000 {
-        let candidate = format!("{base} ({n})");
+        let candidate = name_with_suffix(base, &format!(" ({n})"));
         if !is_taken(&candidate) {
             return candidate;
         }
@@ -319,13 +318,8 @@ pub fn unique_custom_preset_name(base: &str, user_dir: &Path, display_labels: &[
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0);
-    format!("{base} {stamp:x}")
+    name_with_suffix(base, &format!(" {stamp:x}"))
 }
-
-/// One file's display name as the engine reports it: `Some(trimmed name)`
-/// when the engine read succeeded (empty string = fall back to the stem),
-/// `None` when the file could not be read at all ("not readable").
-pub type ResolvedPresetEntry = (PathBuf, Option<String>);
 
 pub struct ImportOutcome {
     pub imported: usize,
@@ -338,7 +332,7 @@ pub struct ImportOutcome {
 /// files into the user preset directory, skipping case-insensitive display
 /// duplicates and unreadable files.
 pub fn import_preset_files(
-    entries: &[ResolvedPresetEntry],
+    entries: &[PathBuf],
     user_dir: &Path,
     existing_labels: &[String],
 ) -> ImportOutcome {
@@ -356,31 +350,19 @@ pub fn import_preset_files(
         outcome.failed = entries.len();
         return outcome;
     }
-    for (source, display) in entries {
-        let Some(raw) = display else {
+    for source in entries {
+        // Derive the label, check duplicates and stage the copy from a single
+        // read, even when the source is replaced during an import.
+        let Some(text) = read_validated_preset(source) else {
             outcome.failed += 1;
             continue;
         };
-        let mut name = raw.trim().to_string();
-        if name.is_empty() {
-            name = source
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
-        }
+        let name = display_name(source, &text);
         if existing.contains(&name.to_lowercase()) {
             outcome.skipped += 1;
             continue;
         }
-        // A structurally malformed file must not enter the library: the
-        // legacy engine parser would misread it, so it counts as not readable
-        // like an engine-unresolvable file.
-        let Some(text) = read_preset(source).filter(|text| validate_fac_structure(text).is_ok())
-        else {
-            outcome.failed += 1;
-            continue;
-        };
-        let mut safe_name = sanitize_filename(&name);
+        let mut safe_name = sanitized_preset_name(&name);
         if safe_name.is_empty() {
             safe_name = "Preset".to_string();
         }
@@ -392,12 +374,22 @@ pub fn import_preset_files(
             use std::io::Write;
             let mut staged = tempfile::NamedTempFile::new_in(user_dir)?;
             staged.write_all(text.as_bytes())?;
+            staged.as_file().sync_all()?;
             loop {
                 match staged.persist_noclobber(&target) {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        // The file is already persisted by the rename; fsync
+                        // the directory for durability, matching
+                        // saved_state.rs's pattern, but a directory-fsync
+                        // failure must not report a successful import as a
+                        // failure.
+                        let _ = crate::saved_state::fsync_parent_dir(&target);
+                        return Ok(());
+                    }
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         staged = error.file;
-                        target = user_dir.join(format!("{safe_name} {n}.fac"));
+                        let next = name_with_suffix(&safe_name, &format!(" {n}"));
+                        target = user_dir.join(format!("{next}.fac"));
                         n += 1;
                     }
                     Err(error) => return Err(error.error),
@@ -413,19 +405,6 @@ pub fn import_preset_files(
         outcome.imported += 1;
     }
     outcome
-}
-
-/// The filename-safe transformation shared with the Save dialog
-/// (`replaceCharacters("/\\:*?\"<>|", "_________")` in Main.cpp).
-fn sanitize_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for ch in name.chars() {
-        match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push('_'),
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// The composite import toast, mirroring `importPresets`' message assembly
@@ -474,8 +453,8 @@ pub fn import_outcome_message(outcome: &ImportOutcome) -> String {
 /// (`chooseExportPreset` in Main.cpp): the selected preset's display name
 /// in the home directory, "SauceFX" when the label is empty.
 pub fn export_suggested_file(label: &str, home: &Path) -> PathBuf {
-    let name = label.trim();
-    let name = if name.is_empty() { "SauceFX" } else { name };
+    let name = sanitized_preset_name(label);
+    let name = if name.is_empty() { "SauceFX" } else { &name };
     home.join(format!("{name}.fac"))
 }
 
@@ -546,8 +525,231 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_only_offers_paths_that_can_restore_the_same_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path();
+        let filename = user.join("Night\nMix.fac");
+        for path in [
+            filename.clone(),
+            user.join("Night\rMix.fac"),
+            user.join(std::ffi::OsStr::from_bytes(b"Evening\xff.fac")),
+        ] {
+            std::fs::write(path, valid_fac().replace("Default", "Night Mix")).unwrap();
+        }
+        assert!(scan_dir(user, false).is_empty());
+        // Import can still read these files into a usable library path.
+        let imported = import_preset_files(&[filename], user, &[]);
+        assert_eq!(imported.imported, 1);
+        let catalog = scan_dir(user, false);
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(Path::new(&catalog[0].path), user.join("Night Mix.fac"));
+    }
+
+    #[test]
     fn a_well_formed_preset_passes_structure_validation() {
         assert_eq!(validate_fac_structure(&valid_fac()), Ok(()));
+    }
+
+    #[test]
+    fn reject_controls_the_engine_cannot_apply() {
+        for (old, new) in [
+            ("0: Main 3", "128: Main 3"),
+            ("1: On/Off Flag\n", ""),
+            ("1: On/Off Flag", "2: On/Off Flag"),
+            ("1: On/Off Flag", "NaN: On/Off Flag"),
+            ("1: Integer[0]", "2: Integer[0]"),
+            ("0: Double Params Flag", "1: Double Params Flag"),
+            ("9: Version", "101: Version"),
+            ("0: Param 3", "4294967296: Param 3"),
+            ("Default", "Bad\0name"),
+        ] {
+            assert!(
+                validate_fac_structure(&valid_fac().replace(old, new)).is_err(),
+                "{old:?} => {new:?}"
+            );
+        }
+        let short = valid_fac()
+            .replace(
+                "7: Number of Application Dependent Integers",
+                "5: Number of Application Dependent Integers",
+            )
+            .replace("0: Integer[5]\n2: Integer[6]\n", "");
+        assert!(validate_fac_structure(&short).is_err());
+        for flag in [0, 1] {
+            let data = valid_fac()
+                .replace("1: On/Off Flag", &format!("{flag}: On/Off Flag"))
+                .replace("0: Main 3", "127: Main 3");
+            // The boundary values must actually be present: a drifted
+            // replace target would leave `data` equal to the unmodified
+            // fixture and pass without exercising either boundary.
+            assert!(
+                data.contains(&format!("{flag}: On/Off Flag")),
+                "On/Off Flag boundary value {flag} is in the preset"
+            );
+            assert!(
+                data.contains("127: Main 3"),
+                "the maximum Main 3 value is in the preset"
+            );
+            assert_eq!(validate_fac_structure(&data), Ok(()));
+        }
+    }
+
+    #[test]
+    fn unicode_filenames_fit_with_extensions_and_duplicate_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        for raw in ["🎧".repeat(80), "音".repeat(80), "a".repeat(80)] {
+            let base = sanitized_preset_name(&raw);
+            assert!(raw.starts_with(&base) && !base.is_empty());
+            assert!(base.len() + ".fac".len() <= 255);
+            let next = unique_custom_preset_name(&base, dir.path(), std::slice::from_ref(&base));
+            assert!(next.ends_with(" (2)"));
+            assert!(next.chars().count() <= 80 && next.len() + ".fac".len() <= 255);
+            assert_eq!(sanitized_preset_name(&next), next);
+        }
+    }
+
+    #[test]
+    fn optional_sections_and_long_names_follow_native_line_limits() {
+        let preset = valid_fac()
+            .replace("Default", &"音".repeat(170))
+            .replace(
+                "0: Number of Application Dependent Reals",
+                "1: Number of Application Dependent Reals",
+            )
+            .replace(
+                "0: Number of Application Dependent Strings",
+                "1: Number of Application Dependent Strings",
+            )
+            .replace(
+                "10: Number of EQ Bands",
+                "5e-01: Real[0]\nString[0]:\nhello\n10: Number of EQ Bands",
+            )
+            .replace('\n', "\r\n");
+        assert_eq!(validate_fac_structure(&preset), Ok(()));
+        for invalid in [
+            preset.replace("hello", &"x".repeat(512)),
+            preset.replace("hello", "a\rb"),
+            preset.replace("String[0]:", "String[1]:"),
+            preset.replace("5e-01", "NaN"),
+            preset.replace("55: CF", "99999: CF"),
+            preset.replace("10: Number of EQ Bands", "33: Number of EQ Bands"),
+        ] {
+            assert!(validate_fac_structure(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn concurrent_imports_publish_only_complete_files_and_keep_existing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user");
+        std::fs::create_dir(&user).unwrap();
+        let raw = "🎧".repeat(80);
+        let base = sanitized_preset_name(&raw);
+        let taken = user.join(format!("{base}.fac"));
+        let missing = dir.path().join("missing.fac");
+        std::os::unix::fs::symlink(&missing, &taken).unwrap();
+        assert!(unique_custom_preset_name(&base, &user, &[]).ends_with(" (2)"));
+        let source = dir.path().join("source.fac");
+        let expected = valid_fac().replace("Default", &raw);
+        std::fs::write(&source, &expected).unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        let mut published = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let result = import_preset_files(std::slice::from_ref(&source), &user, &[]);
+                        assert_eq!((result.imported, result.failed), (1, 0));
+                        result.last.unwrap()
+                    })
+                })
+                .collect();
+            runs.into_iter()
+                .map(|run| run.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        published.sort();
+        published.dedup();
+        assert_eq!(published.len(), 4);
+        for file in published {
+            assert_eq!(read_validated_preset(&file).unwrap(), expected);
+        }
+        assert!(taken.is_symlink() && !missing.exists());
+        assert_eq!(std::fs::read_dir(&user).unwrap().count(), 5);
+    }
+
+    /// Regression lock for the O_NOFOLLOW + fstat guard in
+    /// `read_validated_preset`. A symlink planted in a scanned or imported
+    /// directory points at a valid `.fac` elsewhere; the final-component
+    /// O_NOFOLLOW must make the open fail (ELOOP) so the outside file is
+    /// never read, offered, or copied under the link's name. Without the
+    /// guard the open would chase the link and the assertions below would
+    /// see the outside contents, so this test fails on the unguarded code.
+    ///
+    /// Residual risk (deliberately NOT fixed here): O_NOFOLLOW only covers
+    /// the final path component. A symlinked intermediate directory in the
+    /// path (e.g. a user preset dir that is itself a link) is still followed
+    /// by the kernel during resolution.
+    #[test]
+    fn a_symlink_pointing_outside_is_never_read_or_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&user).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        // A valid preset with a distinctive name that lives OUTSIDE the user
+        // directory. The link below points at it.
+        let real = outside.join("Real.fac");
+        let secret = valid_fac().replace("Default", "SecretOutside");
+        std::fs::write(&real, &secret).unwrap();
+
+        // Plant a symlink in the scanned user directory whose final component
+        // resolves to the outside file.
+        let link = user.join("Planted.fac");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // Direct read: O_NOFOLLOW must refuse the link, not chase it.
+        assert_eq!(
+            read_validated_preset(&link),
+            None,
+            "a final-component symlink must not be followed to the outside file"
+        );
+
+        // Scan: the planted link must not appear as a menu entry, so the
+        // outside file's contents are never offered under the link's name.
+        let factory = dir.path().join("factory");
+        std::fs::create_dir(&factory).unwrap();
+        std::fs::write(factory.join("Control.fac"), valid_fac()).unwrap();
+        let scanned = scan(&factory, &user);
+        assert!(scanned.iter().any(|p| p.factory && p.label == "Default"));
+        assert!(
+            !scanned.iter().any(|p| p.path == link.to_string_lossy()),
+            "the planted symlink must not be offered as a preset"
+        );
+        assert!(
+            !scanned.iter().any(|p| p.label == "SecretOutside"),
+            "the outside file's contents must not leak through the link"
+        );
+
+        // Import: feeding the symlink as a source must count as a failure and
+        // copy nothing, so the outside file is never published into the library.
+        let destination = dir.path().join("imports");
+        std::fs::create_dir(&destination).unwrap();
+        let outcome = import_preset_files(std::slice::from_ref(&link), &destination, &[]);
+        assert_eq!(outcome.imported, 0, "a symlinked source must not import");
+        assert_eq!(outcome.failed, 1, "the refused link counts as failed");
+        assert_eq!(outcome.last, None);
+        assert!(
+            std::fs::read_dir(&destination).unwrap().next().is_none(),
+            "nothing is copied for a refused symlink"
+        );
+
+        // The guard must not break ordinary files: a regular .fac still reads.
+        let plain = user.join("Plain.fac");
+        std::fs::write(&plain, valid_fac()).unwrap();
+        assert_eq!(read_validated_preset(&plain).unwrap(), valid_fac());
     }
 
     #[test]
@@ -647,8 +849,8 @@ mod tests {
 
     #[test]
     fn scan_skips_malformed_presets() {
-        let dir = std::env::temp_dir().join("saucefx-scan-guard");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         let factory = dir.join("factory");
         std::fs::create_dir_all(&factory).unwrap();
         std::fs::write(factory.join("Good.fac"), valid_fac()).unwrap();
@@ -660,13 +862,79 @@ mod tests {
 
         assert_eq!(scanned.len(), 1, "only the well-formed preset is offered");
         assert!(scanned[0].path.ends_with("Good.fac"));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_uses_the_validated_name_and_falls_back_to_the_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("a.fac");
+        std::fs::write(
+            &named,
+            valid_fac()
+                .replace("Default", "  Καλημέρα 🎧  ")
+                .replace('\n', "\r\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Backup.FAC"),
+            valid_fac().replace("Default", "  "),
+        )
+        .unwrap();
+        let menu = scan(dir.path(), &dir.path().join("user"));
+        assert_eq!(menu.len(), 2);
+        assert_eq!(menu[0].label, "Καλημέρα 🎧");
+        assert_eq!(menu[1].label, "Backup");
+    }
+
+    #[test]
+    fn login_reads_only_selected_custom_file_and_keeps_factory_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = dir.path().join("factory");
+        let user = dir.path().join("user");
+        std::fs::create_dir(&factory).unwrap();
+        std::fs::create_dir(&user).unwrap();
+        let selected = user.join("Saved.FAC");
+        let unrelated = user.join("Other.fac");
+        let outside = dir.path().join("Outside.fac");
+        for path in [
+            factory.join("Default.fac"),
+            factory.join("5.fac"),
+            selected.clone(),
+            unrelated,
+            outside.clone(),
+        ] {
+            std::fs::write(path, valid_fac()).unwrap();
+        }
+        for path in [
+            None,
+            Some(outside.as_path()),
+            Some(user.join("missing.fac").as_path()),
+        ] {
+            let rows = scan_for_login(&factory, &user, path);
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.factory));
+        }
+        let rows = scan_for_login(&factory, &user, Some(&selected));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].path, selected.to_str().unwrap());
+        assert!(!rows[2].factory);
+        let full = scan(&factory, &user);
+        assert_eq!(full.len(), 4);
+        assert_eq!(full[3].path, rows[2].path);
+        std::fs::write(&selected, "damaged").unwrap();
+        assert_eq!(scan_for_login(&factory, &user, Some(&selected)).len(), 2);
+        // If the factory library is missing, startup still falls back to
+        // the first usable custom preset, just like the full catalog.
+        let missing = dir.path().join("missing");
+        let fallback = scan_for_login(&missing, &user, None);
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].path.ends_with("Other.fac"));
     }
 
     #[test]
     fn scan_tags_factory_and_user_files_and_keeps_factory_first() {
-        let dir = std::env::temp_dir().join(format!("saucefx-scan-flags-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         let factory = dir.join("factory");
         let user = dir.join("user");
         std::fs::create_dir_all(&factory).unwrap();
@@ -680,13 +948,12 @@ mod tests {
         assert_eq!(scanned.len(), 2);
         assert!(scanned[0].path.ends_with("Zeta.fac") && scanned[0].factory);
         assert!(scanned[1].path.ends_with("Alpha.fac") && !scanned[1].factory);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn importing_a_malformed_preset_counts_as_failed() {
-        let dir = std::env::temp_dir().join("saucefx-import-guard");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         let staged = dir.join("staged");
         std::fs::create_dir_all(&staged).unwrap();
         let shifted =
@@ -696,7 +963,7 @@ mod tests {
         let user = dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
 
-        let entries = vec![(source, Some("Broken preset".to_string()))];
+        let entries = vec![source];
         let outcome = import_preset_files(&entries, &user, &[]);
 
         assert_eq!(
@@ -712,13 +979,12 @@ mod tests {
             std::fs::read_dir(&user).unwrap().next().is_none(),
             "nothing is copied"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn installed_flatpak_discovers_factory_default() {
-        let dir =
-            std::env::temp_dir().join(format!("saucefx-flatpak-library-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("app/bin/SauceFX");
         let factory = dir.join("app/share/saucefx/presets/Factsoft");
@@ -730,8 +996,7 @@ mod tests {
         let scanned = scan(&resolved, &dir.join("user"));
         let found = scanned
             .iter()
-            .any(|preset| preset.path == default && preset.factory);
-        std::fs::remove_dir_all(&dir).unwrap();
+            .any(|preset| Path::new(&preset.path) == default && preset.factory);
 
         assert!(
             found,
@@ -744,16 +1009,16 @@ mod tests {
 
     #[test]
     fn importing_a_readable_preset_copies_it_and_reports_one_import() {
-        let dir = std::env::temp_dir().join("saucefx-import-happy");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("staged").join("Evening.fac");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-        std::fs::write(&source, valid_fac()).unwrap();
+        std::fs::write(&source, valid_fac().replace("Default", "Evening listen")).unwrap();
         let user = dir.join("user");
         assert!(!user.exists(), "fresh profiles have no preset directory");
 
-        let entries = vec![(source.clone(), Some("Evening listen".to_string()))];
+        let entries = vec![source];
         let outcome = import_preset_files(&entries, &user, &[]);
 
         assert_eq!(outcome.imported, 1, "the readable file imports");
@@ -765,20 +1030,19 @@ mod tests {
             "the .fac content is copied to the user directory"
         );
         assert_eq!(outcome.last, Some(target));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn importing_skips_case_insensitive_duplicates_and_in_batch_names() {
-        let dir = std::env::temp_dir().join("saucefx-import-dup");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let user = dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
         let make = |name: &str| {
             let source = dir.join(format!("{name}.fac"));
-            std::fs::write(&source, valid_fac()).unwrap();
-            (source, Some(name.to_string()))
+            std::fs::write(&source, valid_fac().replace("Default", name)).unwrap();
+            source
         };
 
         let entries = vec![
@@ -794,7 +1058,6 @@ mod tests {
         assert_eq!(outcome.imported, 2, "Evening and the first Late import");
         assert_eq!(outcome.skipped, 2, "both duplicates are skipped");
         assert_eq!(outcome.failed, 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Regression locks for the C++-ported semantics that were implemented in
@@ -802,24 +1065,55 @@ mod tests {
     // behavior so it cannot drift).
     #[test]
     fn unreadable_files_count_as_failed_and_copy_nothing() {
-        let dir = std::env::temp_dir().join("saucefx-import-failed");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let user = dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
-        let entries = vec![(dir.join("gone.fac"), None)];
+        let entries = vec![dir.join("gone.fac")];
         let outcome = import_preset_files(&entries, &user, &[]);
         assert_eq!(
             (outcome.imported, outcome.skipped, outcome.failed),
             (0, 0, 1)
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_rejects_special_files_and_can_retry_after_permission_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user");
+        std::fs::create_dir(&user).unwrap();
+        let source = root.path().join("new\n|.fac");
+        let fifo = root.path().join("fifo.fac");
+        let bytes = valid_fac().replace("Default", "Other/Listen");
+        std::fs::write(&source, &bytes).unwrap();
+        let pipe = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // No writer is present, so an ordinary blocking open would hang.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let failed = import_preset_files(&[fifo, root.path().to_owned()], &user, &[]);
+        assert_eq!((failed.imported, failed.failed), (0, 2));
+        assert_eq!(std::fs::read_dir(&user).unwrap().count(), 0);
+        if unsafe { libc::geteuid() } != 0 {
+            for (file, mode) in [(&source, 0o000), (&user, 0o500)] {
+                let old = std::fs::metadata(file).unwrap().permissions();
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+                let result = import_preset_files(std::slice::from_ref(&source), &user, &[]);
+                std::fs::set_permissions(file, old).unwrap();
+                assert_eq!((result.imported, result.failed, result.last), (0, 1, None));
+                assert_eq!(std::fs::read_dir(&user).unwrap().count(), 0);
+            }
+        }
+        let result = import_preset_files(&[source], &user, &[]);
+        let target = user.join("Other_Listen.fac");
+        assert_eq!(result.last.as_ref(), Some(&target));
+        assert_eq!(std::fs::read_to_string(target).unwrap(), bytes);
     }
 
     #[test]
     fn target_collisions_get_numeric_suffixes() {
-        let dir = std::env::temp_dir().join("saucefx-import-suffix");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         let user = dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
@@ -829,9 +1123,9 @@ mod tests {
         // structurally valid to pass the import guard.
         std::fs::write(user.join("Preset.fac"), "old").unwrap();
         let source = dir.join("new.fac");
-        let staged = valid_fac();
+        let staged = valid_fac().replace("Default", "Preset");
         std::fs::write(&source, &staged).unwrap();
-        let entries = vec![(source, Some("Preset".to_string()))];
+        let entries = vec![source];
         let outcome = import_preset_files(&entries, &user, &[]);
         assert_eq!(outcome.imported, 1);
         let second = user.join("Preset 2.fac");
@@ -842,7 +1136,6 @@ mod tests {
             "old"
         );
         assert_eq!(outcome.last, Some(second));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -877,16 +1170,20 @@ mod tests {
             home.join("SauceFX.fac"),
             "an empty label falls back to SauceFX"
         );
+        assert_eq!(
+            export_suggested_file("/tmp/Mix", home),
+            home.join("_tmp_Mix.fac")
+        );
     }
 
     #[test]
     fn export_messages_follow_the_reference_wording() {
         assert_eq!(
-            export_message(&std::path::Path::new("/x/Evening.fac"), true),
+            export_message(std::path::Path::new("/x/Evening.fac"), true),
             "Exported Evening.fac"
         );
         assert_eq!(
-            export_message(&std::path::Path::new("/x/Evening.fac"), false),
+            export_message(std::path::Path::new("/x/Evening.fac"), false),
             "Export failed: /x/Evening.fac"
         );
     }
@@ -916,17 +1213,16 @@ mod tests {
 
     #[test]
     fn unique_names_pass_through_when_free() {
-        let dir = std::env::temp_dir().join("saucefx-unique-free");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(unique_custom_preset_name("Evening", &dir, &[]), "Evening");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn unique_names_suffix_existing_files_then_labels() {
-        let dir = std::env::temp_dir().join("saucefx-unique-taken");
-        let _ = std::fs::remove_dir_all(&dir);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("fixture");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Evening.fac"), "x").unwrap();
         // A file collision gets the (2) suffix.
@@ -944,6 +1240,5 @@ mod tests {
             unique_custom_preset_name("Evening", &dir, &[]),
             "Evening (3)"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

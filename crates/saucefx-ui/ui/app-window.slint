@@ -19,33 +19,61 @@ export component AppWindow inherits Window {
     no-frame: true;
     in property <length> screen-width: Layout.window-width;
     in property <length> screen-height: Layout.window-height;
-    width: min(Layout.window-width, root.screen-width);
-    height: min(Layout.window-height, root.screen-height);
+    // Request the design size without overriding a smaller extent supplied
+    // by the window manager, e.g. after a fractional Wayland scale change.
+    preferred-width: min(Layout.window-width, root.screen-width);
+    preferred-height: min(Layout.window-height, root.screen-height);
+    max-width: Layout.window-width;
+    max-height: Layout.window-height;
     property <float> horizontal-offset: 0;
     property <float> vertical-offset: 0;
+    // A compact-screen slider takes focus on press. Hand keyboard input back
+    // to the foremost dialog or popup once the user finishes panning.
+    private property <int> pan-refocus: 0;
+    function after-pan() {
+        if (root.save-open) { save-dialog.focus-modal(); }
+        else if (root.settings-open) { settings-dialog.focus-modal(); }
+        else if (root.preset-open || root.output-open || root.first-listen-hint) {
+            root.pan-refocus += 1;
+        }
+    }
     // Dialogs live in the pannable shell. Center them in the *visible* area,
     // not in the off-screen workspace. If the card itself cannot fit, keep it
     // in the scrollable canvas so both ends are still reachable.
     private property <length> visible-width: root.width - (root.height < Layout.window-height ? 20px : 0px);
     private property <length> visible-height: root.height - (root.width < Layout.window-width ? 20px : 0px);
+    private property <float> pan-width: max(0px, Layout.window-width - root.visible-width) / 1px;
+    private property <float> pan-height: max(0px, Layout.window-height - root.visible-height) / 1px;
+    changed pan-width => { root.horizontal-offset = min(root.horizontal-offset, root.pan-width); }
+    changed pan-height => { root.vertical-offset = min(root.vertical-offset, root.pan-height); }
+    // Anchor menus to their trigger while keeping the list and its current
+    // keyboard target clear of both pan bars, even after panning the shell.
+    private property <length> menu-y: clamp(shell.y + Layout.header-height
+        + Layout.workspace-pad-top + Layout.field-heading-height + Layout.field-heading-gap
+        + Layout.select-height + 4px, 0px, max(0px, root.visible-height - 70px));
+    pure function menu-x(anchor: length, w: length) -> length {
+        return clamp(anchor + shell.x, 0px, max(0px, root.visible-width - w)) - shell.x;
+    }
     pure function dialog-x(w: length) -> length {
         return root.visible-width >= w ? (root.visible-width - w) / 2 - shell.x : (shell.width - w) / 2;
     }
     pure function dialog-y(h: length) -> length {
         return root.visible-height >= h ? (root.visible-height - h) / 2 - shell.y : max(0px, (shell.height - h) / 2);
     }
-    background: transparent;
+    // The raster surface uses XRGB. Its unpainted corners would show up
+    // black, including with a light theme or a bright desktop behind it.
+    in property <bool> opaque-surface: false;
+    background: root.opaque-surface ? Palette.bg : transparent;
     default-font-family: Typography.family;
 
     in property <bool> power: true;
     in property <bool> light: false;
-    in property <color> accent: #ff2e57;
+    in property <color> accent: #f2486f;
     in property <[float]> effect-values: [0, 0, 0, 0, 0];
     in property <[string]> effect-names: ["Clarity", "Ambience", "Surround", "Dynamic Boost", "Bass Boost"];
     in property <[string]> effect-labels: ["0", "0", "0", "0", "0"];
     in property <[float]> eq-gains: [];
     in property <string> eq-curve: "";
-    in property <string> eq-curve-fill: "";
     in property <[string]> eq-labels: ["20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "16k", "20k"];
     in property <[string]> eq-band-labels;
     in property <[string]> eq-band-value-texts;
@@ -78,9 +106,30 @@ export component AppWindow inherits Window {
     changed settings-open => {
         if (self.settings-open) { settings-dialog.focus-modal(); }
     }
+    private property <bool> save-from-settings: false;
     changed save-open => {
-        if (self.save-open) { save-dialog.focus-modal(); }
-        else if (self.settings-open) { settings-dialog.focus-modal(); }
+        if (self.save-open) {
+            root.save-from-settings = root.settings-open;
+            save-dialog.focus-modal();
+        } else if (self.settings-open) {
+            settings-dialog.focus-modal();
+        } else if (root.save-from-settings) {
+            app-header.focus-settings-opener();
+        } else {
+            preset-selector.take-focus();
+        }
+    }
+    // Return keyboard control only after a menu really closes. A failed
+    // selection keeps the popup active, and Save owns focus while open.
+    changed preset-open => {
+        if (!self.preset-open && !self.output-open && self.mixer-keyboard-enabled) {
+            preset-selector.take-focus();
+        }
+    }
+    changed output-open => {
+        if (!self.output-open && !self.preset-open && self.mixer-keyboard-enabled) {
+            output-selector.take-focus();
+        }
     }
     in property <[float]> eq-label-positions: [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1];
     in property <bool> edited: false;
@@ -103,6 +152,18 @@ export component AppWindow inherits Window {
     in property <int> output-first-enabled: -1;
     in property <int> output-last-enabled: -1;
     in property <int> output-initial-highlight: -1;
+    // Per-row keyboard step tables (selectors.slint): one selectable row in
+    // each direction with wrap, and five selectable rows with clamping.
+    in property <[int]> preset-selectable-next;
+    in property <[int]> preset-selectable-prev;
+    in property <[int]> preset-page-next;
+    in property <[int]> preset-page-prev;
+    in property <[int]> output-selectable-next;
+    in property <[int]> output-selectable-prev;
+    in property <[int]> output-page-next;
+    in property <[int]> output-page-prev;
+    in-out property <int> preset-highlight: -1;
+    in-out property <int> output-highlight: -1;
     in property <bool> preset-open: false;
     in property <bool> output-open: false;
     in property <bool> settings-open: false;
@@ -131,6 +192,8 @@ export component AppWindow inherits Window {
     in property <bool> boot-waiting: false;
     in property <bool> boot-failed: false;
     in property <string> boot-error: "";
+    private property <bool> mixer-keyboard-enabled: !root.settings-open && !root.save-open
+        && !root.boot-waiting && !root.boot-failed && !root.first-listen-hint;
     out property <bool> preset-selector-focused: preset-selector.keyboard-focused;
     out property <bool> output-selector-focused: output-selector.keyboard-focused;
     out property <bool> power-focused: app-header.power-focused;
@@ -158,6 +221,12 @@ export component AppWindow inherits Window {
     callback output-toggle();
     callback preset-chosen(int);
     callback output-chosen(int);
+    // Typeahead: the popup accumulates the prefix and asks the host for the
+    // next selectable row whose label starts with it (forward with wrap). The
+    // host writes the highlight back through output-highlight / the preset
+    // popup's two-way binding; no match leaves it untouched.
+    callback preset-typeahead-requested(string, int);
+    callback output-typeahead-requested(string, int);
     callback first-listen-accept();
     callback first-listen-decline();
     callback settings-clicked();
@@ -182,12 +251,32 @@ export component AppWindow inherits Window {
     callback boot-retry-clicked();
     callback boot-quit-clicked();
 
+    // A compositor can leave a pan bar just outside the monitor after a
+    // scale change. Scroll behind the controls, never over a menu's own list.
+    wheel-pan := TouchArea {
+        enabled: (root.width < Layout.window-width || root.height < Layout.window-height)
+            && !root.preset-open && !root.output-open && !root.boot-waiting && !root.boot-failed;
+        scroll-event(event) => {
+            let horizontal = root.width < Layout.window-width;
+            let vertical = root.height < Layout.window-height;
+            let shift-wheel = horizontal && (event.modifiers.shift || !vertical) && event.delta-x == 0;
+            if (horizontal) {
+                let dx = shift-wheel ? event.delta-y : event.delta-x;
+                root.horizontal-offset = clamp(root.horizontal-offset - dx / 1px, 0, root.pan-width);
+            }
+            if (vertical && !shift-wheel) {
+                root.vertical-offset = clamp(root.vertical-offset - event.delta-y / 1px, 0, root.pan-height);
+            }
+            accept
+        }
+    }
+
     shell := Rectangle {
         x: root.width < Layout.window-width ? -root.horizontal-offset * 1px : 0px;
         y: root.height < Layout.window-height ? -root.vertical-offset * 1px : 0px;
         width: Layout.window-width;
         height: Layout.window-height;
-        border-radius: Layout.shell-radius;
+        border-radius: root.opaque-surface ? 0px : Layout.shell-radius;
         background: Palette.bg;
         border-width: 1px;
         border-color: Palette.border-subtle;
@@ -197,7 +286,7 @@ export component AppWindow inherits Window {
             x: 1px;
             y: 1px;
             width: parent.width - 2px;
-            keyboard-enabled: !root.settings-open && !root.save-open;
+            keyboard-enabled: root.mixer-keyboard-enabled;
             power: root.power;
             power-toggled => { root.power-toggled(); }
             settings-clicked => { root.settings-clicked(); }
@@ -228,6 +317,7 @@ export component AppWindow inherits Window {
                     spacing: Layout.workspace-gap;
                     preset-selector := SelectorField {
                         heading: "PRESET";
+                        keyboard-enabled: root.mixer-keyboard-enabled;
                         value: root.preset-name;
                         detail: root.preset-detail;
                         enabled: root.power;
@@ -239,6 +329,7 @@ export component AppWindow inherits Window {
                     }
                     output-selector := SelectorField {
                         heading: "OUTPUT";
+                        keyboard-enabled: root.mixer-keyboard-enabled;
                         value: root.output-name;
                         detail: root.output-detail;
                         enabled: true;
@@ -262,7 +353,7 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
 
                     EffectsPanel {
-                        keyboard-enabled: !root.settings-open && !root.save-open;
+                        keyboard-enabled: root.mixer-keyboard-enabled;
                         width: Layout.effects-width;
                         vertical-stretch: 1;
                         names: root.effect-names;
@@ -292,13 +383,12 @@ export component AppWindow inherits Window {
                             y: 1px;
                             width: parent.width - 2px;
                             height: parent.height - 2px;
-                            keyboard-enabled: !root.settings-open && !root.save-open;
+                            keyboard-enabled: root.mixer-keyboard-enabled;
                             gains: root.eq-gains;
                             readout: root.eq-readout;
                             band-hovered(index) => { root.eq-band-hovered(index); }
                             band-blurred(index) => { root.eq-band-blurred(index); }
                             curve-commands: root.eq-curve;
-                            fill-commands: root.eq-curve-fill;
                             enabled: root.power;
                             band-stepped(i, d) => { root.eq-band-stepped(i, d); }
                             band-reset(i) => { root.eq-band-reset(i); }
@@ -326,34 +416,44 @@ export component AppWindow inherits Window {
         // a popup dismisses it and returns focus to that trigger, like the
         // reference select closing back onto its trigger.
         if root.preset-open : MenuPopup {
-            x: Layout.workspace-pad-h;
-            y: Layout.header-height + Layout.workspace-pad-top + Layout.field-heading-height + Layout.field-heading-gap + Layout.select-height + 4px;
-            width: Layout.preset-menu-width;
+            x: root.menu-x(Layout.workspace-pad-h, self.width);
+            y: root.menu-y - shell.y;
+            width: min(Layout.preset-menu-width, root.visible-width);
+            available-height: root.visible-height - root.menu-y;
             entries: root.preset-entries;
             entry-offsets: root.preset-entry-offsets;
             first-enabled: root.preset-first-enabled;
             last-enabled: root.preset-last-enabled;
+            selectable-next: root.preset-selectable-next;
+            selectable-prev: root.preset-selectable-prev;
+            page-next: root.preset-page-next;
+            page-prev: root.preset-page-prev;
             initial-highlight: root.preset-initial-highlight;
+            highlight <=> root.preset-highlight;
+            typeahead-requested(prefix, from) => { root.preset-typeahead-requested(prefix, from); }
             activated(i) => { root.preset-chosen(i); }
-            dismissed => {
-                root.menu-dismissed();
-                preset-selector.take-focus();
-            }
+            pan-refocus: root.pan-refocus;
+            dismissed => { root.menu-dismissed(); }
         }
         if root.output-open : MenuPopup {
-            x: (Layout.window-width - 2 * Layout.workspace-pad-h - Layout.workspace-gap) / 2 + Layout.workspace-gap + Layout.workspace-pad-h;
-            y: Layout.header-height + Layout.workspace-pad-top + Layout.field-heading-height + Layout.field-heading-gap + Layout.select-height + 4px;
-            width: Layout.output-menu-width;
+            x: root.menu-x((Layout.window-width + Layout.workspace-gap) / 2, self.width);
+            y: root.menu-y - shell.y;
+            width: min(Layout.output-menu-width, root.visible-width);
+            available-height: root.visible-height - root.menu-y;
             entries: root.output-entries;
             entry-offsets: root.output-entry-offsets;
             first-enabled: root.output-first-enabled;
             last-enabled: root.output-last-enabled;
+            selectable-next: root.output-selectable-next;
+            selectable-prev: root.output-selectable-prev;
+            page-next: root.output-page-next;
+            page-prev: root.output-page-prev;
             initial-highlight: root.output-initial-highlight;
+            highlight <=> root.output-highlight;
+            typeahead-requested(prefix, from) => { root.output-typeahead-requested(prefix, from); }
             activated(i) => { root.output-chosen(i); }
-            dismissed => {
-                root.menu-dismissed();
-                output-selector.take-focus();
-            }
+            pan-refocus: root.pan-refocus;
+            dismissed => { root.menu-dismissed(); }
         }
 
         if root.settings-open : Rectangle {
@@ -466,8 +566,15 @@ export component AppWindow inherits Window {
                 clicked => { root.first-listen-decline(); }
             }
 
-            Rectangle {
+            hint-card := Rectangle {
+                private property <int> pan-refocus: root.pan-refocus;
+                private property <bool> decline-focused: false;
+                changed pan-refocus => {
+                    if (self.decline-focused) { hint-decline-focus.focus(); }
+                    else { hint-accept-focus.focus(); }
+                }
                 width: 336px;
+                height: hint-layout.preferred-height;
                 x: root.dialog-x(self.width);
                 y: root.dialog-y(self.height);
                 border-radius: Layout.shell-radius;
@@ -480,7 +587,7 @@ export component AppWindow inherits Window {
                     height: parent.height;
                 }
 
-                VerticalLayout {
+                hint-layout := VerticalLayout {
                     padding: 21px;
                     spacing: 10px;
 
@@ -492,12 +599,11 @@ export component AppWindow inherits Window {
                         font-weight: 600;
                     }
                     Text {
-                        width: parent.width;
                         wrap: word-wrap;
                         color: Palette.text-soft;
                         font-family: Typography.family;
                         font-size: 12px;
-                        text: "Effects are on, but an ordinary player still sends audio straight to your speakers. Enable effects to route system audio through SauceFX — Direct playback stays available from Output.";
+                        text: "Enable effects to route system audio through SauceFX. You can switch back to Direct playback from Output at any time.";
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -521,12 +627,21 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             hint-decline-focus := FocusScope {
+                                focus-gained(_) => { hint-card.decline-focused = true; }
                                 accessible-role: button;
                                 accessible-label: "Not now; keep playing directly to your speakers";
                                 accessible-action-default => { root.first-listen-decline(); }
                                 width: parent.width;
                                 height: parent.height;
                                 key-pressed(event) => {
+                                    if (event.text == Key.Tab || event.text == "\u{0019}") {
+                                        hint-accept-focus.focus();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Escape) {
+                                        root.first-listen-decline();
+                                        return accept;
+                                    }
                                     if (event.text == "\u{000a}" || event.text == "\u{0020}") {
                                         root.first-listen-decline();
                                         return accept;
@@ -561,6 +676,7 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             hint-accept-focus := FocusScope {
+                                focus-gained(_) => { hint-card.decline-focused = false; }
                                 accessible-role: button;
                                 accessible-label: "Enable effects; route system audio through SauceFX";
                                 accessible-action-default => { root.first-listen-accept(); }
@@ -568,6 +684,14 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 init => { self.focus(); }
                                 key-pressed(event) => {
+                                    if (event.text == Key.Tab || event.text == "\u{0019}") {
+                                        hint-decline-focus.focus();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Escape) {
+                                        root.first-listen-decline();
+                                        return accept;
+                                    }
                                     if (event.text == "\u{000a}" || event.text == "\u{0020}") {
                                         root.first-listen-accept();
                                         return accept;
@@ -591,8 +715,9 @@ export component AppWindow inherits Window {
         toast := Toast {
             visible: root.toast-visible;
             message: root.toast-message;
-            y: parent.height - 54px;
-            x: (parent.width - self.width) / 2;
+            available-width: max(1px, root.visible-width - 24px);
+            y: max(0px, root.visible-height - self.height - 24px) - shell.y;
+            x: (root.visible-width - self.width) / 2 - shell.x;
         }
 
         // Boot-phase overlay (audit-036 #1): while the audio engine is still
@@ -603,7 +728,7 @@ export component AppWindow inherits Window {
         if root.boot-waiting || root.boot-failed : Rectangle {
             width: parent.width;
             height: parent.height;
-            border-radius: Layout.shell-radius;
+            border-radius: shell.border-radius;
             background: Palette.bg;
 
             // Swallow all pointer input: nothing underneath is wired yet.
@@ -613,12 +738,14 @@ export component AppWindow inherits Window {
             }
 
             VerticalLayout {
-                width: parent.width;
-                height: parent.height;
+                x: -shell.x;
+                y: -shell.y;
+                width: root.visible-width;
+                height: max(1px, root.visible-height - 94px);
                 alignment: center;
                 spacing: 10px;
-                padding-left: 60px;
-                padding-right: 60px;
+                padding-left: min(60px, root.visible-width / 10);
+                padding-right: min(60px, root.visible-width / 10);
 
                 Text {
                     text: root.boot-failed ? "Audio did not start" : "Waiting for audio…";
@@ -662,10 +789,28 @@ export component AppWindow inherits Window {
             // Quit is offered while the retry budget is still running, so a
             // deliberate Open is never stuck on the waiting card for ~58 s;
             // Try again only appears once the budget is spent.
-            if root.boot-waiting || root.boot-failed : Rectangle {
-                y: parent.height - 84px;
+            boot-keys := FocusScope {
+                x: -shell.x;
+                y: max(0px, root.visible-height - 84px) - shell.y;
                 height: 28px;
-                width: parent.width;
+                width: root.visible-width;
+                private property <bool> retry-available: root.boot-failed;
+                private property <bool> quit-selected: !self.retry-available;
+                changed retry-available => { self.quit-selected = !self.retry-available; }
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if (event.text == Key.Tab || event.text == "\u{0019}"
+                            || event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                        if (root.boot-failed) { self.quit-selected = !self.quit-selected; }
+                        return accept;
+                    }
+                    if (event.text == Key.Return || event.text == Key.Space) {
+                        if (self.quit-selected || !root.boot-failed) { root.boot-quit-clicked(); }
+                        else { root.boot-retry-clicked(); }
+                        return accept;
+                    }
+                    reject
+                }
 
                 HorizontalLayout {
                     alignment: center;
@@ -676,7 +821,8 @@ export component AppWindow inherits Window {
                         height: 28px;
                         border-radius: 6px;
                         border-width: 1px;
-                        border-color: retry-ta.has-hover ? Palette.accent-border : Palette.border;
+                        border-color: boot-keys.has-focus && !boot-keys.quit-selected ? Palette.accent
+                            : (retry-ta.has-hover ? Palette.accent-border : Palette.border);
                         background: retry-ta.has-hover ? Palette.accent-wash : Palette.surface-2;
 
                         Text {
@@ -703,7 +849,8 @@ export component AppWindow inherits Window {
                         height: 28px;
                         border-radius: 6px;
                         border-width: 1px;
-                        border-color: boot-quit-ta.has-hover ? Palette.border-strong : Palette.border;
+                        border-color: boot-keys.has-focus && boot-keys.quit-selected ? Palette.accent
+                            : (boot-quit-ta.has-hover ? Palette.border-strong : Palette.border);
                         background: boot-quit-ta.has-hover ? Palette.danger-wash : Palette.surface-2;
 
                         Text {
@@ -733,15 +880,19 @@ export component AppWindow inherits Window {
     // container out of the EQ and effect sliders' normal input path.
     if root.width < Layout.window-width : Slider {
         x: 0px; y: root.height - 20px; width: root.width - 20px; height: 20px;
+        enabled: !root.boot-waiting && !root.boot-failed;
+        released(_) => { root.after-pan(); }
         accessible-label: "Scroll controls horizontally";
-        maximum: (Layout.window-width - root.width) / 1px + 20;
+        maximum: root.pan-width;
         value <=> root.horizontal-offset;
     }
     if root.height < Layout.window-height : Slider {
         x: root.width - 20px; y: 0px; width: 20px; height: root.height - 20px;
         orientation: vertical;
+        enabled: !root.boot-waiting && !root.boot-failed;
+        released(_) => { root.after-pan(); }
         accessible-label: "Scroll controls vertically";
-        maximum: (Layout.window-height - root.height) / 1px + 20;
+        maximum: root.pan-height;
         value <=> root.vertical-offset;
     }
 }

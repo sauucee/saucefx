@@ -301,6 +301,8 @@ struct dspPlayStructType
 	unsigned int max_sample_count_demo;
 	unsigned int last_vocal_val;
 	int last_mode;
+	int activator_was_on;
+	int ambience_was_on;
 
 	/* Play algorithm state variables */
 	/* The filter coeffs will be set during initialization, not from parameter changes */

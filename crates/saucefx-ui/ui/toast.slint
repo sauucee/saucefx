@@ -5,8 +5,9 @@ export component Toast inherits Rectangle {
     in property <string> message: "";
     // The message is a polite live region (Toast.tsx aria-live="polite").
     out property <bool> polite-live: text.accessible-live-region == AccessibleLiveness.polite;
-    width: text.width + 28px;
-    height: 30px;
+    in property <length> available-width;
+    width: min(root.available-width, text.preferred-width + 28px);
+    height: max(30px, text.preferred-height + 12px);
     border-radius: 999px;
     background: Palette.surface-2;
     border-width: 1px;
@@ -23,7 +24,10 @@ export component Toast inherits Rectangle {
         font-weight: 500;
         x: 14px;
         y: 0px;
+        width: max(1px, parent.width - 28px);
         height: parent.height;
+        horizontal-alignment: center;
+        wrap: word-wrap;
         vertical-alignment: center;
     }
 }
