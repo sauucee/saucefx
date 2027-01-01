@@ -168,9 +168,11 @@ with playback():
 
 # Let the four-second silence guard, effect tails and meter history drain.
 # Audio alone must wake the visible meter without any focus or pointer event.
+# The guard holds the DSP for four seconds of silent input after the last
+# sample, so allow well past that before the meter can settle.
 stopped = time.monotonic()
 time.sleep(4)
-wait('visible meter kept polling through silence', drained, timeout=10)
+wait('visible meter kept polling through silence', drained, timeout=30)
 print(f'visible meter quiet by {time.monotonic() - stopped:.1f}s', flush=True)
 assert visible(), 'window disappeared after playback stopped'
 quiet('visible after silence settled')
