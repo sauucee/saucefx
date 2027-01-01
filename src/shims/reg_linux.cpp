@@ -82,7 +82,11 @@ std::wstring regFile()
 }
 
 /* Track replacements as well as edits, even when a replacement has exactly
- * the same mtime and size. Permission changes also invalidate a cached read. */
+ * the same mtime and size. A mode change must invalidate a cached read too:
+ * st_ctim alone is not enough, because a file created and chmod'ed inside the
+ * same timestamp tick keeps an identical ctim on coarse-timestamp filesystems
+ * (overlayfs on some CI runners), letting a write through a store the process
+ * can no longer read. */
 struct StoreIdentity {
 	std::string path;
 	struct stat info{};
@@ -91,6 +95,7 @@ struct StoreIdentity {
 	{
 		return !path.empty() && path == sp && info.st_dev == st.st_dev &&
 		       info.st_ino == st.st_ino && info.st_size == st.st_size &&
+		       (info.st_mode & 07777) == (st.st_mode & 07777) &&
 		       info.st_mtim.tv_sec == st.st_mtim.tv_sec &&
 		       info.st_mtim.tv_nsec == st.st_mtim.tv_nsec &&
 		       info.st_ctim.tv_sec == st.st_ctim.tv_sec &&

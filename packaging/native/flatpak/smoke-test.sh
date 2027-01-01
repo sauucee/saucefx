@@ -70,7 +70,16 @@ for ((i=0; i<300; ++i)); do
     if ! kill -0 "$APP_PID" 2>/dev/null; then cat "$WORK/app.log" >&2; exit 1; fi
     sleep 0.1
 done
-pactl list short sinks | grep -q SauceFX
+if ! pactl list short sinks | grep -q SauceFX; then
+    {
+        echo "FAIL: the app announced no SauceFX sink within 30 s"
+        echo '--- sinks ---'
+        pactl list short sinks || true
+        echo '--- app.log ---'
+        cat "$WORK/app.log" || true
+    } >&2
+    exit 1
+fi
 kill -0 "$APP_PID"
 # First launch must discover and apply the installed factory Default. Check
 # the saved app state rather than just the presence of a file in the package.
@@ -80,11 +89,37 @@ for ((i=0; i<100; ++i)); do
         2>/dev/null; then break; fi
     sleep 0.1
 done
-flatpak run --user --no-documents-portal --command=sh "$app" -c \
-    'grep -qx "preset=/app/share/saucefx/presets/Factsoft/Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt" && grep -qx "factory-preset=Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt"'
-grep -Fxq "Exec=flatpak run $app --autostart" "$XDG_CONFIG_HOME/autostart/saucefx.desktop"
-test ! -e "$HOME/.config/autostart/saucefx.desktop"
-test -f "$XDG_RUNTIME_DIR/app/$app/app.lock"
+if ! flatpak run --user --no-documents-portal --command=sh "$app" -c \
+    'grep -qx "preset=/app/share/saucefx/presets/Factsoft/Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt" && grep -qx "factory-preset=Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt"' \
+    2>/dev/null; then
+    {
+        echo 'FAIL: the first launch did not save the factory Default preset'
+        echo '--- preset-session.txt ---'
+        flatpak run --user --no-documents-portal --command=sh "$app" -c \
+            'cat "$XDG_STATE_HOME/saucefx/preset-session.txt" || echo "(missing)"' || true
+        echo '--- app.log ---'
+        cat "$WORK/app.log" || true
+    } >&2
+    exit 1
+fi
+grep -Fxq "Exec=flatpak run $app --autostart" "$XDG_CONFIG_HOME/autostart/saucefx.desktop" || {
+    echo "FAIL: autostart entry missing or wrong at $XDG_CONFIG_HOME/autostart/saucefx.desktop" >&2
+    cat "$XDG_CONFIG_HOME/autostart/saucefx.desktop" >&2 || true
+    exit 1
+}
+test ! -e "$HOME/.config/autostart/saucefx.desktop" || {
+    echo "FAIL: autostart leaked into \$HOME/.config/autostart" >&2
+    exit 1
+}
+test -f "$XDG_RUNTIME_DIR/app/$app/app.lock" || {
+    echo "FAIL: single-instance lock missing at $XDG_RUNTIME_DIR/app/$app/app.lock" >&2
+    echo "host XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >&2
+    ls -la "$XDG_RUNTIME_DIR/app/$app/" >&2 || true
+    echo '--- sandbox view ---' >&2
+    flatpak run --user --no-documents-portal --command=sh "$app" -c \
+        'echo "sandbox XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"; ls -la "$XDG_RUNTIME_DIR/app" 2>&1' >&2 || true
+    exit 1
+}
 # The login instance is processing audio, but should not yet have a mapped window.
 if xdotool search --onlyvisible --name '^SauceFX' >/dev/null; then
     echo 'FAIL: the login window was already visible' >&2; exit 1
@@ -109,10 +144,10 @@ for ((i=0; i<100; ++i)); do
     if wid=$(xdotool search --onlyvisible --name '^SauceFX' 2>/dev/null); then break; fi
     sleep 0.1
 done
-[[ "$wid" =~ ^[0-9]+$ ]]
-test "$(xdotool getwindowname "$wid")" = 'SauceFX'
+[[ "$wid" =~ ^[0-9]+$ ]] || { echo "FAIL: Show Window did not map a SauceFX window within 10 s" >&2; cat "$WORK/app.log" >&2 || true; exit 1; }
+test "$(xdotool getwindowname "$wid")" = 'SauceFX' || { echo "FAIL: window title was '$(xdotool getwindowname "$wid")'" >&2; exit 1; }
 kill -0 "$APP_PID"
-pactl list short sinks | grep -q SauceFX
+pactl list short sinks | grep -q SauceFX || { echo "FAIL: the SauceFX sink vanished after Show Window" >&2; pactl list short sinks >&2 || true; exit 1; }
 # Use the separately exported Quit command even while the window is inaccessible.
 python3 - "$exported" "$app" <<'PY'
 import configparser, pathlib, shlex, subprocess, sys
