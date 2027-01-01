@@ -1056,6 +1056,61 @@ void boundaryInputs()
 }
 } // namespace
 
+// --- volume-leveling ceiling: soft, not hard, limiting ----------------------
+// The leveling stage must not let a peak exceed its ceiling, but a hard clip
+// at the ceiling folds energy into harmonics that were not in the input. A
+// pure tone driven past the ceiling must therefore gain no measurable
+// harmonic distortion: the stage is a safety limit, not an effect.
+double harmonicRatio(const Samples &s, int hz, double fundamental, int harmonic)
+{
+	// Goertzel both bins; the ratio is insensitive to absolute level.
+	auto goertzel = [&](double f) {
+		const double coeff = 2.0 * std::cos(tau * f / rate);
+		double s1 = 0, s2 = 0;
+		for (float x : s) {
+			const double s0 = (double)x + coeff * s1 - s2;
+			s2 = s1;
+			s1 = s0;
+		}
+		return std::sqrt(s1 * s1 + s2 * s2 - coeff * s1 * s2) * 2.0 / (double)s.size();
+	};
+	(void)fundamental;
+	return goertzel(hz * harmonic) / std::max(goertzel(hz), 1e-12);
+}
+
+void levelingCeilingIsSoft()
+{
+	// Drive a tone well past the leveling ceiling so the limiter engages.
+	SosLog log;
+	PT_HANDLE *h = nullptr;
+	if (sosNew(&h, &log, 2) != OKAY) throw std::runtime_error("sosNew failed");
+	// Ask for a normalization target far above unity to force upward gain.
+	if (sosSetVolumeLeveling(h, (realtype)1.0) != OKAY)
+		throw std::runtime_error("sosSetVolumeLeveling failed");
+
+	const int hz = 1000;
+	Samples out(rate / 2);
+	for (int i = 0; i < (int)out.size(); ++i)
+		out[i] = 0.95f * (float)std::sin(tau * hz * i / rate);
+	if (sosProcessBuffer(h, out.data(), out.data(), (int)out.size(), 1,
+	                     (realtype)rate) != OKAY)
+		throw std::runtime_error("sosProcessBuffer failed");
+	sosFreeUp(&h);
+
+	// Measure on the settled second half, after the gain has converged.
+	Samples tail(out.begin() + out.size() / 2, out.end());
+	double peakAfter = 0.0;
+	for (float x : tail) peakAfter = std::max(peakAfter, (double)std::fabs(x));
+	check(peakAfter <= 1.0001, "leveling keeps peaks inside the ceiling", peakAfter);
+
+	const double third = harmonicRatio(tail, hz, 1.0, 3);
+	const double fifth = harmonicRatio(tail, hz, 1.0, 5);
+	// A hard clip at 0.95+ folds several percent into the 3rd harmonic; a
+	// soft knee stays under one percent.
+	check(third < 0.01, "leveling ceiling adds no third-harmonic distortion", third);
+	check(fifth < 0.01, "leveling ceiling adds no fifth-harmonic distortion", fifth);
+}
+
 int main()
 {
 	char pattern[] = "/tmp/saucefx-dsp-signals-XXXXXX";
@@ -1085,6 +1140,7 @@ int main()
 		rateSwitchStability();
 		shelfRecurrence();
 		boundaryInputs();
+		levelingCeilingIsSoft();
 		check(regShimRtLockCount() == 0, "processing never locks the registry", regShimRtLockCount());
 	} catch (const std::exception &error) {
 		std::fprintf(stderr, "FAIL %s\n", error.what());
