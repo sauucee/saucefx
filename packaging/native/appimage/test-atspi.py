@@ -35,7 +35,7 @@ BAND_CAPTIONS = [
     "3.1 kHz", "4 kHz", "5 kHz", "6.3 kHz", "8 kHz", "10 kHz", "12.5 kHz",
     "16 kHz", "20 kHz",
 ]
-ACCENT_COLORS = ["Red", "Blue", "Green", "Teal", "Amber", "Violet"]
+ACCENT_COLORS = ["Rose", "Blue", "Green", "Teal", "Amber", "Violet"]
 PUSH_BUTTON_ROLES = {"push button", "button"}
 SWITCH_ROLES = {"toggle button", "switch", "check box"}
 RADIO_GROUP_ROLES = {"panel", "radio group", "grouping", "filler"}
