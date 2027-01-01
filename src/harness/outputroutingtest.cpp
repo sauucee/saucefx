@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Fail selected stream connections while Pulse and the rest of the bridge
@@ -105,6 +106,34 @@ static std::string capture(const std::string &command)
 	while (!result.empty() && (result.back() == '\n' || result.back() == '\r'))
 		result.pop_back();
 	return result;
+}
+
+/* Non-throwing variant for conditions polled while the fixture deliberately
+ * stops Pulse. A poll that lands before the shell has resumed the server (or
+ * while the daemon is being torn down) must read as "not yet", not abort the
+ * whole run: the caller's waitFor deadline still decides the outcome. */
+static bool tryCapture(const std::string &command, std::string *out)
+{
+	FILE *pipe = popen(("env PULSE_PROP=media.category=Manager " + command +
+		" 2>/dev/null").c_str(), "r");
+	if (!pipe)
+		return false;
+	std::string result;
+	char line[512];
+	while (fgets(line, sizeof(line), pipe))
+		result += line;
+	if (pclose(pipe) != 0)
+		return false;
+	while (!result.empty() && (result.back() == '\n' || result.back() == '\r'))
+		result.pop_back();
+	*out = std::move(result);
+	return true;
+}
+
+static bool defaultIs(const std::string &sink)
+{
+	std::string value;
+	return tryCapture("pactl get-default-sink", &value) && value == sink;
 }
 
 static void waitFor(const std::string &message, const std::function<bool()> &condition)
@@ -247,7 +276,7 @@ static void stalledPulseTest(const std::string &base)
 	auto sink = addSink("Test_Peripheral", 2000);
 	capture("pactl set-default-sink Test_Peripheral");
 	auto waitDefault = [](const std::string &sink) {
-		waitFor("default is " + sink, [&] { return capture("pactl get-default-sink") == sink; });
+		waitFor("default is " + sink, [&] { return defaultIs(sink); });
 	};
 	auto pause = [&](const std::string &step) {
 		std::ofstream(base + step) << "pause\n";
@@ -313,7 +342,9 @@ static void stalledPulseTest(const std::string &base)
 	require(stopDuration < std::chrono::seconds(2), "Quit waited for a stalled Pulse server");
 	waitDefault("Test_Peripheral");
 	waitFor("Quit removed only its own sink even with Pulse stalled", [] {
-		return capture("pactl list short modules").find("sink_name=SauceFXStallTest ") == std::string::npos;
+		std::string modules;
+		return tryCapture("pactl list short modules", &modules) &&
+		       modules.find("sink_name=SauceFXStallTest ") == std::string::npos;
 	});
 	waitFor("stalled Quit does not leave the next launch as the default", [] {
 		return system("python3 ./harness/outputgraphtest.py --default Test_Peripheral") == 0;
