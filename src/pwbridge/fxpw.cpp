@@ -1984,25 +1984,11 @@ static void stop_sink(FXPW *a)
 	}
 	if (!a->lease.may_exist || remove_sinks(a, false) == SinkResult::Ok)
 		return;
-	if (a->registry && a->owned_node_id && !a->reconnect_requested) {
-		if (pw_registry_destroy(a->registry, a->owned_node_id) < 0) {
-			log_info(a, "virtual sink removal rejected by PipeWire");
-			return;
-		}
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-		while (a->owned_node_id && std::chrono::steady_clock::now() < deadline) {
-			int rc = pw_loop_iterate(a->loop, 30);
-			if (rc < 0 && rc != -EINTR)
-				break;
-		}
-		if (!a->owned_node_id) {
-			// The registry confirmed removal of this exact tagged node.
-			// Keep leases only for unconfirmed removals and hard crashes.
-			a->lease.may_exist = false;
-			log_info(a, "removed the tagged virtual sink through PipeWire");
-			return;
-		}
-	}
+	/* The sink node is owned by the Pulse module that created it. Destroying
+	 * the global behind the module's back leaves the module holding a freed
+	 * node, and PipeWire aborts the whole daemon when the module later tears
+	 * it down -- which takes down every other app's audio, not just ours.
+	 * Leave the lease in place instead; the next launch reaps it. */
 	log_info(a, "could not unload the virtual sink; it will be checked at next launch");
 }
 
