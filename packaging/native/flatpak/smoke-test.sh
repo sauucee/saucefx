@@ -81,19 +81,20 @@ if ! pactl list short sinks | grep -q SauceFX; then
     exit 1
 fi
 kill -0 "$APP_PID"
-# First launch must discover and apply the installed factory Default. Check
-# the saved app state rather than just the presence of a file in the package.
+# First launch must discover and apply the installed factory preset the app
+# starts on (the Music preset, 2.fac), matching the reference. Check the saved
+# app state rather than just the presence of a file in the package.
 for ((i=0; i<100; ++i)); do
     if flatpak run --user --no-documents-portal --command=sh "$app" -c \
-        'grep -qx "preset=/app/share/saucefx/presets/Factsoft/Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt"' \
+        'grep -qx "preset=/app/share/saucefx/presets/Factsoft/2.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt"' \
         2>/dev/null; then break; fi
     sleep 0.1
 done
 if ! flatpak run --user --no-documents-portal --command=sh "$app" -c \
-    'grep -qx "preset=/app/share/saucefx/presets/Factsoft/Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt" && grep -qx "factory-preset=Default.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt"' \
+    'grep -qx "preset=/app/share/saucefx/presets/Factsoft/2.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt" && grep -qx "factory-preset=2.fac" "$XDG_STATE_HOME/saucefx/preset-session.txt"' \
     2>/dev/null; then
     {
-        echo 'FAIL: the first launch did not save the factory Default preset'
+        echo 'FAIL: the first launch did not save the factory Music preset (2.fac)'
         echo '--- preset-session.txt ---'
         flatpak run --user --no-documents-portal --command=sh "$app" -c \
             'cat "$XDG_STATE_HOME/saucefx/preset-session.txt" || echo "(missing)"' || true
