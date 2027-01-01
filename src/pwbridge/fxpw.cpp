@@ -329,6 +329,12 @@ struct FXPW {
 	long spectrum_frames = 0; /* capture only */
 	bool holding_capture = true;
 	std::chrono::steady_clock::time_point silence_through;
+	/* Worker-side settle fallback. A capture stream with no upstream client
+	 * delivers no buffers at all, so the callback can never publish a quiet
+	 * transition and the meter would poll at 50 ms forever. The worker
+	 * watches the capture counter instead. */
+	long long settled_frames = -1;
+	double settled_clock_ms = 0.0;
 	int gate_ch;
 	int gate_rate;
 	unsigned int gate_seq;
@@ -1843,6 +1849,18 @@ static void timer_tick(FXPW *a, uint64_t expirations)
 	case FXPW_STATE_RUN:
 		// A transient property-update failure might not generate another
 		// transition, especially when the graph has just gone to sleep.
+		// With no upstream client the callback delivers nothing, so settle
+		// on the worker's clock once capture has been silent past the gate.
+		{
+			const long long frames = a->frames_captured.load(std::memory_order_relaxed);
+			if (frames != a->settled_frames) {
+				a->settled_frames = frames;
+				a->settled_clock_ms = now;
+			} else if (!a->settled.load(std::memory_order_acquire) &&
+				   now - a->settled_clock_ms >= SAUCEFX_GATE_INPUT_MS + 500) {
+				a->settled.store(true, std::memory_order_release);
+			}
+		}
 		sync_capture_hold(a);
 		if (now - a->stats_ms >= 5000.0) {
 			a->stats_ms = now;
@@ -2033,6 +2051,8 @@ static void session_teardown(FXPW *a)
 	a->default_metadata_id = 0;
 	a->render_node_id = 0;
 	a->render_failed = false;
+	a->settled_frames = -1;
+	a->settled_clock_ms = 0.0;
 	a->output_nodes.clear();
 	a->rate.store(0, std::memory_order_release);
 	a->ch.store(0, std::memory_order_release);
