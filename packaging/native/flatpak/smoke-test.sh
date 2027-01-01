@@ -8,7 +8,10 @@ if [ "${1:-}" != --isolated ]; then
     # Flatpak adds long socket names under .flatpak-helper. A nested TMPDIR
     # can put them beyond the Unix socket path limit before the app starts.
     RUN_DIR=$(mktemp -d /tmp/sfx-fp.XXXXXX) || { rmdir "$WORK"; exit 1; }
-    trap 'rm -rf --one-file-system -- "$WORK" "$RUN_DIR"' EXIT
+    # Both paths are disposable session dirs we just created. Flatpak leaves
+    # mount points inside the runtime dir, so a --one-file-system delete
+    # refuses to finish and turns a passing launch-check into a failure.
+    trap 'rm -rf -- "$WORK" "$RUN_DIR" 2>/dev/null || true' EXIT
     # Keep the existing installation visible while giving the desktop, the
     # sandbox's ~/.var/app and all the audio servers a disposable login session.
     export FLATPAK_USER_DIR="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}"
