@@ -65,9 +65,16 @@ def wait(description, condition, timeout=20):
     # compositor that never delivered a frame. Always surface what the app
     # itself last reported, so the next failure names its own cause.
     try:
-        tail = log.read_text().splitlines()[-60:]
+        text = log.read_text()
+        tail = text.splitlines()[-60:]
+        size = f'{len(text)} chars, {text.count(chr(10))} lines'
     except OSError as error:
         tail = [f'<could not read {log}: {error}>']
+        size = '<unreadable>'
+    print(f'app log: {size}', flush=True)
+    print('app processes:', subprocess.run(
+        ['pgrep', '-af', 'SauceFX|AppRun'], capture_output=True, text=True).stdout.strip() or '<none>',
+        flush=True)
     print('app log tail:', flush=True)
     for line in tail:
         print('  ' + line[:200], flush=True)
