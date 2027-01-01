@@ -2748,12 +2748,14 @@ extern "C" int fxpw_set_output(FXPW *h, const char *name, const char *port)
 extern "C" int fxpw_spectrum_active(FXPW *h)
 {
 	if (!h || !h->power_on.load(std::memory_order_acquire) ||
-	    !h->connected.load(std::memory_order_acquire))
+	    !h->connected.load(std::memory_order_acquire) ||
+	    h->settled.load(std::memory_order_acquire))
 		return 0;
-	// Capture callbacks are the only evidence that audio is flowing. Both
-	// directions matter: a settled graph with no upstream client delivers
-	// nothing and must poll slowly, while resumed playback delivers again
-	// and has to wake the meter without waiting for the slow poll to guess.
+	// Both signals are needed. settled alone never flips when the upstream
+	// client disappears and no buffer is delivered at all, so the meter
+	// would poll at 50 ms forever; a recent-capture stamp alone keeps it
+	// awake through the gate's silent tail. Require both: buffers arriving
+	// and the gate not yet settled.
 	const long long last = h->last_capture_ns.load(std::memory_order_acquire);
 	if (last <= 0)
 		return 0;
